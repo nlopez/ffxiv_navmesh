@@ -25,9 +25,11 @@ public class FollowPath : IDisposable
 	private NavmeshManager _manager;
 	private OverrideCamera _camera = new();
 	private OverrideMovement _movement = new();
+	private readonly Organic.OrganicSteering _steering = new();
 	private DateTime _nextJump;
 
 	private Vector3? posPreviousFrame;
+	private Vector3? _lastPheromonePos;
 
 	private int _millisecondsWithNoSignificantMovement = 0;
 
@@ -91,10 +93,27 @@ public class FollowPath : IDisposable
 				c.Y = 0;
 			}
 
-			if (DistanceToLineSegment(a, b, c) > Tolerance)
-				break;
+			if (DistanceToLineSegment(a, b, c) <= Tolerance)
+			{
+				Waypoints.RemoveAt(0);
+				continue;
+			}
 
-			Waypoints.RemoveAt(0);
+			// Advance past intermediate waypoints once crossed during curved pure-pursuit steering
+			if (Waypoints.Count > 1 && iid == Navmesh.AreaId.Default)
+			{
+				var nextPos = Waypoints[1].Position;
+				if (IgnoreDeltaY)
+					nextPos.Y = 0;
+				var seg = nextPos - a;
+				if (seg.LengthSquared() > 0.01f && Vector3.Dot(b - a, seg) > 0f && (b - a).Length() <= MathF.Max(Tolerance, 0.85f))
+				{
+					Waypoints.RemoveAt(0);
+					continue;
+				}
+			}
+
+			break;
 		}
 
 
@@ -102,8 +121,10 @@ public class FollowPath : IDisposable
 		{
 			posPreviousFrame = player.Position;
 			_movement.Enabled = _camera.Enabled = false;
+			_movement.UseCustomWalkVector = false;
 			_camera.SpeedH = _camera.SpeedV = default;
 			_movement.DesiredPosition = player.Position;
+			_steering.Reset();
 			UpdateSharedState(false);
 		}
 		else
@@ -138,25 +159,85 @@ public class FollowPath : IDisposable
 				return;
 			}
 
-			OverrideAFK.ResetTimers();
-			_movement.Enabled = MovementAllowed;
-			_movement.DesiredPosition = Waypoints[0].Position;
-			if (_movement.DesiredPosition.Y > player.Position.Y && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
+			var cfg = Service.Config.CreateOrganicSnapshot();
+			if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f && _manager.Query != null)
 			{
-				// walk->fly transition (TODO: reconsider?)
-				if (Service.Condition[ConditionFlag.Mounted])
-					ExecuteJump(); // Spam jump to take off
-				else
+				if (!_lastPheromonePos.HasValue || Vector3.DistanceSquared(player.Position, _lastPheromonePos.Value) >= 16f)
 				{
-					_movement.Enabled = false; // Don't move, since it'll just run on the spot
-					return;
+					_manager.Query.Pheromones.Deposit(player.Position, 0.30f, cfg.PheromoneDecaySeconds);
+					_lastPheromonePos = player.Position;
 				}
 			}
 
-			_camera.Enabled = Service.Config.AlignCameraToMovement;
-			_camera.SpeedH = _camera.SpeedV = 360.Degrees();
-			_camera.DesiredAzimuth = Angle.FromDirectionXZ(_movement.DesiredPosition - player.Position) + 180.Degrees();
-			_camera.DesiredAltitude = Service.Config.AlignCameraHeight.Degrees();
+			OverrideAFK.ResetTimers();
+			_movement.Enabled = MovementAllowed;
+
+			if (cfg.EnableOrganicMovement && cfg.EnableOrganicSteering)
+			{
+				float? camDirH = _movement.TryGetCameraDirH(out var dirH) ? dirH : null;
+				float dt = (float)fwk.UpdateDelta.TotalSeconds;
+				var steer = _steering.Update(
+					player.Position,
+					player.Rotation,
+					camDirH,
+					_movement.LegacyMode,
+					!IgnoreDeltaY,
+					Waypoints,
+					dt,
+					Service.Config.AlignCameraHeight.Degrees().Rad,
+					cfg);
+
+				_movement.DesiredPosition = steer.SteeringTarget;
+				if (IgnoreDeltaY)
+				{
+					_movement.UseCustomWalkVector = true;
+					_movement.CustomLeft = steer.WalkLeft;
+					_movement.CustomForward = steer.WalkForward;
+				}
+				else
+				{
+					_movement.UseCustomWalkVector = false;
+				}
+
+				if (_movement.DesiredPosition.Y > player.Position.Y && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
+				{
+					// walk->fly transition (TODO: reconsider?)
+					if (Service.Condition[ConditionFlag.Mounted])
+						ExecuteJump(); // Spam jump to take off
+					else
+					{
+						_movement.Enabled = false; // Don't move, since it'll just run on the spot
+						return;
+					}
+				}
+
+				_camera.Enabled = Service.Config.AlignCameraToMovement;
+				_camera.SpeedH = steer.CameraSpeedHRad.Radians();
+				_camera.SpeedV = steer.CameraSpeedVRad.Radians();
+				_camera.DesiredAzimuth = steer.CameraDesiredAzimuthRad.Radians();
+				_camera.DesiredAltitude = steer.CameraDesiredAltitudeRad.Radians();
+			}
+			else
+			{
+				_movement.UseCustomWalkVector = false;
+				_movement.DesiredPosition = Waypoints[0].Position;
+				if (_movement.DesiredPosition.Y > player.Position.Y && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
+				{
+					// walk->fly transition (TODO: reconsider?)
+					if (Service.Condition[ConditionFlag.Mounted])
+						ExecuteJump(); // Spam jump to take off
+					else
+					{
+						_movement.Enabled = false; // Don't move, since it'll just run on the spot
+						return;
+					}
+				}
+
+				_camera.Enabled = Service.Config.AlignCameraToMovement;
+				_camera.SpeedH = _camera.SpeedV = 360.Degrees();
+				_camera.DesiredAzimuth = Angle.FromDirectionXZ(_movement.DesiredPosition - player.Position) + 180.Degrees();
+				_camera.DesiredAltitude = Service.Config.AlignCameraHeight.Degrees();
+			}
 		}
 	}
 
@@ -201,6 +282,9 @@ public class FollowPath : IDisposable
 	{
 		UpdateSharedState(false);
 		_millisecondsWithNoSignificantMovement = 0;
+		_movement.UseCustomWalkVector = false;
+		_steering.Reset();
+		_lastPheromonePos = null;
 		Waypoints.Clear();
 	}
 
@@ -220,6 +304,7 @@ public class FollowPath : IDisposable
 	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0)
 	{
 		UpdateSharedState(true);
+		_steering.Reset();
 		Waypoints = waypoints;
 		IgnoreDeltaY = ignoreDeltaY;
 		DestinationTolerance = destTolerance;
@@ -228,6 +313,9 @@ public class FollowPath : IDisposable
 	private void OnNavmeshChanged(Navmesh? navmesh, NavmeshQuery? query)
 	{
 		UpdateSharedState(false);
+		_movement.UseCustomWalkVector = false;
+		_steering.Reset();
+		_lastPheromonePos = null;
 		Waypoints.Clear();
 	}
 }

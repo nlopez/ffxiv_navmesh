@@ -89,7 +89,8 @@ public class DebugDetourNavmesh : DebugRecast
                         for (int j = 0; j < tile.data.header.polyCount; ++j)
                         {
                             var p = tile.data.polys[j];
-                            using var ntri = _tree.Node($"{p.index} (0x{p.index:X}): {p.vertCount} vertices, flags={p.flags:X}, area={p.GetArea()}, polytype={p.GetPolyType()}");
+                            var metricsLabel = Navmesh.TryGetTerrainMetrics(p.flags, out var clr, out var rgh) ? $", clear={clr:f2}, rough={rgh:f2}" : "";
+                            using var ntri = _tree.Node($"{p.index} (0x{p.index:X}): {p.vertCount} vertices, flags={p.flags:X}, area={p.GetArea()}, polytype={p.GetPolyType()}{metricsLabel}");
                             if (ntri.SelectedOrHovered)
                                 VisualizeRoughPolygon(tile, p, true);
                             if (ntri.Opened)

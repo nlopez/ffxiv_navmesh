@@ -128,6 +128,7 @@ public class NavmeshQuery
 
 	public DtNavMeshQuery MeshQuery;
 	public VoxelPathfind? VolumeQuery;
+	public readonly Organic.PheromoneGrid Pheromones = new();
 	private readonly IDtQueryFilter _filter = new DtQueryDefaultFilter();
 	private readonly IDtQueryFilter _pathFilter = new TeleportAwareFilter();
 	private readonly IDtQueryFilter _reachableFilter = new FloodFillAwareFilter();
@@ -142,53 +143,93 @@ public class NavmeshQuery
 			VolumeQuery = new(navmesh.Volume);
 	}
 
-	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null)
+	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
 	{
 		filter ??= _pathFilter;
+		var cfg = Service.Config.CreateOrganicSnapshot();
+		var rng = Random.Shared;
+
+		var targetPos = to;
+		bool targetDispersed = false;
+		if (cfg.EnableOrganicMovement && cfg.EnableArrivalDispersion)
+		{
+			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleGroundTarget(MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius);
+		}
+
 		var startRef = FindNearestMeshPoly(from);
-		var endRef = FindNearestMeshPoly(to);
+		var endRef = FindNearestMeshPoly(targetPos);
+		if (endRef == 0 && targetDispersed)
+		{
+			targetPos = to;
+			targetDispersed = false;
+			endRef = FindNearestMeshPoly(targetPos);
+		}
 		Service.Log.Debug($"[pathfind] poly {startRef:X} -> {endRef:X}");
 		if (startRef == 0 || endRef == 0)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {to} ({endRef:X}): failed to find polygon on a mesh");
+			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find polygon on a mesh");
 			return [];
 		}
 
 		var timer = Timer.Create();
 		_lastPath.Clear();
-		var opt = new DtFindPathOption(range > 0 ? new GoalRadiusHeuristic(range) : DtDefaultQueryHeuristic.Default, useRaycast ? DtFindPathOptions.DT_FINDPATH_ANY_ANGLE : 0, useRaycast ? float.MaxValue : 0);
-		MeshQuery.FindPath(startRef, endRef, from.SystemToRecast(), to.SystemToRecast(), filter, ref _lastPath, opt);
+		float effectiveRange = targetDispersed ? 0f : range;
+		var opt = new DtFindPathOption(effectiveRange > 0 ? new GoalRadiusHeuristic(effectiveRange) : DtDefaultQueryHeuristic.Default, useRaycast ? DtFindPathOptions.DT_FINDPATH_ANY_ANGLE : 0, useRaycast ? float.MaxValue : 0);
+		var endPos = targetPos.SystemToRecast();
+
+		if (cfg.EnableOrganicMovement)
+		{
+			var simplex = Organic.RotatedSimplexField.CreateRandom(rng, cfg.SimplexWavelength);
+			var phero = Pheromones.CreateSnapshot(cfg.PheromoneDecaySeconds);
+			var organicFilter = new Organic.OrganicQueryFilter(filter, cfg, simplex, phero);
+			var corridor = Organic.HomotopySampler.FindCorridor(MeshQuery, startRef, endRef, from.SystemToRecast(), endPos, organicFilter, opt, cfg, cameraForwardYaw, rng);
+			_lastPath.AddRange(corridor);
+		}
+		else
+		{
+			MeshQuery.FindPath(startRef, endRef, from.SystemToRecast(), endPos, filter, ref _lastPath, opt);
+		}
+
 		if (_lastPath.Count == 0)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {to} ({endRef:X}): failed to find path on mesh");
+			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find path on mesh");
 			return [];
 		}
 		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
 
-		// In case of partial path, make sure the end point is clamped to the last polygon.
-		var endPos = to.SystemToRecast();
-		//if (polysPath.Last() != endRef)
-		//    if (MeshQuery.ClosestPointOnPoly(polysPath.Last(), endPos, out var closest, out _).Succeeded())
-		//        endPos = closest;
-
 		cancel.ThrowIfCancellationRequested();
 
+		List<Waypoint> res;
 		if (useStringPulling)
 		{
-			var straightPath = new List<DtStraightPath>();
-			var success = MeshQuery.FindStraightPath(from.SystemToRecast(), endPos, _lastPath, ref straightPath, 1024, 0);
-			if (success.Failed())
-				Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {to} ({endRef:X}): failed to find straight path ({success.Value:X})");
-			var res = straightPath.Select(p => new Waypoint(p.pos.RecastToSystem(), GetAreaId(p.refs))).ToList();
-			res.Add(new(endPos.RecastToSystem()));
-			return res;
+			List<Waypoint>? relaxed = null;
+			if (cfg.EnableOrganicMovement && cfg.EnableElasticRelaxation)
+				relaxed = Organic.ElasticPortalRelaxer.RelaxPath(MeshQuery, from, targetPos, _lastPath, cfg, rng, avoidCenter, avoidRadius);
+
+			if (relaxed != null)
+			{
+				res = relaxed;
+			}
+			else
+			{
+				var straightPath = new List<DtStraightPath>();
+				var success = MeshQuery.FindStraightPath(from.SystemToRecast(), endPos, _lastPath, ref straightPath, 1024, 0);
+				if (success.Failed())
+					Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find straight path ({success.Value:X})");
+				res = straightPath.Select(p => new Waypoint(p.pos.RecastToSystem(), GetAreaId(p.refs))).ToList();
+				res.Add(new(targetPos));
+			}
 		}
 		else
 		{
-			var res = _lastPath.Select(r => new Waypoint(MeshQuery.GetAttachedNavMesh().GetPolyCenter(r).RecastToSystem(), GetAreaId(r))).ToList();
-			res.Add(new(endPos.RecastToSystem()));
-			return res;
+			res = _lastPath.Select(r => new Waypoint(MeshQuery.GetAttachedNavMesh().GetPolyCenter(r).RecastToSystem(), GetAreaId(r))).ToList();
+			res.Add(new(targetPos));
 		}
+
+		if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f)
+			Pheromones.DepositPath(res.Select(w => w.Position).ToList(), decaySeconds: cfg.PheromoneDecaySeconds);
+
+		return res;
 	}
 
 	private Navmesh.AreaId GetAreaId(long refs)
@@ -197,7 +238,7 @@ public class NavmeshQuery
 		return (Navmesh.AreaId)area;
 	}
 
-	public List<Waypoint> PathfindVolume(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0)
+	public List<Waypoint> PathfindVolume(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
 	{
 		if (VolumeQuery == null)
 		{
@@ -205,28 +246,57 @@ public class NavmeshQuery
 			return [];
 		}
 
+		var cfg = Service.Config.CreateOrganicSnapshot();
+		var rng = Random.Shared;
+
+		var targetPos = to;
+		bool targetDispersed = false;
+		if (cfg.EnableOrganicMovement && cfg.EnableArrivalDispersion)
+		{
+			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, from, to, range, cfg, rng, avoidCenter, avoidRadius);
+		}
+
 		var startVoxel = FindNearestVolumeVoxel(from);
-		var endVoxel = FindNearestVolumeVoxel(to);
+		var endVoxel = FindNearestVolumeVoxel(targetPos);
+		if (endVoxel == VoxelMap.InvalidVoxel && targetDispersed)
+		{
+			targetPos = to;
+			endVoxel = FindNearestVolumeVoxel(targetPos);
+		}
 		Service.Log.Debug($"[pathfind] voxel {startVoxel:X} -> {endVoxel:X}");
 		if (startVoxel == VoxelMap.InvalidVoxel || endVoxel == VoxelMap.InvalidVoxel)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {to} ({endVoxel:X}): failed to find empty voxel");
+			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find empty voxel");
 			return [];
 		}
 
+		Organic.FlightProfile? flightProfile = null;
+		if (cfg.EnableOrganicMovement && (cfg.EnableAnisotropicFlight || cfg.EnableSimplexPheromone))
+		{
+			var simplex = Organic.RotatedSimplexField.CreateRandom(rng, cfg.SimplexWavelength);
+			var phero = Pheromones.CreateSnapshot(cfg.PheromoneDecaySeconds);
+			flightProfile = new Organic.FlightProfile(VolumeQuery.Volume, from, targetPos, cfg, simplex, phero);
+		}
+
 		var timer = Timer.Create();
-		var voxelPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, to, useRaycast, false, cancel, avoidCenter, avoidRadius); // TODO: do we need intermediate points for string-pulling algo?
+		var voxelPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
 		if (voxelPath.Count == 0)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {to} ({endVoxel:X}): failed to find path on volume");
+			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
 			return [];
 		}
 		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
 
-		// TODO: string-pulling support
-		var res = voxelPath.Select(r => new Waypoint(r.p)).ToList();
-		res.Add(new(to));
-		return res;
+		var pts = voxelPath.Select(r => r.p).ToList();
+		pts.Add(targetPos);
+
+		if (cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing)
+			pts = Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, pts, cfg, avoidCenter, avoidRadius);
+
+		if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f)
+			Pheromones.DepositPath(pts, spacing: 6.0f, amount: 0.55f, decaySeconds: cfg.PheromoneDecaySeconds);
+
+		return pts.Select(p => new Waypoint(p)).ToList();
 	}
 
 	public bool IsPointOnMesh(Vector3 p, float halfExtentY = 5, bool allowUnreachable = true)

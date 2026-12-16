@@ -28,6 +28,7 @@ public class VoxelPathfind
     private bool _useRaycast;
     private bool _allowReopen = false; // this is extremely expensive and doesn't seem to actually improve the result
     private float _raycastLimitSq = float.MaxValue;
+    private Organic.FlightProfile? _flightProfile;
     private Vector3 _avoidCenter;
     private float _avoidRadius;
     private float _avoidRadiusSq;
@@ -41,9 +42,11 @@ public class VoxelPathfind
         _volume = volume;
     }
 
-    public List<(ulong voxel, Vector3 p)> FindPath(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0)
+    public List<(ulong voxel, Vector3 p)> FindPath(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, Organic.FlightProfile? flightProfile = null)
     {
         _useRaycast = useRaycast;
+        _flightProfile = flightProfile;
+        _raycastLimitSq = flightProfile != null && flightProfile.UseAnisotropicLimits ? 16f * 16f : float.MaxValue;
         _avoidCenter = avoidCenter ?? default;
         _avoidRadius = avoidRadius > 0 && avoidCenter.HasValue ? avoidRadius : 0;
         _avoidRadiusSq = _avoidRadius * _avoidRadius;
@@ -577,11 +580,8 @@ public class VoxelPathfind
         }
     }
 
-    private Random _rng = new();
     private float CalculateGScore(ref Node parent, ulong destVoxel, Vector3 destPos, ref int parentIndex)
     {
-        float randomFactor = (float)_rng.NextDouble() * Service.Config.RandomnessMultiplier;
-
         float baseDistance;
         float parentBaseG;
         Vector3 fromPos;
@@ -616,10 +616,13 @@ public class VoxelPathfind
             fromPos = parent.Position;
         }
 
+        if (_flightProfile != null)
+            return parentBaseG + _flightProfile.EvaluateEdgeCost(fromPos, destPos, baseDistance);
+
         float verticalDifference = MathF.Abs(fromPos.Y - destPos.Y);
         float verticalPenalty = 0.2f * verticalDifference;
 
-        return parentBaseG + baseDistance + randomFactor + verticalPenalty;
+        return parentBaseG + baseDistance + verticalPenalty;
     }
 
     private float FlatDistSq(Vector3 p)

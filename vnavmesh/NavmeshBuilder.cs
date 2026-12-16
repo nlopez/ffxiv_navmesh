@@ -253,6 +253,9 @@ public class NavmeshBuilder
             RcRegions.BuildLayerRegions(Telemetry, chf, regionMinArea);
         }
 
+        if (chf.dist == null)
+            RcRegions.BuildDistanceField(Telemetry, chf);
+
         // 6. build contours around regions, then simplify them to reduce vertex count
         // contour set is just a list of contours, each of which is (when projected to XZ plane) a simple non-convex polygon that belong to a single region with a single area id
         var polyMaxEdgeLenVoxels = (int)(Settings.PolyMaxEdgeLen / Settings.CellSize);
@@ -260,8 +263,7 @@ public class NavmeshBuilder
 
         // 7. triangulate contours to build a mesh of convex polygons with adjacency information
         var pmesh = RcMeshs.BuildPolyMesh(Telemetry, cset, Settings.PolyMaxVerts);
-        for (int i = 0; i < pmesh.npolys; ++i)
-            pmesh.flags[i] = 1;
+        Organic.TerrainMetricsBaker.BakePolygonFlags(chf, pmesh);
 
         // 8. split polygonal mesh into triangular mesh with correct height
         // this step is optional

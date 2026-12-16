@@ -1,6 +1,7 @@
 ﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
 using DotRecast.Detour;
+using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision.Math;
 using Navmesh.Movement;
@@ -138,6 +139,7 @@ public sealed class NavmeshManager : IDisposable
 		// task can be cancelled either by internal request (i.e. when navmesh is reloaded) or external
 		var combined = CancellationTokenSource.CreateLinkedTokenSource(_currentCTS.Token, externalCancel);
 		++_numActivePathfinds;
+		float? cameraForwardYaw = TryGetActiveCameraForwardYaw();
 		return ExecuteWhenIdle(async cancel =>
 		{
 			using var autoDisposeCombined = combined;
@@ -150,15 +152,26 @@ public sealed class NavmeshManager : IDisposable
 					throw new Exception($"Can't pathfind, navmesh did not build successfully");
 				Log($"Executing pathfind from {from} to {to}");
 				if (flying)
-					return Query.PathfindVolume(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius);
+					return Query.PathfindVolume(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range);
 				// same fast-path as volume: don't pay for avoid filtering when the straight line never enters
 				IDtQueryFilter? filter = avoidRadius > 0 && avoidCenter is { } center && NavmeshQuery.SegmentEntersAvoid(from, to, center, avoidRadius)
 					? new NavmeshQuery.AvoidRadiusFilter(center, avoidRadius) : null;
-				return Query.PathfindMesh(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter);
+				return Query.PathfindMesh(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius);
 			}, combined.Token);
 			Log($"Pathfinding done: {path.Count} waypoints");
 			return path;
 		}, combined.Token);
+	}
+
+	private static unsafe float? TryGetActiveCameraForwardYaw()
+	{
+		var camMgr = CameraManager.Instance();
+		if (camMgr == null)
+			return null;
+		var cam = (CameraEx*)camMgr->GetActiveCamera();
+		if (cam == null)
+			return null;
+		return cam->DirH + MathF.PI;
 	}
 
 	public async Task<List<Vector3>> QueryPathBasic(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)

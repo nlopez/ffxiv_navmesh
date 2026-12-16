@@ -1,4 +1,4 @@
-﻿using DotRecast.Detour;
+using DotRecast.Detour;
 using Navmesh.NavVolume;
 using System;
 using System.Collections.Generic;
@@ -12,8 +12,33 @@ namespace Navmesh;
 public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume)
 {
 	public static readonly uint Magic = 0x444D564E; // 'NVMD'
-	public static readonly uint Version = 25;
+	public static readonly uint Version = 26;
 	public const int FLAG_UNREACHABLE = 0x10;
+	public const int FLAG_HAS_TERRAIN_METRICS = 0x8000;
+	public const int CLEARANCE_SHIFT = 8;
+	public const int CLEARANCE_MASK = 0x0F00;
+	public const int ROUGHNESS_SHIFT = 12;
+	public const int ROUGHNESS_MASK = 0x7000;
+
+	public static int EncodeTerrainMetrics(int baseFlags, float clearance01, float roughness01)
+	{
+		var clearQ = Math.Clamp((int)MathF.Round(clearance01 * 15f), 0, 15);
+		var roughQ = Math.Clamp((int)MathF.Round(roughness01 * 7f), 0, 7);
+		return (baseFlags & 0x00FF) | FLAG_HAS_TERRAIN_METRICS | (clearQ << CLEARANCE_SHIFT) | (roughQ << ROUGHNESS_SHIFT);
+	}
+
+	public static bool TryGetTerrainMetrics(int polyFlags, out float clearance01, out float roughness01)
+	{
+		if ((polyFlags & FLAG_HAS_TERRAIN_METRICS) == 0)
+		{
+			clearance01 = 1f;
+			roughness01 = 0f;
+			return false;
+		}
+		clearance01 = ((polyFlags & CLEARANCE_MASK) >> CLEARANCE_SHIFT) / 15f;
+		roughness01 = ((polyFlags & ROUGHNESS_MASK) >> ROUGHNESS_SHIFT) / 7f;
+		return true;
+	}
 	public readonly List<(Vector3 Start, Vector3 End)> Links = []; // not serialized! actual links are added directly to the DtNavMesh, this field exists for visualization purposes
 
 	[Flags]

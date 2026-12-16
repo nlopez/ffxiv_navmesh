@@ -13,6 +13,9 @@ public class AsyncMoveRequest : IDisposable
 	private Task<List<Waypoint>>? _pendingTask;
 	private bool _pendingFly;
 	private float _pendingDestRange;
+	private Vector3 _pendingOriginalDest;
+	private Vector3? _activeOriginalDest;
+	private float _activeDestRange;
 
 	public bool TaskInProgress => _pendingTask != null;
 
@@ -26,7 +29,9 @@ public class AsyncMoveRequest : IDisposable
 			if (!Service.Config.RetryOnStuck)
 				return;
 
-			MoveTo(dest, fly, range);
+			var retryDest = _activeOriginalDest ?? dest;
+			var retryRange = _activeOriginalDest.HasValue ? _activeDestRange : range;
+			MoveTo(retryDest, fly, retryRange);
 		};
 	}
 
@@ -48,7 +53,12 @@ public class AsyncMoveRequest : IDisposable
 			Service.Log.Information($"Pathfinding complete");
 			try
 			{
-				_follow.Move(_pendingTask.Result, !_pendingFly, _pendingDestRange);
+				_activeOriginalDest = _pendingOriginalDest;
+				_activeDestRange = _pendingDestRange;
+				float destTolerance = (Service.Config.EnableOrganicMovement && Service.Config.EnableArrivalDispersion && _pendingDestRange > 0f)
+					? 0f
+					: _pendingDestRange;
+				_follow.Move(_pendingTask.Result, !_pendingFly, destTolerance);
 			}
 			catch (Exception ex)
 			{
@@ -73,6 +83,7 @@ public class AsyncMoveRequest : IDisposable
 		_pendingTask = _manager.QueryPath(Service.ObjectTable.LocalPlayer?.Position ?? default, dest, fly, range: range);
 		_pendingFly = fly;
 		_pendingDestRange = range;
+		_pendingOriginalDest = dest;
 		return true;
 	}
 }

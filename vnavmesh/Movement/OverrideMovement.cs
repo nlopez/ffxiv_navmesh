@@ -44,6 +44,22 @@ public unsafe class OverrideMovement : IDisposable
     public bool IgnoreUserInput; // if true - override even if user tries to change camera orientation, otherwise override only if user does nothing
     public Vector3 DesiredPosition;
     public float Precision = 0.01f;
+    public bool UseCustomWalkVector;
+    public float CustomLeft;
+    public float CustomForward;
+    public bool LegacyMode => _legacyMode;
+
+    public bool TryGetCameraDirH(out float dirH)
+    {
+        var cam = (CameraEx*)CameraManager.Instance()->GetActiveCamera();
+        if (cam == null)
+        {
+            dirH = 0f;
+            return false;
+        }
+        dirH = cam->DirH;
+        return true;
+    }
 
     // true if player (or some other plugin) is pressing keys
     public bool UserInput { get; private set; }
@@ -91,11 +107,19 @@ public unsafe class OverrideMovement : IDisposable
         // TODO: we really need to introduce some extra checks that PlayerMoveController::readInput does - sometimes it skips reading input, and returning something non-zero breaks stuff...
         bool movementAllowed = bAdditiveUnk == 0 && _rmiWalkIsInputEnabled1(self) && _rmiWalkIsInputEnabled2(self); //&& !Service.Condition[Dalamud.Game.ClientState.Conditions.ConditionFlag.BeingMoved];
         UserInput = *sumLeft != 0 || *sumForward != 0;
-        if (movementAllowed && (IgnoreUserInput || *sumLeft == 0 && *sumForward == 0) && DirectionToDestination(false) is var relDir && relDir != null)
+        if (movementAllowed && (IgnoreUserInput || *sumLeft == 0 && *sumForward == 0))
         {
-            var dir = relDir.Value.h.ToDirection();
-            *sumLeft = dir.X;
-            *sumForward = dir.Y;
+            if (UseCustomWalkVector)
+            {
+                *sumLeft = CustomLeft;
+                *sumForward = CustomForward;
+            }
+            else if (DirectionToDestination(false) is var relDir && relDir != null)
+            {
+                var dir = relDir.Value.h.ToDirection();
+                *sumLeft = dir.X;
+                *sumForward = dir.Y;
+            }
         }
     }
 
