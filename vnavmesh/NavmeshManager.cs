@@ -348,7 +348,7 @@ public sealed class NavmeshManager : IDisposable
 		{
 			_loadTaskProgress += deltaProgress;
 			cancel.ThrowIfCancellationRequested();
-		});
+		}, cancel);
 
 		// write results to cache
 		{

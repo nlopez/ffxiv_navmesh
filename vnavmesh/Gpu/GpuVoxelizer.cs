@@ -159,7 +159,7 @@ public sealed class GpuVoxelizer : IDisposable
     private readonly uint[] _cellRangeScratch;
     private GpuMergedSpan[] _mergedSpanScratch = new GpuMergedSpan[262144];
     private int[]? _voxelWordsScratch;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public GpuVoxelizer(
         GpuComputeDevice gpu,
@@ -378,6 +378,8 @@ public sealed class GpuVoxelizer : IDisposable
 
         lock (_gpu.SyncRoot)
         {
+            if (_disposed || _gpu.IsDisposed)
+                return false;
             return RasterizeTileLocked(shf, walkableNormalThreshold, walkableClimbVoxels, minSpanGap, fillInteriors, vox, out surfaceField);
         }
     }
@@ -661,45 +663,48 @@ public sealed class GpuVoxelizer : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
+        lock (_gpu.SyncRoot)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
 
-        _voxelBitsStaging?.Dispose();
-        _voxelBitsUav?.Dispose();
-        _voxelBitsBuffer?.Dispose();
-        _mergedSpanStaging.Dispose();
-        _mergedSpanUav.Dispose();
-        _mergedSpanBuffer.Dispose();
-        _cellRangeStaging.Dispose();
-        _cellRangeUav.Dispose();
-        _cellRangeBuffer.Dispose();
-        _counterStaging.Dispose();
-        _counterUav.Dispose();
-        _counterBuffer.Dispose();
-        _nodeUav.Dispose();
-        _nodeSrv.Dispose();
-        _nodeBuffer.Dispose();
-        _headUav.Dispose();
-        _headSrv.Dispose();
-        _headBuffer.Dispose();
-        _dummyRtv.Dispose();
-        _dummyTex.Dispose();
-        _cbDraw.Dispose();
-        _cbTile.Dispose();
-        _blendState.Dispose();
-        _depthState.Dispose();
-        _rasterState.Dispose();
-        _inputLayout.Dispose();
-        _csMerge.Dispose();
-        _ps.Dispose();
-        _gs.Dispose();
-        _vs.Dispose();
-        _instanceBuffer.Dispose();
-        _primFlagsSrv.Dispose();
-        _primFlagsBuffer.Dispose();
-        _indexBuffer.Dispose();
-        _vertexBuffer.Dispose();
+            _voxelBitsStaging?.Dispose();
+            _voxelBitsUav?.Dispose();
+            _voxelBitsBuffer?.Dispose();
+            _mergedSpanStaging.Dispose();
+            _mergedSpanUav.Dispose();
+            _mergedSpanBuffer.Dispose();
+            _cellRangeStaging.Dispose();
+            _cellRangeUav.Dispose();
+            _cellRangeBuffer.Dispose();
+            _counterStaging.Dispose();
+            _counterUav.Dispose();
+            _counterBuffer.Dispose();
+            _nodeUav.Dispose();
+            _nodeSrv.Dispose();
+            _nodeBuffer.Dispose();
+            _headUav.Dispose();
+            _headSrv.Dispose();
+            _headBuffer.Dispose();
+            _dummyRtv.Dispose();
+            _dummyTex.Dispose();
+            _cbDraw.Dispose();
+            _cbTile.Dispose();
+            _blendState.Dispose();
+            _depthState.Dispose();
+            _rasterState.Dispose();
+            _inputLayout.Dispose();
+            _csMerge.Dispose();
+            _ps.Dispose();
+            _gs.Dispose();
+            _vs.Dispose();
+            _instanceBuffer.Dispose();
+            _primFlagsSrv.Dispose();
+            _primFlagsBuffer.Dispose();
+            _indexBuffer.Dispose();
+            _vertexBuffer.Dispose();
+        }
     }
 
     private const string RasterShaderSource = """

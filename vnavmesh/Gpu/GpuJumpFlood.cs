@@ -81,7 +81,7 @@ public sealed class GpuJumpFlood : IDisposable
     private readonly uint[] _packed2DScratch = new uint[(Grid2DRes * Grid2DRes) / 4];
     private uint[] _seed3DWordsScratch = Array.Empty<uint>();
     private uint[] _packed3DScratch = Array.Empty<uint>();
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public GpuJumpFlood(GpuComputeDevice? gpu)
     {
@@ -190,14 +190,19 @@ public sealed class GpuJumpFlood : IDisposable
         }
 
         float texelSize = tileWidthWorld / Grid2DRes;
+        bool ranGpu = false;
         if (_gpu != null && !_disposed)
         {
             lock (_gpu.SyncRoot)
             {
-                RunGpu2D(seedMask, texelSize, data);
+                if (!_disposed && !_gpu.IsDisposed)
+                {
+                    RunGpu2D(seedMask, texelSize, data);
+                    ranGpu = true;
+                }
             }
         }
-        else
+        if (!ranGpu)
         {
             ComputeTile2DCpu(seedMask, Grid2DRes, texelSize, MaxDist2D, data);
         }
@@ -360,14 +365,19 @@ public sealed class GpuJumpFlood : IDisposable
         }
 
         byte[] outData = new byte[totalVoxels];
+        bool ranGpu = false;
         if (_gpu != null && !_disposed)
         {
             lock (_gpu.SyncRoot)
             {
-                RunGpu3D(seedBits, nx, slabY, dsVoxelSize, outData);
+                if (!_disposed && !_gpu.IsDisposed)
+                {
+                    RunGpu3D(seedBits, nx, slabY, dsVoxelSize, outData);
+                    ranGpu = true;
+                }
             }
         }
-        else
+        if (!ranGpu)
         {
             ComputeTile3DCpu(seedBits, nx, slabY, dsVoxelSize, MaxDist3D, outData);
         }
@@ -619,6 +629,21 @@ public sealed class GpuJumpFlood : IDisposable
     }
 
     public void Dispose()
+    {
+        if (_gpu != null)
+        {
+            lock (_gpu.SyncRoot)
+            {
+                DisposeLocked();
+            }
+        }
+        else
+        {
+            DisposeLocked();
+        }
+    }
+
+    private void DisposeLocked()
     {
         if (_disposed)
             return;

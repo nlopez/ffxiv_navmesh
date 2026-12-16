@@ -122,9 +122,9 @@ public class NavmeshBuilder : IDisposable
     }
 
     // TODO this is kinda more complicated than it needs to be because we're trying to maintain tile order in the output mesh
-    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null)
+    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null, CancellationToken cancel = default)
     {
-        var tasks = new List<Task<(DtMeshData?, VoxelMap?, RcBuilderResult)>>();
+        var tasks = new List<Task<(DtMeshData?, VoxelMap?, RcBuilderResult?)>>();
 
         int threadCount;
 
@@ -136,7 +136,7 @@ public class NavmeshBuilder : IDisposable
             threadCount = wantedThreads;
         threadCount = Math.Clamp(threadCount, 1, maxThreads);
 
-        var sem = new SemaphoreSlim(threadCount, threadCount);
+        using var sem = new SemaphoreSlim(threadCount, threadCount);
 
         for (var z = 0; z < NumTilesZ; z++)
         {
@@ -146,16 +146,22 @@ public class NavmeshBuilder : IDisposable
                 var x0 = x;
                 tasks.Add(Task.Run(async () =>
                 {
-                    await sem.WaitAsync();
+                    if (cancel.IsCancellationRequested)
+                        return ((DtMeshData?)null, (VoxelMap?)null, (RcBuilderResult?)null);
+                    await sem.WaitAsync(cancel);
                     try
                     {
+                        cancel.ThrowIfCancellationRequested();
                         var (tile, vox, rc) = BuildTile(x0, z0);
 
                         VoxelMap? thisVolume = null;
                         if (vox != null)
                         {
-                            thisVolume = new VoxelMap(BoundsMin, BoundsMax, Settings.NumTiles);
-                            thisVolume.Build(vox, x0, z0);
+                            if (!cancel.IsCancellationRequested)
+                            {
+                                thisVolume = new VoxelMap(BoundsMin, BoundsMax, Settings.NumTiles);
+                                thisVolume.Build(vox, x0, z0);
+                            }
                         }
 
                         onTileFinished?.Invoke();
@@ -171,10 +177,14 @@ public class NavmeshBuilder : IDisposable
 
         var results = new List<RcBuilderResult>();
 
-        foreach (var t in tasks)
+        try
         {
-            t.Wait();
+            foreach (var t in tasks)
+        {
+            t.Wait(cancel);
             var (tile, vox, result) = t.Result;
+            if (result == null)
+                continue;
             if (tile != null)
                 Navmesh.Mesh.AddTile(tile, 0, 0);
             if (Navmesh.Volume != null && vox != null)
@@ -183,8 +193,20 @@ public class NavmeshBuilder : IDisposable
             results.Add(result);
         }
 
-        Navmesh.Esdf?.StitchTileSeams();
-        return results;
+            Navmesh.Esdf?.StitchTileSeams();
+            return results;
+        }
+        finally
+        {
+            try
+            {
+                Task.WhenAll(tasks).GetAwaiter().GetResult();
+            }
+            catch
+            {
+                // Cancellation or task fault propagates from the try block; ensure every worker finishes before Dispose().
+            }
+        }
     }
 
     private static void MergeTile(VoxelMap parent, int x, int z, VoxelMap child)

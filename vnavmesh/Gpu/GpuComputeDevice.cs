@@ -21,7 +21,8 @@ public sealed class GpuComputeDevice : IDisposable
     public object SyncRoot { get; } = new();
     public bool IsWarp { get; }
 
-    private bool _disposed;
+    private volatile bool _disposed;
+    public bool IsDisposed => _disposed;
 
     private GpuComputeDevice(Device device, bool isWarp)
     {
@@ -281,11 +282,15 @@ public sealed class GpuComputeDevice : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
-        Context.ClearState();
-        Context.Dispose();
-        Device.Dispose();
+        lock (SyncRoot)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            Context.ClearState();
+            Context.Flush();
+            Context.Dispose();
+            Device.Dispose();
+        }
     }
 }
