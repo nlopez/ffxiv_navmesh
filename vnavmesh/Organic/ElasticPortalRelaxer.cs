@@ -1,3 +1,4 @@
+using DotRecast.Core.Numerics;
 using DotRecast.Detour;
 using Navmesh.Movement;
 using System;
@@ -11,6 +12,7 @@ public static class ElasticPortalRelaxer
 {
     private const int GaussSeidelIterations = 14;
     private const float OuCorrelationLength = 14.0f;
+    private static readonly IDtQueryFilter DefaultFilter = new DtQueryDefaultFilter();
 
     public static bool TryGetPortalPoints(
         DtNavMesh nav,
@@ -193,7 +195,7 @@ public static class ElasticPortalRelaxer
 
                 if (portalLefts.Count > 0)
                 {
-                    RelaxAndAppendSegment(segStart, anchor, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
+                    RelaxAndAppendSegment(meshQuery, segStart, anchor, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
                     portalLefts.Clear();
                     portalRights.Clear();
                 }
@@ -212,7 +214,7 @@ public static class ElasticPortalRelaxer
 
         if (portalLefts.Count > 0)
         {
-            RelaxAndAppendSegment(segStart, clampedEnd, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
+            RelaxAndAppendSegment(meshQuery, segStart, clampedEnd, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
         }
 
         if (Vector3.DistanceSquared(result[^1].Position, endPos) > 1e-4f)
@@ -271,6 +273,7 @@ public static class ElasticPortalRelaxer
     }
 
     private static void RelaxAndAppendSegment(
+        DtNavMeshQuery meshQuery,
         Vector3 segStart,
         Vector3 segEnd,
         List<Vector3> portalLefts,
@@ -319,6 +322,9 @@ public static class ElasticPortalRelaxer
 
                 if (avoidRadius > 0f && avoidCenter.HasValue)
                     ClipPortalIntervalForAvoid(left, d, avoidCenter.Value, avoidRadius, ref tMin, ref tMax);
+
+                if (tMin > tMax)
+                    tMin = tMax = 0.5f;
 
                 tMinArr[k] = tMin;
                 tMaxArr[k] = tMax;
@@ -370,6 +376,32 @@ public static class ElasticPortalRelaxer
                 if (Vector3.DistanceSquared(prev, pt) < 0.20f * 0.20f)
                     continue;
                 segmentPts.Add(pt);
+            }
+
+            if (segmentPts.Count >= 2)
+            {
+                var rayScratch = new List<long>(16);
+                for (int i = 0; i < segmentPts.Count;)
+                {
+                    var prev = i > 0 ? segmentPts[i - 1] : output[^1].Position;
+                    var cur = segmentPts[i];
+                    var next = (i + 1 < segmentPts.Count) ? segmentPts[i + 1] : segEnd;
+
+                    var d1 = new Vector2(cur.X - prev.X, cur.Z - prev.Z);
+                    var d2 = new Vector2(next.X - cur.X, next.Z - cur.Z);
+                    float len1 = d1.Length();
+                    float len2 = d2.Length();
+                    if (len1 > 1e-4f && len2 > 1e-4f
+                        && Vector2.Dot(d1, d2) < -0.25f * len1 * len2
+                        && Vector3.Distance(prev, next) < 6.0f
+                        && HasClearNavmeshSegment(meshQuery, prev, next, rayScratch))
+                    {
+                        segmentPts.RemoveAt(i);
+                        i = Math.Max(0, i - 1);
+                        continue;
+                    }
+                    ++i;
+                }
             }
 
             for (int i = 0; i < segmentPts.Count; ++i)
@@ -447,8 +479,8 @@ public static class ElasticPortalRelaxer
 
         if (k > 1)
         {
-            float hPrev2 = MathF.Max(0.15f, Vector3.Distance(pPrev, pArr[k - 2]));
-            float ratioPrev = Math.Clamp(hPrev / hPrev2, 0.25f, 3.0f);
+            float hPrev2 = MathF.Max(0.45f, Vector3.Distance(pPrev, pArr[k - 2]));
+            float ratioPrev = Math.Clamp(hPrev / hPrev2, 0.5f, 1.5f);
             var targetPrev = pPrev + (pPrev - pArr[k - 2]) * ratioPrev;
             a += wCurv * dSq;
             b += wCurv * Vector3.Dot(targetPrev - l, d);
@@ -456,8 +488,8 @@ public static class ElasticPortalRelaxer
 
         if (k < m)
         {
-            float hNext2 = MathF.Max(0.15f, Vector3.Distance(pArr[k + 2], pNext));
-            float ratioNext = Math.Clamp(hNext / hNext2, 0.25f, 3.0f);
+            float hNext2 = MathF.Max(0.45f, Vector3.Distance(pArr[k + 2], pNext));
+            float ratioNext = Math.Clamp(hNext / hNext2, 0.5f, 1.5f);
             var targetNext = pNext + (pNext - pArr[k + 2]) * ratioNext;
             a += wCurv * dSq;
             b += wCurv * Vector3.Dot(targetNext - l, d);
@@ -486,6 +518,21 @@ public static class ElasticPortalRelaxer
 
         tArr[k] = tNew;
         pArr[k] = l + tNew * d;
+    }
+
+    private static bool HasClearNavmeshSegment(DtNavMeshQuery query, Vector3 from, Vector3 to, List<long> pathScratch)
+    {
+        var halfExt = new RcVec3f(0.8f, 2.0f, 0.8f);
+        if (query.FindNearestPoly(from.SystemToRecast(), halfExt, DefaultFilter, out long startRef, out _, out _).Failed() || startRef == 0)
+            return false;
+        pathScratch.Clear();
+        var hit = new DtRaycastHit { path = pathScratch };
+        var toRc = to.SystemToRecast();
+        if (query.Raycast(startRef, from.SystemToRecast(), toRc, DefaultFilter, 0, ref hit, 0).Failed() || hit.t < 0.999f)
+            return false;
+        if (pathScratch.Count > 0 && query.GetPolyHeight(pathScratch[^1], toRc, out float endY).Succeeded())
+            return MathF.Abs(endY - to.Y) <= 0.75f;
+        return true;
     }
 
     private static void ClipPortalIntervalForAvoid(Vector3 left, Vector3 d, Vector3 center, float radius, ref float tMin, ref float tMax)

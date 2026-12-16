@@ -124,7 +124,10 @@ public class FollowPath : IDisposable
 						handoffRadius = MathF.Max(handoffRadius, 1.45f);
 				}
 
-				if (seg.LengthSquared() > 0.01f && Vector3.Dot(b - a, seg) > 0f && (b - a).Length() <= handoffRadius)
+				if (seg.LengthSquared() is > 0.01f and < 40f * 40f
+					&& MathF.Abs(Waypoints[1].Position.Y - Waypoints[0].Position.Y) < 4.0f
+					&& Vector3.Dot(b - a, seg) > 0f
+					&& (b - a).Length() <= handoffRadius)
 				{
 					Waypoints.RemoveAt(0);
 					continue;
@@ -334,6 +337,12 @@ public class FollowPath : IDisposable
 
 	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, bool alreadyOrganic = false)
 	{
+		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored))
+		{
+			waypoints = restored;
+			alreadyOrganic = true;
+		}
+
 		if (!alreadyOrganic && ignoreDeltaY && waypoints.Count > 0 && _manager.Query != null)
 		{
 			var cfg = Service.Config.CreateOrganicSnapshot();

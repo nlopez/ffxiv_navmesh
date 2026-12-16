@@ -22,11 +22,13 @@ public sealed class OrganicSteering
 {
     private const float DegToRad = MathF.PI / 180f;
     private const float RadToDeg = 180f / MathF.PI;
-    private const float MaxYawRate = 5.5f;
-    private const float MaxYawAccel = 18.0f;
+    private const float MaxYawRate = 8.5f;
+    private const float MaxYawAccel = 32.0f;
     private const float ChordPeriod = 0.11f;
 
     private static readonly float[] CandidateLateralOffsets = [-2.4f, -1.6f, -0.9f, 0f, 0.9f, 1.6f, 2.4f];
+
+    private readonly List<long> _raycastPathScratch = new(32);
 
     private Vector3? _prevPos;
     private float _speedEma = 6.0f;
@@ -73,7 +75,6 @@ public sealed class OrganicSteering
         DtNavMeshQuery? navQuery = null,
         IDtQueryFilter? navFilter = null)
     {
-        _ = legacyMode;
         dt = Math.Clamp(dt, 1f / 240f, 0.1f);
         _jumpCooldown = MathF.Max(0f, _jumpCooldown - dt);
 
@@ -96,7 +97,7 @@ public sealed class OrganicSteering
 
         // Scale lookahead and chord-sagitta envelope up for 3D aerial mount kinematics
         float lookahead;
-        float maxChordSagitta = 0.65f;
+        float maxChordSagitta = 0.35f;
         if (isFlying)
         {
             lookahead = Math.Clamp(_speedEma * 0.62f * turnAtten, 3.5f, 13.5f);
@@ -107,10 +108,21 @@ public sealed class OrganicSteering
         }
         else
         {
-            lookahead = Math.Clamp(_speedEma * 0.42f * turnAtten, 1.4f, 6.5f);
+            lookahead = Math.Clamp(_speedEma * 0.26f * turnAtten, 1.0f, 3.2f);
         }
 
-        var (rawTarget, distToForcedOrEnd) = SamplePathTarget(playerPos, waypoints, lookahead, applyChordSafety: true, maxChordSagitta);
+        var (rawTarget, distToForcedOrEnd) = SamplePathTarget(playerPos, waypoints, lookahead, isFlying, applyChordSafety: true, maxChordSagitta);
+
+        long playerPolyRef = 0;
+        if (!isFlying && navQuery != null && navFilter != null)
+        {
+            navQuery.FindNearestPoly(playerPos.SystemToRecast(), new(0.8f, 2.0f, 0.8f), navFilter, out playerPolyRef, out _, out _);
+            if (playerPolyRef != 0 && waypoints.Count > 0 && Vector3.DistanceSquared(rawTarget, waypoints[0].Position) > 0.04f
+                && !HasClearGroundLineOfSight(navQuery, navFilter, playerPolyRef, playerPos, rawTarget))
+            {
+                rawTarget = waypoints[0].Position;
+            }
+        }
 
         Vector2 fwdXZ = new(rawTarget.X - playerPos.X, rawTarget.Z - playerPos.Z);
         float fwdLen = fwdXZ.Length();
@@ -130,7 +142,8 @@ public sealed class OrganicSteering
                 dynamicCostField,
                 esdf,
                 navQuery,
-                navFilter);
+                navFilter,
+                playerPolyRef);
         }
         else
         {
@@ -139,7 +152,7 @@ public sealed class OrganicSteering
         }
 
         bool shouldJump = false;
-        if (!isFlying && cfg.EnableAnticipatoryCurbJump && _jumpCooldown <= 0f && _speedEma >= 4.0f && distToForcedOrEnd > 0.8f && waypoints.Count > 0)
+        if (!isFlying && cfg.EnableAnticipatoryCurbJump && _jumpCooldown <= 0f && _speedEma >= 4.0f && distToForcedOrEnd > 1.5f && MathF.Abs(cornerAngle) <= 25f * DegToRad && waypoints.Count > 0)
         {
             shouldJump = ShouldTriggerAnticipatoryJump(playerPos, fwdXZ, waypoints, navQuery, navFilter);
             if (shouldJump)
@@ -148,7 +161,10 @@ public sealed class OrganicSteering
 
         float rawHorizDist = MathF.Max(0.25f, FlatDist(playerPos, rawTarget));
         float targetYaw = MathF.Atan2(rawTarget.X - playerPos.X, rawTarget.Z - playerPos.Z);
-        if (!_hasYaw || distToForcedOrEnd < 1.2f)
+        if (!_hasYaw
+            || distToForcedOrEnd < 2.2f
+            || MathF.Abs(cornerAngle) > 45f * DegToRad
+            || MathF.Abs(NormalizeAngle(targetYaw - _smoothedYaw)) > 50f * DegToRad)
         {
             _smoothedYaw = targetYaw;
             _yawRate = 0f;
@@ -159,7 +175,7 @@ public sealed class OrganicSteering
             float maxRate = isFlying ? 4.2f : MaxYawRate;
             float maxAccel = isFlying ? 12.0f : MaxYawAccel;
             float yawErr = NormalizeAngle(targetYaw - _smoothedYaw);
-            float desiredRate = Math.Clamp(yawErr * 9.0f, -maxRate, maxRate);
+            float desiredRate = Math.Clamp(yawErr * 12.0f, -maxRate, maxRate);
             float maxDeltaRate = maxAccel * dt;
             _yawRate += Math.Clamp(desiredRate - _yawRate, -maxDeltaRate, maxDeltaRate);
             float step = _yawRate * dt;
@@ -174,14 +190,13 @@ public sealed class OrganicSteering
             rawTarget.Y,
             playerPos.Z + MathF.Cos(_smoothedYaw) * rawHorizDist);
 
-        // rmiWalk inputs are always camera-relative in FFXIV (both Legacy and Standard).
-        // Engage custom chord duty-cycling strictly inside the forward cone where WalkForward > 0.
+        // Engage custom chord duty-cycling only in Legacy mode within a forward straight-away cone.
         bool useCustomWalk = false;
         float walkLeft = 0f;
         float walkForward = 1f;
         float deadbandRad = cfg.ChordDeadbandDeg * DegToRad;
 
-        if (!isFlying && cameraDirHRad.HasValue && distToForcedOrEnd > 1.5f && deadbandRad > 0.01f)
+        if (!isFlying && legacyMode && cameraDirHRad.HasValue && distToForcedOrEnd > 2.5f && MathF.Abs(cornerAngle) < 20f * DegToRad && deadbandRad > 0.01f)
         {
             float camForwardYaw = NormalizeAngle(cameraDirHRad.Value + MathF.PI);
             float relCamYaw = NormalizeAngle(_smoothedYaw - camForwardYaw);
@@ -189,8 +204,9 @@ public sealed class OrganicSteering
             if (MathF.Abs(relCamYaw) < deadbandRad)
             {
                 useCustomWalk = true;
-                float smallDeadband = 3.2f * DegToRad;
-                if (MathF.Abs(relCamYaw) < smallDeadband)
+                float crossTrack = waypoints.Count > 0 ? PointToSegmentDistXZ(waypoints[0].Position, playerPos, steeringTarget) : 0f;
+                float smallDeadband = 2.0f * DegToRad;
+                if (MathF.Abs(relCamYaw) < smallDeadband && crossTrack < 0.25f)
                 {
                     walkLeft = 0f;
                     walkForward = 1f;
@@ -199,7 +215,7 @@ public sealed class OrganicSteering
                 else
                 {
                     _chordTimer = (_chordTimer + dt) % ChordPeriod;
-                    float duty = Math.Clamp(MathF.Abs(relCamYaw) / deadbandRad, 0.15f, 1.0f);
+                    float duty = Math.Clamp(MathF.Abs(relCamYaw) / (MathF.PI * 0.25f), 0f, 1f);
                     if (_chordTimer < duty * ChordPeriod)
                     {
                         const float invSqrt2 = 0.70710677f;
@@ -225,7 +241,7 @@ public sealed class OrganicSteering
 
         // Saccadic camera lead with minimum-jerk bell-shaped angular velocity profile
         float camLeadDist = lookahead + _speedEma * (cfg.SaccadicCameraLeadMs * 0.001f);
-        var (camLookTarget, _) = SamplePathTarget(playerPos, waypoints, camLeadDist, applyChordSafety: false, maxChordSagitta);
+        var (camLookTarget, _) = SamplePathTarget(playerPos, waypoints, camLeadDist, isFlying, applyChordSafety: false, maxChordSagitta);
         float camDesiredAz = NormalizeAngle(MathF.Atan2(camLookTarget.X - playerPos.X, camLookTarget.Z - playerPos.Z) + MathF.PI);
 
         float camSpeedH;
@@ -310,7 +326,8 @@ public sealed class OrganicSteering
         Gpu.DynamicEntityCostField costField,
         Gpu.EsdfField? esdf,
         DtNavMeshQuery? navQuery,
-        IDtQueryFilter? navFilter)
+        IDtQueryFilter? navFilter,
+        long playerPolyRef)
     {
         float avoidFade = Math.Clamp((MathF.Min(distToForcedOrEnd, distToFinal) - 1.5f) / 3.0f, 0f, 1f);
         var rightXZ = new Vector2(-fwdXZ.Y, fwdXZ.X);
@@ -367,9 +384,10 @@ public sealed class OrganicSteering
 
                 if (navQuery != null && navFilter != null)
                 {
-                    navQuery.FindNearestPoly(candTarget.SystemToRecast(), new(0.45f, 1.5f, 0.45f), navFilter, out var polyRef, out _, out var isOverPoly);
-                    if (polyRef == 0 || !isOverPoly)
-                        score += 25f;
+                    navQuery.FindNearestPoly(candTarget.SystemToRecast(), new(0.45f, 1.5f, 0.45f), navFilter, out var polyRef, out var candPt, out var isOverPoly);
+                    if (polyRef == 0 || !isOverPoly || MathF.Abs(candPt.Y - playerPos.Y) > 0.75f
+                        || (playerPolyRef != 0 && !HasClearGroundLineOfSight(navQuery, navFilter, playerPolyRef, playerPos, candTarget)))
+                        score += 40f;
                 }
 
                 if (score < bestScore)
@@ -415,6 +433,12 @@ public sealed class OrganicSteering
                 if (!isOver)
                     deflected = nearestPt.RecastToSystem();
             }
+            if (MathF.Abs(deflected.Y - playerPos.Y) > 0.75f
+                || (playerPolyRef != 0 && !HasClearGroundLineOfSight(navQuery, navFilter, playerPolyRef, playerPos, deflected)))
+            {
+                _avoidOffsetEma *= 0.5f;
+                return steeringTarget;
+            }
         }
 
         return deflected;
@@ -438,7 +462,7 @@ public sealed class OrganicSteering
             float flatRun = FlatDist(prev, cur);
             float dy = cur.Y - prev.Y;
 
-            if (dy is >= 0.35f and <= 1.15f && flatRun <= 1.8f)
+            if (dy is >= 0.42f and <= 1.05f && flatRun <= 1.2f && dy / MathF.Max(0.1f, flatRun) >= 0.65f)
             {
                 float distToStep = FlatDist(playerPos, i == 0 ? cur : prev);
                 if (distToStep is >= 0.35f and <= 1.9f)
@@ -456,8 +480,8 @@ public sealed class OrganicSteering
             {
                 if (navQuery.GetAttachedNavMesh().GetPolyFlags(aheadRef, out var aheadFlags).Succeeded()
                     && Navmesh.TryGetCurbHeight(aheadFlags, out float curbH)
-                    && curbH >= 0.35f
-                    && aheadPt.Y - playerPos.Y >= 0.25f)
+                    && curbH >= 0.45f
+                    && aheadPt.Y - playerPos.Y is >= 0.38f and <= 1.05f)
                 {
                     return true;
                 }
@@ -467,10 +491,32 @@ public sealed class OrganicSteering
         return false;
     }
 
+    private bool HasClearGroundLineOfSight(DtNavMeshQuery navQuery, IDtQueryFilter navFilter, long startRef, Vector3 from, Vector3 to)
+    {
+        if (startRef == 0)
+            return true;
+
+        _raycastPathScratch.Clear();
+        var hit = new DtRaycastHit { path = _raycastPathScratch };
+        var toRc = to.SystemToRecast();
+        var status = navQuery.Raycast(startRef, from.SystemToRecast(), toRc, navFilter, 0, ref hit, 0);
+        if (!status.Succeeded() || hit.t < 0.999f)
+            return false;
+
+        if (_raycastPathScratch.Count > 0 && navQuery.GetPolyHeight(_raycastPathScratch[^1], toRc, out float endY).Succeeded())
+        {
+            if (MathF.Abs(endY - to.Y) > 0.75f)
+                return false;
+        }
+
+        return true;
+    }
+
     private static (Vector3 Target, float DistToForcedOrEnd) SamplePathTarget(
         Vector3 playerPos,
         IReadOnlyList<Waypoint> waypoints,
         float targetArcDist,
+        bool isFlying,
         bool applyChordSafety,
         float maxChordSagitta)
     {
@@ -487,12 +533,43 @@ public sealed class OrganicSteering
         var chosen = wp0.Position;
         float distToForced = d0;
         bool hitForced = false;
+        int maxSkippedIdx = 0;
+
+        var prevSegXZ = new Vector2(wp0.Position.X - playerPos.X, wp0.Position.Z - playerPos.Z);
+        float prevSegLenXZ = prevSegXZ.Length();
+        if (prevSegLenXZ > 1e-4f)
+            prevSegXZ /= prevSegLenXZ;
+        float cosBendLimit = MathF.Cos(35f * DegToRad);
 
         for (int i = 1; i < waypoints.Count; ++i)
         {
             var cur = waypoints[i];
             float segLen = Vector3.Distance(prev, cur.Position);
             distToForced += segLen;
+
+            if (segLen > 35f || (!isFlying && (MathF.Abs(cur.Position.Y - prev.Y) > 0.45f || MathF.Abs(cur.Position.Y - playerPos.Y) > 0.75f)))
+            {
+                chosen = prev;
+                hitForced = true;
+                break;
+            }
+
+            if (prevSegLenXZ > 1e-4f)
+            {
+                var curSegXZ = new Vector2(cur.Position.X - prev.X, cur.Position.Z - prev.Z);
+                float curLenXZ = curSegXZ.Length();
+                if (curLenXZ > 1e-4f && Vector2.Dot(prevSegXZ, curSegXZ / curLenXZ) < cosBendLimit)
+                {
+                    chosen = prev;
+                    hitForced = true;
+                    break;
+                }
+                if (curLenXZ > 1e-4f)
+                {
+                    prevSegXZ = curSegXZ / curLenXZ;
+                    prevSegLenXZ = curLenXZ;
+                }
+            }
 
             if (accum + segLen >= targetArcDist)
             {
@@ -505,6 +582,7 @@ public sealed class OrganicSteering
             accum += segLen;
             prev = cur.Position;
             chosen = cur.Position;
+            maxSkippedIdx = i;
 
             if (cur.Type != Navmesh.AreaId.Default || i == waypoints.Count - 1)
             {
@@ -518,11 +596,21 @@ public sealed class OrganicSteering
 
         if (applyChordSafety)
         {
-            float sagitta = PointToSegmentDistXZ(wp0.Position, playerPos, chosen);
-            if (sagitta > maxChordSagitta)
+            float maxSagitta = 0f;
+            Vector3 worstWp = wp0.Position;
+            for (int k = 0; k <= maxSkippedIdx; ++k)
             {
-                float scale = Math.Clamp(maxChordSagitta / sagitta, 0f, 1f);
-                chosen = Vector3.Lerp(wp0.Position, chosen, scale);
+                float sag = PointToSegmentDistXZ(waypoints[k].Position, playerPos, chosen);
+                if (sag > maxSagitta)
+                {
+                    maxSagitta = sag;
+                    worstWp = waypoints[k].Position;
+                }
+            }
+            if (maxSagitta > maxChordSagitta)
+            {
+                float scale = Math.Clamp(maxChordSagitta / maxSagitta, 0f, 1f);
+                chosen = Vector3.Lerp(worstWp, chosen, scale);
             }
         }
 

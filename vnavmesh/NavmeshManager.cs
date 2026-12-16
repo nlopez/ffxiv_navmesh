@@ -37,6 +37,9 @@ public sealed class NavmeshManager : IDisposable
 	public bool PathfindInProgress => _numActivePathfinds > 0;
 	public int NumQueuedPathfindRequests => _numActivePathfinds > 0 ? _numActivePathfinds - 1 : 0;
 
+	private readonly List<(List<Waypoint> Path, DateTime TimestampUtc)> _recentBasicPaths = new(4);
+	private readonly object _recentBasicPathsLock = new();
+
 	private DirectoryInfo _cacheDir;
 
 	public unsafe NavmeshManager(DirectoryInfo cacheDir)
@@ -180,7 +183,69 @@ public sealed class NavmeshManager : IDisposable
 	public async Task<List<Vector3>> QueryPathBasic(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)
 	{
 		var result = await QueryPath(from, to, flying, range, externalCancel, avoidCenter, avoidRadius);
+		lock (_recentBasicPathsLock)
+		{
+			if (_recentBasicPaths.Count >= 4)
+				_recentBasicPaths.RemoveAt(0);
+			_recentBasicPaths.Add((result, DateTime.UtcNow));
+		}
 		return [.. result.Select(w => w.Position)];
+	}
+
+	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored)
+	{
+		restored = rawWaypoints;
+		if (rawWaypoints.Count == 0)
+			return false;
+
+		var now = DateTime.UtcNow;
+		var firstPos = rawWaypoints[0].Position;
+		var lastPos = rawWaypoints[^1].Position;
+
+		lock (_recentBasicPathsLock)
+		{
+			for (int i = _recentBasicPaths.Count - 1; i >= 0; --i)
+			{
+				var (cached, ts) = _recentBasicPaths[i];
+				if ((now - ts).TotalSeconds > 15.0)
+				{
+					_recentBasicPaths.RemoveAt(i);
+					continue;
+				}
+				if (cached.Count == 0 || Math.Abs(cached.Count - rawWaypoints.Count) > 2)
+					continue;
+				if (Vector3.DistanceSquared(lastPos, cached[^1].Position) > 0.25f * 0.25f)
+					continue;
+
+				bool firstMatches = Vector3.DistanceSquared(firstPos, cached[0].Position) <= 0.5f * 0.5f
+					|| (cached.Count > 1 && Vector3.DistanceSquared(firstPos, cached[1].Position) <= 0.5f * 0.5f);
+				if (!firstMatches)
+					continue;
+
+				restored = new List<Waypoint>(rawWaypoints.Count);
+				for (int k = 0; k < rawWaypoints.Count; ++k)
+				{
+					var wp = rawWaypoints[k];
+					var area = wp.Type;
+					if (area == Navmesh.AreaId.Default)
+					{
+						for (int c = 0; c < cached.Count; ++c)
+						{
+							if (cached[c].Type != Navmesh.AreaId.Default
+								&& Vector3.DistanceSquared(wp.Position, cached[c].Position) <= 0.05f * 0.05f)
+							{
+								area = cached[c].Type;
+								break;
+							}
+						}
+					}
+					restored.Add(new Waypoint(wp.Position, area));
+				}
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	// note: pixelSize should be power-of-2

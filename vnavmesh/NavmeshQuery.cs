@@ -325,7 +325,7 @@ public class NavmeshQuery
 			var wp = rawWaypoints[i];
 			float segDist = Vector3.Distance(curFrom, wp.Position);
 
-			if (wp.Type != Navmesh.AreaId.Default || segDist < 3.5f)
+			if (wp.Type != Navmesh.AreaId.Default || segDist < 3.5f || segDist > 50f || MathF.Abs(curFrom.Y - wp.Position.Y) > 12f)
 			{
 				output.Add(wp);
 				curFrom = wp.Position;
