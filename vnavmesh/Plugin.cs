@@ -48,7 +48,8 @@ public sealed class Plugin : IDalamudPlugin
         //_wndMain.IsOpen = true;
 
         dalamud.UiBuilder.Draw += Draw;
-        dalamud.UiBuilder.OpenConfigUi += () => _wndMain.IsOpen = true;
+        dalamud.UiBuilder.OpenConfigUi += OpenMainUi;
+        dalamud.UiBuilder.OpenMainUi += OpenMainUi;
 
         var cmd = new CommandInfo(OnCommand)
         {
@@ -86,6 +87,8 @@ public sealed class Plugin : IDalamudPlugin
 
         Service.CommandManager.RemoveHandler("/vnav");
         Service.CommandManager.RemoveHandler("/vnavmesh");
+        Service.PluginInterface.UiBuilder.OpenMainUi -= OpenMainUi;
+        Service.PluginInterface.UiBuilder.OpenConfigUi -= OpenMainUi;
         Service.PluginInterface.UiBuilder.Draw -= Draw;
         WindowSystem.RemoveAllWindows();
 
@@ -116,6 +119,8 @@ public sealed class Plugin : IDalamudPlugin
         _asyncMove.Update();
         _dtrProvider.Update();
     }
+
+    private void OpenMainUi() => _wndMain.IsOpen = true;
 
     private void Draw()
     {
