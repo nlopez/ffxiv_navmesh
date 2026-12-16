@@ -105,6 +105,16 @@ public sealed class OrganicSteering
                 maxChordSagitta = Math.Clamp(airClearance * 0.45f, 0.85f, 2.40f);
             else
                 maxChordSagitta = 1.65f;
+
+            if (waypoints.Count > 0)
+            {
+                float distToFinalXZ = FlatDist(playerPos, waypoints[^1].Position);
+                if (distToFinalXZ < 18f && playerPos.Y > waypoints[^1].Position.Y + 0.5f)
+                {
+                    lookahead = MathF.Min(lookahead, MathF.Max(2.5f, distToFinalXZ * 0.55f));
+                    maxChordSagitta = MathF.Min(maxChordSagitta, Math.Clamp(distToFinalXZ * 0.08f, 0.35f, 1.5f));
+                }
+            }
         }
         else
         {
@@ -600,7 +610,9 @@ public sealed class OrganicSteering
             Vector3 worstWp = wp0.Position;
             for (int k = 0; k <= maxSkippedIdx; ++k)
             {
-                float sag = PointToSegmentDistXZ(waypoints[k].Position, playerPos, chosen);
+                float sag = isFlying
+                    ? PointToSegmentDist3D(waypoints[k].Position, playerPos, chosen)
+                    : PointToSegmentDistXZ(waypoints[k].Position, playerPos, chosen);
                 if (sag > maxSagitta)
                 {
                     maxSagitta = sag;
@@ -631,6 +643,16 @@ public sealed class OrganicSteering
 
         float dot = Math.Clamp(Vector2.Dot(a, b) / (la * lb), -1f, 1f);
         return MathF.Acos(dot);
+    }
+
+    private static float PointToSegmentDist3D(Vector3 p, Vector3 a, Vector3 b)
+    {
+        var ab = b - a;
+        float lenSq = ab.LengthSquared();
+        if (lenSq < 1e-6f)
+            return Vector3.Distance(p, a);
+        float t = Math.Clamp(Vector3.Dot(p - a, ab) / lenSq, 0f, 1f);
+        return Vector3.Distance(a + t * ab, p);
     }
 
     private static float PointToSegmentDistXZ(Vector3 p, Vector3 a, Vector3 b)

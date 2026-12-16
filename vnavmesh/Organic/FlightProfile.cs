@@ -17,6 +17,7 @@ public sealed class FlightProfile
     private readonly RotatedSimplexField _simplex;
     private readonly PheromoneSnapshot _pheromone;
     private readonly Gpu.EsdfField? _esdf;
+    private readonly bool _goalIsGround;
     private readonly Dictionary<long, float> _clearanceCache = new();
 
     public bool UseAnisotropicLimits => _cfg.EnableAnisotropicFlight && _totalFlightXZ >= 18f;
@@ -38,6 +39,7 @@ public sealed class FlightProfile
         _simplex = simplex;
         _pheromone = pheromone;
         _esdf = esdf;
+        _goalIsGround = ProbeDownwardClearance(goalPos) <= 2.5f;
     }
 
     public float EvaluateEdgeCost(Vector3 fromPos, Vector3 toPos, float baseDistance)
@@ -71,10 +73,12 @@ public sealed class FlightProfile
             float distToGoalXZ = FlatDist(mid, _goalPos);
 
             float liftoffFactor = Math.Clamp(1f - distFromStartXZ / 20f, 0f, 1f);
-            float landingFactor = Math.Clamp(1f - distToGoalXZ / 16f, 0f, 1f);
+            float landingFactor = _goalIsGround ? Math.Clamp(1f - distToGoalXZ / 28f, 0f, 1f) : Math.Clamp(1f - distToGoalXZ / 16f, 0f, 1f);
 
             float hClear = MathF.Min(GetGroundClearance(mid), GetGroundClearance(toPos));
-            float endFade = Math.Clamp((MathF.Min(distFromStartXZ, distToGoalXZ) - 3f) / 6f, 0f, 1f);
+            float takeoffFade = Math.Clamp((distFromStartXZ - 3f) / 8f, 0f, 1f);
+            float landingFade = _goalIsGround ? Math.Clamp((distToGoalXZ - 10f) / 14f, 0f, 1f) : Math.Clamp((distToGoalXZ - 3f) / 6f, 0f, 1f);
+            float endFade = MathF.Min(takeoffFade, landingFade);
 
             // Cruise potential well: repel from ground/treetops in cruise, relax near takeoff/landing
             float scaleH = MathF.Max(2f, _cfg.FlightCruiseClearance * 0.45f);
@@ -95,7 +99,15 @@ public sealed class FlightProfile
             else
                 pitchPenalty = 0.30f * MathF.Abs(sinPitch);
 
-            mult += groundPenalty + ceilingPenalty + pitchPenalty;
+            float landingAltPenalty = 0f;
+            if (_goalIsGround && distToGoalXZ < 24f)
+            {
+                float desiredApproachY = _goalPos.Y + MathF.Max(0.75f, distToGoalXZ * 0.25f);
+                float excessLandingAlt = MathF.Max(0f, toPos.Y - (desiredApproachY + 1.0f));
+                landingAltPenalty = (1f - landingFade) * MathF.Min(1.2f, excessLandingAlt * 0.14f);
+            }
+
+            mult += groundPenalty + ceilingPenalty + pitchPenalty + landingAltPenalty;
         }
         else
         {
@@ -107,10 +119,11 @@ public sealed class FlightProfile
         {
             if (_esdf.Sample3D(mid, out float dist3D, out _) && dist3D < _cfg.EsdfFlightRepulsionRadius)
             {
-                float distFromEnds = MathF.Min(FlatDist(mid, _startPos), FlatDist(mid, _goalPos));
-                float endFade = Math.Clamp((distFromEnds - 2.5f) / 5.0f, 0f, 1f);
+                float esdfStartFade = Math.Clamp((FlatDist(mid, _startPos) - 2.5f) / 5.0f, 0f, 1f);
+                float esdfGoalFade = _goalIsGround ? Math.Clamp((FlatDist(mid, _goalPos) - 10f) / 14f, 0f, 1f) : Math.Clamp((FlatDist(mid, _goalPos) - 2.5f) / 5.0f, 0f, 1f);
+                float esdfEndFade = MathF.Min(esdfStartFade, esdfGoalFade);
                 float u = 1f - dist3D / _cfg.EsdfFlightRepulsionRadius;
-                mult += endFade * 0.65f * _cfg.EsdfFlightRepulsionWeight * u * u;
+                mult += esdfEndFade * 0.65f * _cfg.EsdfFlightRepulsionWeight * u * u;
             }
         }
 

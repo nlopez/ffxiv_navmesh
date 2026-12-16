@@ -122,7 +122,7 @@ public static class ArrivalDispersion
             float r = SampleTruncatedGaussian(rng, rMid, rSigma, rMin, rMax);
             float dTheta = SampleTruncatedGaussian(rng, 0f, angleSigma, -maxAngleOffset, maxAngleOffset);
             float ang = baseAngle + dTheta;
-            float dy = range > 0f ? 0.3f + rng.NextSingle() * 0.7f : 0f;
+            float dy = 0f;
 
             var candidate = new Vector3(
                 to.X + MathF.Cos(ang) * r,

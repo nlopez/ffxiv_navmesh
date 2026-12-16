@@ -32,6 +32,8 @@ public static class FlightTrajectorySmoother
         if (pts.Count < 2)
             return rawPoints;
 
+        bool goalIsGround = ProbeDownwardClearance(volume, pts[^1], 6f) <= 2.5f;
+
         // If A* collapsed to 2 endpoints over a long distance, seed a gentle liftoff-cruise-flare arc when unobstructed
         if (pts.Count == 2 && cfg.EnableAnisotropicFlight)
         {
@@ -52,6 +54,9 @@ public static class FlightTrajectorySmoother
             }
         }
 
+        if (goalIsGround && pts.Count >= 2)
+            TryInsertLandingApproach(volume, pts, avoidCenter, avoidRadius);
+
         if (pts.Count < 3)
             return pts;
 
@@ -61,9 +66,9 @@ public static class FlightTrajectorySmoother
         for (int pass = 0; pass < 5; ++pass)
         {
             ApplyBankedTurnPass(volume, work, avoidCenter, avoidRadius);
-            ApplyPitchFlarePass(volume, work, avoidCenter, avoidRadius);
+            ApplyPitchFlarePass(volume, work, goalIsGround, avoidCenter, avoidRadius);
             if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
-                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, avoidCenter, avoidRadius);
+                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, avoidCenter, avoidRadius);
         }
 
         // Light collinear cleanup preserving curves and flare points
@@ -111,8 +116,9 @@ public static class FlightTrajectorySmoother
         var a = pts[0];
         var b = pts[1];
         float cruiseY = MathF.Max(a.Y, b.Y) + MathF.Min(cruiseClearance * 0.5f, 10f);
+        float t2 = MathF.Min(0.75f, MathF.Max(0.50f, 1f - 20f / MathF.Max(1f, FlatDist(a, b))));
         var p1 = new Vector3(a.X + (b.X - a.X) * 0.20f, cruiseY, a.Z + (b.Z - a.Z) * 0.20f);
-        var p2 = new Vector3(a.X + (b.X - a.X) * 0.80f, cruiseY, a.Z + (b.Z - a.Z) * 0.80f);
+        var p2 = new Vector3(a.X + (b.X - a.X) * t2, cruiseY, a.Z + (b.Z - a.Z) * t2);
 
         if (IsEmpty(volume, p1) && IsEmpty(volume, p2)
             && HasClearLine(volume, a, p1, avoidCenter, avoidRadius)
@@ -190,7 +196,7 @@ public static class FlightTrajectorySmoother
         }
     }
 
-    private static void ApplyPitchFlarePass(VoxelMap volume, List<Vector3> pts, Vector3? avoidCenter, float avoidRadius)
+    private static void ApplyPitchFlarePass(VoxelMap volume, List<Vector3> pts, bool goalIsGround, Vector3? avoidCenter, float avoidRadius)
     {
         var endPos = pts[^1];
         for (int i = 1; i < pts.Count - 1; ++i)
@@ -208,16 +214,15 @@ public static class FlightTrajectorySmoother
 
             float targetY = (prev.Y * d2 + next.Y * d1) / (d1 + d2);
 
-            // Late parabolic landing flare inside the final 20 yalms when descending to destination
+            // Concave landing glide slope inside the final 22 yalms when descending to a ground destination
             float distToEndXZ = FlatDist(cur, endPos);
-            if (distToEndXZ < 20f && prev.Y > endPos.Y + 1.5f)
+            if (goalIsGround && distToEndXZ < 22f && cur.Y > endPos.Y + 0.5f)
             {
-                float frac = Math.Clamp(distToEndXZ / 20f, 0f, 1f);
-                float flareBias = (1f - frac) * frac * 2.5f;
-                targetY = MathF.Max(targetY, endPos.Y + flareBias + (prev.Y - endPos.Y) * frac * 0.5f);
+                float glideY = endPos.Y + MathF.Max(0.55f, distToEndXZ * 0.20f);
+                targetY = MathF.Min(targetY, glideY);
             }
 
-            if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || distToEndXZ < 20f)
+            if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ < 22f))
             {
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
                 TryMovePoint(volume, pts, i, desired, avoidCenter, avoidRadius);
@@ -230,6 +235,7 @@ public static class FlightTrajectorySmoother
         Gpu.EsdfField esdf,
         List<Vector3> pts,
         in OrganicConfigSnapshot cfg,
+        bool goalIsGround,
         Vector3? avoidCenter,
         float avoidRadius)
     {
@@ -243,18 +249,88 @@ public static class FlightTrajectorySmoother
         for (int i = 1; i < pts.Count - 1; ++i)
         {
             var cur = pts[i];
-            float distToEnd = MathF.Min(Vector3.Distance(cur, startPos), Vector3.Distance(cur, endPos));
-            float endFade = Math.Clamp((distToEnd - 2.5f) / 5.0f, 0f, 1f);
+            float startFade = Math.Clamp((Vector3.Distance(cur, startPos) - 2.5f) / 5.0f, 0f, 1f);
+            float goalDistXZ = FlatDist(cur, endPos);
+            float goalFade = goalIsGround
+                ? Math.Clamp((goalDistXZ - 10f) / 14f, 0f, 1f)
+                : Math.Clamp((Vector3.Distance(cur, endPos) - 2.5f) / 5.0f, 0f, 1f);
+            float endFade = MathF.Min(startFade, goalFade);
             if (endFade <= 0f)
                 continue;
 
             if (!esdf.Sample3D(cur, out float dist, out var grad) || dist >= radius || grad == Vector3.Zero)
                 continue;
 
+            if (goalIsGround && goalDistXZ < 28f && grad.Y > 0f)
+            {
+                grad.Y *= goalFade;
+                if (grad.LengthSquared() < 1e-6f)
+                    continue;
+            }
+
             float u = 1f - dist / radius;
             float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
             TryMovePoint(volume, pts, i, cur + grad * pushMag, avoidCenter, avoidRadius);
         }
+    }
+
+    private static void TryInsertLandingApproach(
+        VoxelMap volume,
+        List<Vector3> pts,
+        Vector3? avoidCenter,
+        float avoidRadius)
+    {
+        var a = pts[^2];
+        var b = pts[^1];
+        float segXZ = FlatDist(a, b);
+        float dy = a.Y - b.Y;
+        if (segXZ <= 7.0f || dy <= segXZ * 0.25f + 0.8f)
+            return;
+
+        float backDist = MathF.Min(6.5f, segXZ * 0.45f);
+        float frac = backDist / segXZ;
+        float px = b.X + (a.X - b.X) * frac;
+        float pz = b.Z + (a.Z - b.Z) * frac;
+        float chordY = b.Y + dy * frac;
+        float targetGlideY = b.Y + MathF.Max(0.65f, backDist * 0.20f);
+        float maxCandY = chordY - 0.5f;
+        if (maxCandY <= targetGlideY)
+            return;
+
+        float stepY = (maxCandY - targetGlideY) / 3f;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            float y = targetGlideY + stepY * attempt;
+            var cand = new Vector3(px, y, pz);
+            if (IsEmpty(volume, cand)
+                && HasClearLine(volume, a, cand, avoidCenter, avoidRadius)
+                && HasClearLine(volume, cand, b, avoidCenter, avoidRadius))
+            {
+                pts.Insert(pts.Count - 1, cand);
+                return;
+            }
+        }
+    }
+
+    private static float ProbeDownwardClearance(VoxelMap volume, Vector3 pos, float maxDepth = 6f)
+    {
+        float minY = pos.Y - maxDepth;
+        var probe = pos;
+
+        for (int step = 0; step < 8 && probe.Y >= minY; ++step)
+        {
+            var leaf = volume.FindLeafVoxel(probe);
+            if (leaf.voxel == VoxelMap.InvalidVoxel)
+                break;
+
+            var bounds = volume.VoxelBounds(leaf.voxel, 0f);
+            if (!leaf.empty)
+                return MathF.Max(0f, pos.Y - bounds.max.Y);
+
+            probe.Y = bounds.min.Y - 0.1f;
+        }
+
+        return maxDepth;
     }
 
     private static void TryMovePoint(VoxelMap volume, List<Vector3> pts, int index, Vector3 desired, Vector3? avoidCenter, float avoidRadius)
