@@ -391,10 +391,12 @@ public class NavmeshBuilder : IDisposable
 
         bool generateLedgeDrops = Settings.GenerateEdgeClimbLinks
             || (Service.Config.EnableOrganicMovement && Service.Config.EnableLedgeDropLinks);
-        var builderResult = (keepIntermediates || generateLedgeDrops || Settings.GenerateEdgeJumpLinks)
+        var builderResult = keepIntermediates
             ? new RcBuilderResult(x, z, shf, chf, cset, pmesh, dmesh, Telemetry)
             : null;
-        var bl = builderResult != null ? new JumpLinkBuilder([builderResult]) : null;
+        var bl = (generateLedgeDrops || Settings.GenerateEdgeJumpLinks)
+            ? new FastJumpLinkBuilder(shf, pmesh, dmesh)
+            : null;
 
         void addConnections(List<JumpLink> links)
         {
