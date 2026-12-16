@@ -8,7 +8,7 @@ public static class OpenSimplex2
 {
     private const float Root3Over3 = 0.577350269189626f;
     private const float Skew3D = 2f / 3f;
-    private const float Norm3D = 1f / 0.012f;
+    private const float Norm3D = 1f / 0.0192f;
 
     // 24 unit-length-normalized 3D edge gradients (padded to 32 for bitmasking)
     private static readonly Vector3[] Gradients3D = BuildGradients();

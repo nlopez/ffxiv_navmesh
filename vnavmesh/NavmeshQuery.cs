@@ -10,6 +10,8 @@ using System.Threading;
 
 namespace Navmesh;
 
+public readonly record struct PathQueryResult(List<Waypoint> Waypoints, bool TargetDispersed);
+
 public class NavmeshQuery
 {
 	private class IntersectQuery : IDtPolyQuery
@@ -146,6 +148,9 @@ public class NavmeshQuery
 	}
 
 	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
+		=> PathfindMeshWithMeta(from, to, useRaycast, useStringPulling, range, cancel, filter, cameraForwardYaw, avoidCenter, avoidRadius).Waypoints;
+
+	public PathQueryResult PathfindMeshWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
 	{
 		filter ??= _pathFilter;
 		var cfg = Service.Config.CreateOrganicSnapshot();
@@ -170,7 +175,7 @@ public class NavmeshQuery
 		if (startRef == 0 || endRef == 0)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find polygon on a mesh");
-			return [];
+			return new([], false);
 		}
 
 		var timer = Timer.Create();
@@ -195,7 +200,7 @@ public class NavmeshQuery
 		if (_lastPath.Count == 0)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find path on mesh");
-			return [];
+			return new([], false);
 		}
 		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
 
@@ -228,10 +233,7 @@ public class NavmeshQuery
 			res.Add(new(targetPos));
 		}
 
-		if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f)
-			Pheromones.DepositPath(res.Select(w => w.Position).ToList(), decaySeconds: cfg.PheromoneDecaySeconds);
-
-		return res;
+		return new(res, targetDispersed);
 	}
 
 	private Navmesh.AreaId GetAreaId(long refs)
@@ -241,11 +243,14 @@ public class NavmeshQuery
 	}
 
 	public List<Waypoint> PathfindVolume(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
+		=> PathfindVolumeWithMeta(from, to, useRaycast, useStringPulling, cancel, avoidCenter, avoidRadius, range).Waypoints;
+
+	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
 	{
 		if (VolumeQuery == null)
 		{
-			Service.Log.Error($"Nav volume was not built");
-			return [];
+			Service.Log.Error($"Navmesh was built without volume, MoveTo failed");
+			return new([], false);
 		}
 
 		var cfg = Service.Config.CreateOrganicSnapshot();
@@ -263,13 +268,14 @@ public class NavmeshQuery
 		if (endVoxel == VoxelMap.InvalidVoxel && targetDispersed)
 		{
 			targetPos = to;
+			targetDispersed = false;
 			endVoxel = FindNearestVolumeVoxel(targetPos);
 		}
 		Service.Log.Debug($"[pathfind] voxel {startVoxel:X} -> {endVoxel:X}");
 		if (startVoxel == VoxelMap.InvalidVoxel || endVoxel == VoxelMap.InvalidVoxel)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find empty voxel");
-			return [];
+			return new([], false);
 		}
 
 		Organic.FlightProfile? flightProfile = null;
@@ -285,7 +291,7 @@ public class NavmeshQuery
 		if (voxelPath.Count == 0)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
-			return [];
+			return new([], false);
 		}
 		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
 
@@ -295,10 +301,83 @@ public class NavmeshQuery
 		if (cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing)
 			pts = Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, pts, cfg, avoidCenter, avoidRadius, Esdf);
 
-		if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f)
-			Pheromones.DepositPath(pts, spacing: 6.0f, amount: 0.55f, decaySeconds: cfg.PheromoneDecaySeconds);
+		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
+	}
 
-		return pts.Select(p => new Waypoint(p)).ToList();
+	/// <summary>
+	/// Re-projects and portal-relaxes raw ground waypoint lists passed directly via Path.MoveTo IPC
+	/// while preserving tight intermediate triggers and exact final coordinates.
+	/// </summary>
+	public List<Waypoint> RelaxRawWaypoints(Vector3 startPos, List<Waypoint> rawWaypoints, in Organic.OrganicConfigSnapshot cfg)
+	{
+		if (rawWaypoints.Count == 0 || !cfg.EnableOrganicMovement || !cfg.EnableRawPathRelaxation || !cfg.EnableElasticRelaxation)
+			return rawWaypoints;
+
+		var query = new DtNavMeshQuery(MeshQuery.GetAttachedNavMesh());
+		var opt = new DtFindPathOption(DtDefaultQueryHeuristic.Default, 0, 0);
+		var rng = Random.Shared;
+		var output = new List<Waypoint>(rawWaypoints.Count * 2);
+		var curFrom = startPos;
+		var segCorridor = new List<long>(32);
+
+		for (int i = 0; i < rawWaypoints.Count; ++i)
+		{
+			var wp = rawWaypoints[i];
+			float segDist = Vector3.Distance(curFrom, wp.Position);
+
+			if (wp.Type != Navmesh.AreaId.Default || segDist < 3.5f)
+			{
+				output.Add(wp);
+				curFrom = wp.Position;
+				continue;
+			}
+
+			query.FindNearestPoly(curFrom.SystemToRecast(), new(2f, 4f, 2f), _reachableFilter, out long rStart, out _, out _);
+			query.FindNearestPoly(wp.Position.SystemToRecast(), new(2f, 4f, 2f), _reachableFilter, out long rEnd, out _, out _);
+			if (rStart == 0 || rEnd == 0)
+			{
+				output.Add(wp);
+				curFrom = wp.Position;
+				continue;
+			}
+
+			segCorridor.Clear();
+			query.FindPath(rStart, rEnd, curFrom.SystemToRecast(), wp.Position.SystemToRecast(), _reachableFilter, ref segCorridor, opt);
+			if (segCorridor.Count <= 1 || segCorridor[^1] != rEnd)
+			{
+				output.Add(wp);
+				curFrom = wp.Position;
+				continue;
+			}
+
+			var relaxed = Organic.ElasticPortalRelaxer.RelaxPath(query, curFrom, wp.Position, segCorridor, cfg, rng, esdf: Esdf);
+			if (relaxed == null || relaxed.Count < 2)
+			{
+				output.Add(wp);
+				curFrom = wp.Position;
+				continue;
+			}
+
+			// Guard against detours around triggers: only accept if relaxed arc stays within 1.07x raw chord distance
+			float relaxedLen = 0f;
+			for (int k = 1; k < relaxed.Count; ++k)
+				relaxedLen += Vector3.Distance(relaxed[k - 1].Position, relaxed[k].Position);
+
+			if (relaxedLen > segDist * 1.07f)
+			{
+				output.Add(wp);
+				curFrom = wp.Position;
+				continue;
+			}
+
+			// Skip relaxed[0] (clamped curFrom) and append relaxed intermediates + caller's exact waypoint
+			for (int k = 1; k < relaxed.Count - 1; ++k)
+				output.Add(relaxed[k]);
+			output.Add(wp);
+			curFrom = wp.Position;
+		}
+
+		return output.Count > 0 ? output : rawWaypoints;
 	}
 
 	public bool IsPointOnMesh(Vector3 p, float halfExtentY = 5, bool allowUnreachable = true)

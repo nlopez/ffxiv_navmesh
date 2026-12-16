@@ -269,22 +269,41 @@ public sealed class GpuJumpFlood : IDisposable
 
     public TileEsdf3D? ComputeTile3D(Voxelizer vox, float voxelSize)
     {
+        int rawNx = vox.NumX;
+        int rawNy = vox.NumY;
+        int rawNz = vox.NumZ;
+        if (rawNx <= 0 || rawNy <= 0 || rawNz <= 0 || rawNx != rawNz)
+            return null;
+
+        // Downsample fine flight volumes toward ~1.0 yalm ESDF voxels (cuts RAM and cache size by 8x-64x)
+        int stride = 1;
+        for (int cand = 4; cand >= 2; cand >>= 1)
+        {
+            if (voxelSize * cand <= 1.25f && (rawNx % cand) == 0)
+            {
+                stride = cand;
+                break;
+            }
+        }
+
+        int nx = rawNx / stride;
+        int ny = (rawNy + stride - 1) / stride;
+        float dsVoxelSize = voxelSize * stride;
+
         int minSolidY = int.MaxValue;
         int maxSolidY = int.MinValue;
-        int nx = vox.NumX;
-        int ny = vox.NumY;
-        int nz = vox.NumZ;
 
-        for (int z = 0; z < nz; ++z)
+        for (int rz = 0; rz < rawNz; ++rz)
         {
-            for (int x = 0; x < nx; ++x)
+            for (int rx = 0; rx < rawNx; ++rx)
             {
-                for (int y = 0; y < ny; ++y)
+                for (int ry = 0; ry < rawNy; ++ry)
                 {
-                    if (vox.Get(x, y, z).solid)
+                    if (vox.Get(rx, ry, rz).solid)
                     {
-                        if (y < minSolidY) minSolidY = y;
-                        if (y > maxSolidY) maxSolidY = y;
+                        int dy = ry / stride;
+                        if (dy < minSolidY) minSolidY = dy;
+                        if (dy > maxSolidY) maxSolidY = dy;
                     }
                 }
             }
@@ -293,8 +312,10 @@ public sealed class GpuJumpFlood : IDisposable
         if (minSolidY > maxSolidY)
             return null;
 
-        int slabMinY = Math.Max(0, minSolidY - 8);
-        int slabMaxY = Math.Min(ny - 1, maxSolidY + 24);
+        int padBelow = Math.Max(4, (int)MathF.Ceiling(8f / dsVoxelSize));
+        int padAbove = Math.Max(8, (int)MathF.Ceiling(24f / dsVoxelSize));
+        int slabMinY = Math.Max(0, minSolidY - padBelow);
+        int slabMaxY = Math.Min(ny - 1, maxSolidY + padAbove);
         int slabY = ((slabMaxY - slabMinY + 1 + 3) / 4) * 4;
         slabY = Math.Min(ny - slabMinY, Math.Max(4, slabY));
         if ((slabY & 3) != 0)
@@ -303,18 +324,33 @@ public sealed class GpuJumpFlood : IDisposable
             slabY = Math.Min(ny - slabMinY, (slabY + 3) & ~3);
         }
 
-        int totalVoxels = nx * slabY * nz;
+        int totalVoxels = nx * slabY * nx;
         int wordCount = (totalVoxels + 31) / 32;
         var seedBits = new uint[wordCount];
 
-        for (int z = 0; z < nz; ++z)
+        for (int z = 0; z < nx; ++z)
         {
             for (int x = 0; x < nx; ++x)
             {
                 int baseLinear = (z * nx + x) * slabY;
                 for (int ly = 0; ly < slabY; ++ly)
                 {
-                    if (vox.Get(x, slabMinY + ly, z).solid)
+                    int gy = slabMinY + ly;
+                    bool blockSolid = false;
+                    int rx0 = x * stride, rx1 = Math.Min(rawNx, rx0 + stride);
+                    int ry0 = gy * stride, ry1 = Math.Min(rawNy, ry0 + stride);
+                    int rz0 = z * stride, rz1 = Math.Min(rawNz, rz0 + stride);
+
+                    for (int rz = rz0; rz < rz1 && !blockSolid; ++rz)
+                        for (int rx = rx0; rx < rx1 && !blockSolid; ++rx)
+                            for (int ry = ry0; ry < ry1; ++ry)
+                                if (vox.Get(rx, ry, rz).solid)
+                                {
+                                    blockSolid = true;
+                                    break;
+                                }
+
+                    if (blockSolid)
                     {
                         int vIdx = baseLinear + ly;
                         seedBits[vIdx >> 5] |= 1u << (vIdx & 31);
@@ -328,15 +364,15 @@ public sealed class GpuJumpFlood : IDisposable
         {
             lock (_gpu.SyncRoot)
             {
-                RunGpu3D(seedBits, nx, slabY, voxelSize, outData);
+                RunGpu3D(seedBits, nx, slabY, dsVoxelSize, outData);
             }
         }
         else
         {
-            ComputeTile3DCpu(seedBits, nx, slabY, voxelSize, MaxDist3D, outData);
+            ComputeTile3DCpu(seedBits, nx, slabY, dsVoxelSize, MaxDist3D, outData);
         }
 
-        return new TileEsdf3D(nx, slabY, slabMinY, voxelSize, MaxDist3D, outData);
+        return new TileEsdf3D(nx, slabY, slabMinY, dsVoxelSize, MaxDist3D, outData);
     }
 
     private void Ensure3DBuffers(int totalVoxels, int wordCount)
@@ -446,8 +482,7 @@ public sealed class GpuJumpFlood : IDisposable
         pingIsSrc = !pingIsSrc;
     }
 
-    // Exact Felzenszwalb-Huttenlocher 1D squared Euclidean Distance Transform CPU fallback
-    private static void Edt1D(ReadOnlySpan<float> f, Span<float> d, int n, int[] v, float[] z)
+    internal static void Edt1D(ReadOnlySpan<float> f, Span<float> d, int n, Span<int> v, Span<float> z)
     {
         const float Inf = 1e20f;
         int k = 0;

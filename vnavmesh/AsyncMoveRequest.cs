@@ -1,6 +1,5 @@
 ﻿using Navmesh.Movement;
 using System;
-using System.Collections.Generic;
 using System.Numerics;
 using System.Threading.Tasks;
 
@@ -10,7 +9,7 @@ public class AsyncMoveRequest : IDisposable
 {
 	private NavmeshManager _manager;
 	private FollowPath _follow;
-	private Task<List<Waypoint>>? _pendingTask;
+	private Task<PathQueryResult>? _pendingTask;
 	private bool _pendingFly;
 	private float _pendingDestRange;
 	private Vector3 _pendingOriginalDest;
@@ -53,12 +52,11 @@ public class AsyncMoveRequest : IDisposable
 			Service.Log.Information($"Pathfinding complete");
 			try
 			{
+				var result = _pendingTask.Result;
 				_activeOriginalDest = _pendingOriginalDest;
 				_activeDestRange = _pendingDestRange;
-				float destTolerance = (Service.Config.EnableOrganicMovement && Service.Config.EnableArrivalDispersion && _pendingDestRange > 0f)
-					? 0f
-					: _pendingDestRange;
-				_follow.Move(_pendingTask.Result, !_pendingFly, destTolerance);
+				float destTolerance = result.TargetDispersed ? 0f : _pendingDestRange;
+				_follow.Move(result.Waypoints, !_pendingFly, destTolerance, alreadyOrganic: true);
 			}
 			catch (Exception ex)
 			{
@@ -80,7 +78,7 @@ public class AsyncMoveRequest : IDisposable
 		var toleranceStr = range > 0 ? $" within {range}y" : "";
 
 		Service.Log.Info($"Queueing {(fly ? "fly" : "move")}-to {dest:f3}{toleranceStr}");
-		_pendingTask = _manager.QueryPath(Service.ObjectTable.LocalPlayer?.Position ?? default, dest, fly, range: range);
+		_pendingTask = _manager.QueryPathWithMeta(Service.ObjectTable.LocalPlayer?.Position ?? default, dest, fly, range: range);
 		_pendingFly = fly;
 		_pendingDestRange = range;
 		_pendingOriginalDest = dest;

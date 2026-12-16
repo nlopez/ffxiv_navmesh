@@ -1,5 +1,22 @@
 namespace Navmesh.Organic;
 
+public enum OrganicPreset
+{
+    Subtle = 0,
+    Natural = 1,
+    HighVariance = 2,
+    Custom = 3,
+}
+
+public enum OrganicHeatmapMode
+{
+    Off = 0,
+    SimplexAndPheromone = 1,
+    TerrainDesirePath = 2,
+    Esdf2D = 3,
+    CrowdAvoidance = 4,
+}
+
 public readonly record struct OrganicConfigSnapshot(
     bool EnableOrganicMovement,
     float RandomnessMultiplier,
@@ -18,9 +35,11 @@ public readonly record struct OrganicConfigSnapshot(
     float ElasticCurvatureWeight,
     float ElasticDriftWeight,
     float ElasticDriftSigma,
+    bool EnableRawPathRelaxation,
     bool EnableTerrainDesirePath,
     float TerrainClearanceWeight,
     float TerrainRoughnessWeight,
+    bool EnableLedgeDropLinks,
     bool EnableOrganicSteering,
     float SaccadicCameraLeadMs,
     float ChordDeadbandDeg,

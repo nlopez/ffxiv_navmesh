@@ -72,6 +72,64 @@ public class Config
     public float DynamicEntityAvoidanceWeight = 1.6f;
     public float DynamicEntityMaxDeflection = 2.5f;
 
+    public Organic.OrganicPreset OrganicPreset = Organic.OrganicPreset.Natural;
+    public Organic.OrganicHeatmapMode HeatmapMode = Organic.OrganicHeatmapMode.Off;
+    public bool EnableRawPathRelaxation = true;
+    public bool EnableLedgeDropLinks = true;
+
+    [NonSerialized] public NavmeshManager? ActiveManager;
+    [NonSerialized] public Movement.FollowPath? ActiveFollowPath;
+
+    public void ApplyOrganicPreset(Organic.OrganicPreset preset)
+    {
+        OrganicPreset = preset;
+        switch (preset)
+        {
+            case Organic.OrganicPreset.Subtle:
+                RandomnessMultiplier = 0.45f;
+                SimplexAmplitude = 0.14f;
+                SimplexWavelength = 38f;
+                PheromoneWeight = 0.35f;
+                HomotopyLengthTolerance = 1.06f;
+                PortalMargin = 0.45f;
+                ElasticCurvatureWeight = 2.0f;
+                ElasticDriftSigma = 0.10f;
+                SaccadicCameraLeadMs = 220f;
+                ChordDeadbandDeg = 8f;
+                ExactTargetJitter = 0.12f;
+                break;
+
+            case Organic.OrganicPreset.Natural:
+                RandomnessMultiplier = 0.85f;
+                SimplexAmplitude = 0.24f;
+                SimplexWavelength = 32f;
+                PheromoneWeight = 0.60f;
+                HomotopyLengthTolerance = 1.10f;
+                PortalMargin = 0.55f;
+                ElasticCurvatureWeight = 2.5f;
+                ElasticDriftSigma = 0.20f;
+                SaccadicCameraLeadMs = 320f;
+                ChordDeadbandDeg = 12f;
+                ExactTargetJitter = 0.20f;
+                break;
+
+            case Organic.OrganicPreset.HighVariance:
+                RandomnessMultiplier = 1.00f;
+                SimplexAmplitude = 0.38f;
+                SimplexWavelength = 26f;
+                PheromoneWeight = 0.95f;
+                HomotopyLengthTolerance = 1.16f;
+                PortalMargin = 0.70f;
+                ElasticCurvatureWeight = 3.2f;
+                ElasticDriftSigma = 0.30f;
+                SaccadicCameraLeadMs = 420f;
+                ChordDeadbandDeg = 15f;
+                ExactTargetJitter = 0.23f;
+                break;
+        }
+        NotifyModified();
+    }
+
     public Organic.OrganicConfigSnapshot CreateOrganicSnapshot() => new(
         EnableOrganicMovement,
         Math.Clamp(RandomnessMultiplier, 0f, 1f),
@@ -90,9 +148,11 @@ public class Config
         ElasticCurvatureWeight,
         ElasticDriftWeight,
         ElasticDriftSigma,
+        EnableRawPathRelaxation,
         EnableTerrainDesirePath,
         TerrainClearanceWeight,
         TerrainRoughnessWeight,
+        EnableLedgeDropLinks,
         EnableOrganicSteering,
         SaccadicCameraLeadMs,
         ChordDeadbandDeg,
@@ -182,157 +242,158 @@ public class Config
 
             using (ImRaii.Disabled(!EnableOrganicMovement))
             {
-                if (ImGui.Checkbox("Coherent 3D Simplex + Pheromone repulsion", ref EnableSimplexPheromone))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableSimplexPheromone))
+                ImGui.TextUnformatted("Movement Profile:");
+                ImGui.SameLine();
+                if (ImGui.RadioButton("Subtle", OrganicPreset == Organic.OrganicPreset.Subtle))
+                    ApplyOrganicPreset(Organic.OrganicPreset.Subtle);
+                ImGui.SameLine();
+                if (ImGui.RadioButton("Natural", OrganicPreset == Organic.OrganicPreset.Natural))
+                    ApplyOrganicPreset(Organic.OrganicPreset.Natural);
+                ImGui.SameLine();
+                if (ImGui.RadioButton("High Variance", OrganicPreset == Organic.OrganicPreset.HighVariance))
+                    ApplyOrganicPreset(Organic.OrganicPreset.HighVariance);
+                if (OrganicPreset == Organic.OrganicPreset.Custom)
                 {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Simplex amplitude", ref SimplexAmplitude, 0f, 0.6f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Simplex wavelength (yalms)", ref SimplexWavelength, 20f, 45f, "%.1f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Pheromone weight", ref PheromoneWeight, 0f, 2.0f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Pheromone decay (s)", ref PheromoneDecaySeconds, 30f, 300f, "%.0f"))
-                        NotifyModified();
+                    ImGui.SameLine();
+                    ImGui.TextDisabled("(Custom)");
                 }
 
-                if (ImGui.Checkbox("Penalty-inflated homotopy sampling", ref EnableHomotopySampling))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableHomotopySampling))
+                void MarkCustomAndNotify()
                 {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Homotopy penalty", ref HomotopyPenalty, 1.2f, 2.2f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Homotopy max length ratio", ref HomotopyLengthTolerance, 1.0f, 1.30f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Homotopy temperature (beta)", ref HomotopyTemperature, 2f, 30f, "%.1f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Homotopy camera bias", ref HomotopyCameraBias, 0f, 2.0f, "%.2f"))
-                        NotifyModified();
+                    OrganicPreset = Organic.OrganicPreset.Custom;
+                    NotifyModified();
                 }
 
-                if (ImGui.Checkbox("Elastic portal relaxation", ref EnableElasticRelaxation))
+                if (ImGui.Checkbox("Relax raw Path.MoveTo IPC waypoints", ref EnableRawPathRelaxation))
                     NotifyModified();
-                using (ImRaii.Disabled(!EnableElasticRelaxation))
-                {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Portal edge margin (yalms)", ref PortalMargin, 0f, 1.5f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Elastic curvature weight", ref ElasticCurvatureWeight, 0f, 8.0f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Elastic drift weight", ref ElasticDriftWeight, 0f, 1.0f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Elastic drift sigma", ref ElasticDriftSigma, 0f, 0.4f, "%.2f"))
-                        NotifyModified();
-                }
-
-                if (ImGui.Checkbox("Implicit desire-path terrain bias", ref EnableTerrainDesirePath))
+                if (ImGui.Checkbox("Spontaneous terrace drop-links (rebuild mesh)", ref EnableLedgeDropLinks))
                     NotifyModified();
-                using (ImRaii.Disabled(!EnableTerrainDesirePath))
-                {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Clearance bias weight", ref TerrainClearanceWeight, 0f, 1.5f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Roughness bias weight", ref TerrainRoughnessWeight, 0f, 1.5f, "%.2f"))
-                        NotifyModified();
-                }
-
-                if (ImGui.Checkbox("Organic steering & saccadic camera lead", ref EnableOrganicSteering))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableOrganicSteering))
-                {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Saccadic camera lead (ms)", ref SaccadicCameraLeadMs, 0f, 600f, "%.0f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Chord deadband (deg)", ref ChordDeadbandDeg, 0f, 20f, "%.1f"))
-                        NotifyModified();
-                }
-
-                if (ImGui.Checkbox("Annular arrival dispersion", ref EnableArrivalDispersion))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableArrivalDispersion))
-                {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Exact-target jitter (yalms)", ref ExactTargetJitter, 0f, 0.4f, "%.2f"))
-                        NotifyModified();
-                }
-
-                if (ImGui.Checkbox("Anisotropic 3D flight profile", ref EnableAnisotropicFlight))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableAnisotropicFlight))
-                {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Flight cruise clearance (yalms)", ref FlightCruiseClearance, 6f, 35f, "%.1f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Flight ground penalty weight", ref FlightGroundPenaltyWeight, 0f, 3.0f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Flight ceiling penalty weight", ref FlightCeilingPenaltyWeight, 0f, 1.0f, "%.2f"))
-                        NotifyModified();
-                }
-                if (ImGui.Checkbox("Banked arc & flare flight smoothing", ref EnableFlightSmoothing))
+                if (ImGui.Checkbox("Real-time SIMD crowd avoidance", ref EnableDynamicEntityAvoidance))
                     NotifyModified();
 
-                ImGui.Separator();
-                ImGui.TextUnformatted("GPU Rasterization & Spatial Fields (Rebuild via /vnav rebuild)");
-                if (ImGui.Checkbox("High-res orthographic GPU voxelization", ref EnableGpuVoxelization))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableGpuVoxelization))
-                {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("GPU cell size XZ (yalms)", ref GpuCellSize, 0.08f, 0.25f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("GPU cell height Y (yalms)", ref GpuCellHeight, 0.05f, 0.25f, "%.2f"))
-                        NotifyModified();
-                }
-                if (ImGui.Checkbox("Anticipatory running jump over curbs", ref EnableAnticipatoryCurbJump))
-                    NotifyModified();
+                ImGui.SetNextItemWidth(220);
+                int hm = (int)HeatmapMode;
+                string[] hmLabels = ["Off", "Simplex + Pheromone Heat", "Terrain Desire-Path Penalty", "Stitched 2D ESDF Wall Field", "SIMD Crowd Gaussians"];
+                if (ImGui.Combo("Live 64x64y Heatmap Radar", ref hm, hmLabels, hmLabels.Length))
+                    HeatmapMode = (Organic.OrganicHeatmapMode)hm;
 
-                if (ImGui.Checkbox("GPU JFA ESDF continuous wall repulsion", ref EnableEsdfWallRepulsion))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableEsdfWallRepulsion))
-                {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("ESDF ground repulsion radius (yalms)", ref EsdfGroundRepulsionRadius, 1.0f, 8.0f, "%.1f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("ESDF ground repulsion weight", ref EsdfGroundRepulsionWeight, 0f, 5.0f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("ESDF flight repulsion radius (yalms)", ref EsdfFlightRepulsionRadius, 2.0f, 16.0f, "%.1f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("ESDF flight repulsion weight", ref EsdfFlightRepulsionWeight, 0f, 6.0f, "%.2f"))
-                        NotifyModified();
-                }
+                if (HeatmapMode != Organic.OrganicHeatmapMode.Off)
+                    Organic.OrganicHeatmapInspector.Draw(HeatmapMode, ActiveManager, ActiveFollowPath, CreateOrganicSnapshot());
 
-                if (ImGui.Checkbox("Real-time dynamic entity crowd avoidance", ref EnableDynamicEntityAvoidance))
-                    NotifyModified();
-                using (ImRaii.Disabled(!EnableDynamicEntityAvoidance))
+                if (ImGui.TreeNode("Advanced Tuning"))
                 {
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Personal space padding (yalms)", ref DynamicEntityPersonalSpace, 0.2f, 2.5f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Crowd avoidance weight", ref DynamicEntityAvoidanceWeight, 0f, 4.0f, "%.2f"))
-                        NotifyModified();
-                    ImGui.SetNextItemWidth(200);
-                    if (ImGui.SliderFloat("Max lateral deflection (yalms)", ref DynamicEntityMaxDeflection, 0.5f, 5.0f, "%.2f"))
-                        NotifyModified();
+                    if (ImGui.Checkbox("Coherent 3D Simplex + Pheromone repulsion", ref EnableSimplexPheromone)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableSimplexPheromone))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Simplex amplitude", ref SimplexAmplitude, 0f, 0.6f, "%.2f")) MarkCustomAndNotify();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Simplex wavelength (yalms)", ref SimplexWavelength, 20f, 60f, "%.1f")) MarkCustomAndNotify();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Pheromone weight", ref PheromoneWeight, 0f, 2.0f, "%.2f")) MarkCustomAndNotify();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Pheromone decay (s)", ref PheromoneDecaySeconds, 30f, 300f, "%.0f")) NotifyModified();
+                    }
+
+                    if (ImGui.Checkbox("Penalty-inflated homotopy sampling", ref EnableHomotopySampling)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableHomotopySampling))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Homotopy penalty", ref HomotopyPenalty, 1.2f, 2.2f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Homotopy max length ratio", ref HomotopyLengthTolerance, 1.0f, 1.30f, "%.2f")) MarkCustomAndNotify();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Homotopy temperature (beta)", ref HomotopyTemperature, 2f, 30f, "%.1f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Homotopy camera bias", ref HomotopyCameraBias, 0f, 2.0f, "%.2f")) NotifyModified();
+                    }
+
+                    if (ImGui.Checkbox("Elastic portal relaxation", ref EnableElasticRelaxation)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableElasticRelaxation))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Portal edge margin (yalms)", ref PortalMargin, 0f, 1.5f, "%.2f")) MarkCustomAndNotify();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Elastic curvature weight", ref ElasticCurvatureWeight, 0f, 8.0f, "%.2f")) MarkCustomAndNotify();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Elastic drift weight", ref ElasticDriftWeight, 0f, 1.0f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Elastic drift sigma", ref ElasticDriftSigma, 0f, 0.4f, "%.2f")) MarkCustomAndNotify();
+                    }
+
+                    if (ImGui.Checkbox("Implicit desire-path terrain bias", ref EnableTerrainDesirePath)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableTerrainDesirePath))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Clearance bias weight", ref TerrainClearanceWeight, 0f, 1.5f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Roughness bias weight", ref TerrainRoughnessWeight, 0f, 1.5f, "%.2f")) NotifyModified();
+                    }
+
+                    if (ImGui.Checkbox("Organic steering & minimum-jerk saccades", ref EnableOrganicSteering)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableOrganicSteering))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Saccadic camera lead (ms)", ref SaccadicCameraLeadMs, 0f, 600f, "%.0f")) MarkCustomAndNotify();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Chord deadband (deg)", ref ChordDeadbandDeg, 0f, 20f, "%.1f")) MarkCustomAndNotify();
+                    }
+
+                    if (ImGui.Checkbox("Annular LoS-checked arrival dispersion", ref EnableArrivalDispersion)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableArrivalDispersion))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Exact-target jitter (yalms)", ref ExactTargetJitter, 0f, 0.4f, "%.2f")) MarkCustomAndNotify();
+                    }
+
+                    if (ImGui.Checkbox("Anisotropic 3D flight profile", ref EnableAnisotropicFlight)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableAnisotropicFlight))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Flight cruise clearance (yalms)", ref FlightCruiseClearance, 6f, 35f, "%.1f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Flight ground penalty weight", ref FlightGroundPenaltyWeight, 0f, 3.0f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Flight ceiling penalty weight", ref FlightCeilingPenaltyWeight, 0f, 1.0f, "%.2f")) NotifyModified();
+                    }
+                    if (ImGui.Checkbox("Banked arc & flare flight smoothing", ref EnableFlightSmoothing)) NotifyModified();
+
+                    ImGui.Separator();
+                    ImGui.TextUnformatted("GPU Voxelizer & Stitched ESDF (Rebuild via /vnav rebuild)");
+                    if (ImGui.Checkbox("High-res orthographic GPU voxelization", ref EnableGpuVoxelization)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableGpuVoxelization))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("GPU cell size XZ (yalms)", ref GpuCellSize, 0.08f, 0.25f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("GPU cell height Y (yalms)", ref GpuCellHeight, 0.05f, 0.25f, "%.2f")) NotifyModified();
+                    }
+                    if (ImGui.Checkbox("Anticipatory running jump over curbs", ref EnableAnticipatoryCurbJump)) NotifyModified();
+
+                    if (ImGui.Checkbox("GPU JFA ESDF continuous wall repulsion", ref EnableEsdfWallRepulsion)) NotifyModified();
+                    using (ImRaii.Disabled(!EnableEsdfWallRepulsion))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("ESDF ground repulsion radius (yalms)", ref EsdfGroundRepulsionRadius, 1.0f, 8.0f, "%.1f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("ESDF ground repulsion weight", ref EsdfGroundRepulsionWeight, 0f, 5.0f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("ESDF flight repulsion radius (yalms)", ref EsdfFlightRepulsionRadius, 2.0f, 16.0f, "%.1f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("ESDF flight repulsion weight", ref EsdfFlightRepulsionWeight, 0f, 6.0f, "%.2f")) NotifyModified();
+                    }
+
+                    using (ImRaii.Disabled(!EnableDynamicEntityAvoidance))
+                    {
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Personal space padding (yalms)", ref DynamicEntityPersonalSpace, 0.2f, 2.5f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Crowd avoidance weight", ref DynamicEntityAvoidanceWeight, 0f, 4.0f, "%.2f")) NotifyModified();
+                        ImGui.SetNextItemWidth(200);
+                        if (ImGui.SliderFloat("Max lateral deflection (yalms)", ref DynamicEntityMaxDeflection, 0.5f, 5.0f, "%.2f")) NotifyModified();
+                    }
+
+                    ImGui.TreePop();
                 }
             }
         }

@@ -1,19 +1,17 @@
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
 using Navmesh.Organic;
-using SharpDX.Direct3D11;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
-using Buffer = SharpDX.Direct3D11.Buffer;
 
 namespace Navmesh.Gpu;
 
 /// <summary>
-/// Real-time 64x64 yalm local tactical cost field around the player.
-/// Splats nearby players, retainers, NPCs, and event objects as anisotropic 2D Gaussians
-/// oriented along their velocity vectors on a dedicated GPU compute device (with CPU fallback).
+/// Zero-allocation SIMD 64x64 yalm local tactical cost field around the player.
+/// Splats nearby players, retainers, NPCs, and event objects as velocity-aligned
+/// anisotropic 2D Gaussians directly on the CPU with zero GPU driver sync stalls.
 /// </summary>
 public sealed class DynamicEntityCostField : IDisposable
 {
@@ -33,14 +31,6 @@ public sealed class DynamicEntityCostField : IDisposable
         public float Pad;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SplatConstants
-    {
-        public Vector2 OriginXZ;
-        public float TexelSize;
-        public uint EntityCount;
-    }
-
     private struct EntityTrack
     {
         public Vector2 PrevPosXZ;
@@ -48,14 +38,7 @@ public sealed class DynamicEntityCostField : IDisposable
         public float LastSeenTime;
     }
 
-    private readonly GpuComputeDevice? _gpu;
-    private readonly ComputeShader? _csSplat;
-    private readonly Buffer? _cbSplat;
-    private readonly Buffer? _entityBuf;
-    private readonly ShaderResourceView? _entitySrv;
-    private readonly Buffer? _costBuf;
-    private readonly UnorderedAccessView? _costUav;
-    private readonly Buffer? _costStaging;
+    private static readonly Vector<float> LaneIndices = CreateLaneIndices();
 
     private readonly GpuDynamicEntity[] _entityScratch = new GpuDynamicEntity[MaxEntities];
     private readonly float[] _costGrid = new float[GridRes * GridRes];
@@ -67,22 +50,18 @@ public sealed class DynamicEntityCostField : IDisposable
     private float _clock;
     private float _timeSinceUpdate = 1f;
     private bool _hasEntities;
-    private bool _disposed;
 
     public bool HasEntities => _hasEntities;
     public Vector2 OriginXZ => _originXZ;
+    public ReadOnlySpan<float> RawGrid => _costGrid;
 
-    public DynamicEntityCostField()
+    private static Vector<float> CreateLaneIndices()
     {
-        _gpu = GpuComputeDevice.TryCreate();
-        if (_gpu != null)
-        {
-            _csSplat = _gpu.CompileComputeShader(SplatShaderSource, "cs");
-            _cbSplat = _gpu.CreateConstantBuffer<SplatConstants>();
-            _entityBuf = _gpu.CreateStructuredBuffer<GpuDynamicEntity>(new GpuDynamicEntity[MaxEntities], out _entitySrv);
-            _costBuf = _gpu.CreateRWStructuredBuffer<float>(GridRes * GridRes, out _, out _costUav);
-            _costStaging = _gpu.CreateStagingBuffer(GridRes * GridRes * sizeof(float));
-        }
+        int count = Vector<float>.Count;
+        Span<float> lanes = stackalloc float[count];
+        for (int i = 0; i < count; ++i)
+            lanes[i] = i;
+        return new Vector<float>(lanes);
     }
 
     public void Reset()
@@ -105,7 +84,6 @@ public sealed class DynamicEntityCostField : IDisposable
         if (_timeSinceUpdate < 0.033f && Vector2.DistanceSquared(playerXZ, _lastCenterXZ) < 0.15f * 0.15f)
             return;
 
-        float elapsedSinceSample = MathF.Max(dt, _timeSinceUpdate);
         _timeSinceUpdate = 0f;
         _lastCenterXZ = playerXZ;
 
@@ -205,38 +183,8 @@ public sealed class DynamicEntityCostField : IDisposable
             return;
         }
 
-        entities.Slice(0, count).CopyTo(_entityScratch);
         _hasEntities = true;
-
-        if (_gpu != null && !_disposed)
-        {
-            lock (_gpu.SyncRoot)
-            {
-                var ctx = _gpu.Context;
-                ctx.ClearState();
-                _gpu.UploadBuffer<GpuDynamicEntity>(_entityBuf!, _entityScratch.AsSpan(0, count));
-                _gpu.UpdateConstantBuffer(_cbSplat!, new SplatConstants
-                {
-                    OriginXZ = _originXZ,
-                    TexelSize = TexelSize,
-                    EntityCount = (uint)count,
-                });
-
-                ctx.ComputeShader.Set(_csSplat);
-                ctx.ComputeShader.SetConstantBuffer(0, _cbSplat);
-                ctx.ComputeShader.SetShaderResource(0, _entitySrv);
-                ctx.ComputeShader.SetUnorderedAccessView(0, _costUav);
-                ctx.Dispatch(GridRes / 8, GridRes / 8, 1);
-                ctx.ComputeShader.SetUnorderedAccessView(0, null);
-                ctx.ComputeShader.SetShaderResource(0, null);
-
-                _gpu.Readback(_costBuf!, _costStaging!, _costGrid.AsSpan());
-            }
-        }
-        else
-        {
-            SplatCpu(_originXZ, _entityScratch.AsSpan(0, count), _costGrid);
-        }
+        SplatSimd(_originXZ, entities[..count], _costGrid);
     }
 
     public bool Sample(Vector3 worldPos, out float cost, out Vector2 gradXZ)
@@ -279,9 +227,18 @@ public sealed class DynamicEntityCostField : IDisposable
         return a + (b - a) * fz;
     }
 
-    private static void SplatCpu(Vector2 originXZ, ReadOnlySpan<GpuDynamicEntity> entities, float[] grid)
+    private static void SplatSimd(Vector2 originXZ, ReadOnlySpan<GpuDynamicEntity> entities, float[] grid)
     {
         Array.Clear(grid);
+
+        int simdWidth = Vector<float>.Count;
+        var vTexelStep = LaneIndices * TexelSize;
+        var vNine = new Vector<float>(9.0f);
+        var vEight = new Vector<float>(8.0f);
+        var vEighth = new Vector<float>(0.125f);
+        var vHalf = new Vector<float>(0.5f);
+        var vEdgeFloor = new Vector<float>(0.017272f);
+        var vEdgeNorm = new Vector<float>(1.017575f);
 
         for (int i = 0; i < entities.Length; ++i)
         {
@@ -317,20 +274,58 @@ public sealed class DynamicEntityCostField : IDisposable
 
             float invSigL = 1f / sigmaLong;
             float invSigW = 1f / sigmaLat;
+            float dxOrigin = originXZ.X + 0.5f * TexelSize - center.X;
+
+            var vUx = new Vector<float>(u.X * invSigL);
+            var vVx = new Vector<float>(v.X * invSigW);
+            var vWeight = new Vector<float>(e.Weight);
 
             for (int tz = z0; tz <= z1; ++tz)
             {
-                float wz = originXZ.Y + (tz + 0.5f) * TexelSize;
+                float dz = originXZ.Y + (tz + 0.5f) * TexelSize - center.Y;
+                var vDuZ = new Vector<float>(dz * u.Y * invSigL);
+                var vDvZ = new Vector<float>(dz * v.Y * invSigW);
                 int row = tz * GridRes;
-                for (int tx = x0; tx <= x1; ++tx)
+
+                int tx = x0;
+                for (; tx <= x1 - simdWidth + 1; tx += simdWidth)
                 {
-                    float wx = originXZ.X + (tx + 0.5f) * TexelSize;
-                    var d = new Vector2(wx, wz) - center;
-                    float du = Vector2.Dot(d, u) * invSigL;
-                    float dv = Vector2.Dot(d, v) * invSigW;
+                    var vDx = new Vector<float>(dxOrigin + tx * TexelSize) + vTexelStep;
+                    var vDu = vDx * vUx + vDuZ;
+                    var vDv = vDx * vVx + vDvZ;
+                    var vQ = vDu * vDu + vDv * vDv;
+
+                    var mask = Vector.LessThan(vQ, vNine);
+                    if (mask != Vector<int>.Zero)
+                    {
+                        // Padé rational Gaussian (1 + (q/8) + 0.5*(q/8)^2)^-4 with C^0 zero clamp at q = 9
+                        var vX = vQ * vEighth;
+                        var vDenom = Vector<float>.One + vX + vHalf * vX * vX;
+                        var vDenom2 = vDenom * vDenom;
+                        var vG = (Vector<float>.One / (vDenom2 * vDenom2) - vEdgeFloor) * vEdgeNorm;
+                        vG = Vector.Max(Vector<float>.Zero, vG) * vWeight;
+                        var vAdd = Vector.ConditionalSelect(mask, vG, Vector<float>.Zero);
+
+                        var dstSpan = grid.AsSpan(row + tx, simdWidth);
+                        var vCur = new Vector<float>(dstSpan);
+                        Vector.Min(vEight, vCur + vAdd).CopyTo(dstSpan);
+                    }
+                }
+
+                for (; tx <= x1; ++tx)
+                {
+                    float dx = dxOrigin + tx * TexelSize;
+                    float du = (dx * u.X + dz * u.Y) * invSigL;
+                    float dv = (dx * v.X + dz * v.Y) * invSigW;
                     float q = du * du + dv * dv;
                     if (q < 9.0f)
-                        grid[row + tx] = MathF.Min(8.0f, grid[row + tx] + e.Weight * MathF.Exp(-0.5f * q));
+                    {
+                        float x = q * 0.125f;
+                        float denom = 1f + x + 0.5f * x * x;
+                        float denom2 = denom * denom;
+                        float g = MathF.Max(0f, (1f / (denom2 * denom2) - 0.017272f) * 1.017575f);
+                        grid[row + tx] = MathF.Min(8.0f, grid[row + tx] + e.Weight * g);
+                    }
                 }
             }
         }
@@ -338,80 +333,5 @@ public sealed class DynamicEntityCostField : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        _costStaging?.Dispose();
-        _costUav?.Dispose();
-        _costBuf?.Dispose();
-        _entitySrv?.Dispose();
-        _entityBuf?.Dispose();
-        _cbSplat?.Dispose();
-        _csSplat?.Dispose();
-        _gpu?.Dispose();
     }
-
-    private const string SplatShaderSource = """
-        cbuffer SplatConstants : register(b0)
-        {
-            float2 cOriginXZ;
-            float cTexelSize;
-            uint cEntityCount;
-        };
-
-        struct DynamicEntity
-        {
-            float2 posXZ;
-            float2 velXZ;
-            float radius;
-            float weight;
-            float forwardBias;
-            float pad;
-        };
-
-        StructuredBuffer<DynamicEntity> gEntities : register(t0);
-        RWStructuredBuffer<float> gCostGrid : register(u0);
-
-        [numthreads(8, 8, 1)]
-        void cs(uint3 DTid : SV_DispatchThreadID)
-        {
-            if (DTid.x >= 128u || DTid.y >= 128u)
-                return;
-
-            float2 p = cOriginXZ + (float2(DTid.x, DTid.y) + 0.5) * cTexelSize;
-            float cost = 0.0;
-
-            for (uint i = 0u; i < cEntityCount; ++i)
-            {
-                DynamicEntity e = gEntities[i];
-                float speed = length(e.velXZ);
-                float q;
-                if (speed > 0.25)
-                {
-                    float2 u = e.velXZ / speed;
-                    float2 v = float2(-u.y, u.x);
-                    float lead = min(speed * 0.35, 1.5);
-                    float2 c = e.posXZ + u * lead;
-                    float sigmaLong = e.radius + min(speed * 0.35, 2.2) * e.forwardBias;
-                    float sigmaLat = max(0.25, e.radius);
-                    float2 d = p - c;
-                    float du = dot(d, u) / sigmaLong;
-                    float dv = dot(d, v) / sigmaLat;
-                    q = du * du + dv * dv;
-                }
-                else
-                {
-                    float2 d = p - e.posXZ;
-                    float r = max(0.25, e.radius);
-                    q = dot(d, d) / (r * r);
-                }
-
-                if (q < 9.0)
-                    cost += e.weight * exp(-0.5 * q);
-            }
-
-            gCostGrid[DTid.y * 128u + DTid.x] = min(cost, 8.0);
-        }
-        """;
 }

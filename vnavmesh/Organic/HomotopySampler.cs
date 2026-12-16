@@ -26,10 +26,7 @@ public static class HomotopySampler
             return path1;
 
         var nav = query.GetAttachedNavMesh();
-        var startSys = startPos.RecastToSystem();
-        var endSys = endPos.RecastToSystem();
-
-        var centers1 = ExtractPathPoints(nav, path1, startSys, endSys, out float len1, out float heading1);
+        var pts1 = MeasureTrueCorridor(query, nav, path1, startPos, endPos, out float len1, out float heading1);
         if (len1 < 10f)
             return path1;
 
@@ -44,11 +41,11 @@ public static class HomotopySampler
         if (path2.Count == 0 || path2[^1] != path1[^1])
             return path1;
 
-        var centers2 = ExtractPathPoints(nav, path2, startSys, endSys, out float len2, out float heading2);
+        var pts2 = MeasureTrueCorridor(query, nav, path2, startPos, endPos, out float len2, out float heading2);
         if (len2 > len1 * cfg.HomotopyLengthTolerance)
             return path1;
 
-        if (!AreCorridorsDivergent(path1, path2, centers1, centers2))
+        if (!AreCorridorsDivergent(path1, path2, pts1, pts2))
             return path1;
 
         float lMin = MathF.Min(len1, len2);
@@ -56,8 +53,10 @@ public static class HomotopySampler
         float frac1 = (len1 - lMin) / denom;
         float frac2 = (len2 - lMin) / denom;
 
-        float score1 = -cfg.HomotopyTemperature * frac1;
-        float score2 = -cfg.HomotopyTemperature * frac2;
+        // Higher RandomnessMultiplier lowers inverse temperature beta, flattening path-length preference
+        float effBeta = cfg.HomotopyTemperature / MathF.Max(0.15f, cfg.RandomnessMultiplier);
+        float score1 = -effBeta * frac1;
+        float score2 = -effBeta * frac2;
 
         if (cameraForwardYaw.HasValue && cfg.HomotopyCameraBias > 0f)
         {
@@ -68,7 +67,7 @@ public static class HomotopySampler
         float maxScore = MathF.Max(score1, score2);
         float w1 = MathF.Exp(score1 - maxScore);
         float w2 = MathF.Exp(score2 - maxScore);
-        float prob2 = (w2 / (w1 + w2)) * cfg.RandomnessMultiplier;
+        float prob2 = w2 / (w1 + w2);
 
         return rng.NextSingle() < prob2 ? path2 : path1;
     }
@@ -92,19 +91,45 @@ public static class HomotopySampler
                 long nRef = tile.links[l].refs;
                 if (nRef == 0 || nRef == startRef || nRef == endRef)
                     continue;
-                if (nav.GetTileAndPolyByRef(nRef, out _, out var nPoly).Succeeded() && nPoly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+                if (nav.GetTileAndPolyByRef(nRef, out _, out var nPoly).Succeeded()
+                    && nPoly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+                {
                     penalized.Add(nRef);
+                }
             }
         }
         return penalized;
     }
 
-    private static List<Vector3> ExtractPathPoints(DtNavMesh nav, List<long> path, Vector3 startPos, Vector3 endPos, out float totalLength, out float initialHeading)
+    private static List<Vector3> MeasureTrueCorridor(
+        DtNavMeshQuery query,
+        DtNavMesh nav,
+        List<long> path,
+        RcVec3f startPos,
+        RcVec3f endPos,
+        out float totalLength,
+        out float initialHeading)
     {
-        var pts = new List<Vector3>(path.Count + 2) { startPos };
-        for (int i = 1; i < path.Count - 1; ++i)
-            pts.Add(nav.GetPolyCenter(path[i]).RecastToSystem());
-        pts.Add(endPos);
+        var startSys = startPos.RecastToSystem();
+        var endSys = endPos.RecastToSystem();
+        var straight = new List<DtStraightPath>(Math.Min(256, path.Count + 4));
+        List<Vector3> pts;
+
+        if (query.FindStraightPath(startPos, endPos, path, ref straight, 256, 0).Succeeded() && straight.Count >= 2)
+        {
+            pts = new List<Vector3>(straight.Count + 1);
+            for (int i = 0; i < straight.Count; ++i)
+                pts.Add(straight[i].pos.RecastToSystem());
+            if (Vector3.DistanceSquared(pts[^1], endSys) > 0.01f)
+                pts.Add(endSys);
+        }
+        else
+        {
+            pts = new List<Vector3>(path.Count + 2) { startSys };
+            for (int i = 1; i < path.Count - 1; ++i)
+                pts.Add(nav.GetPolyCenter(path[i]).RecastToSystem());
+            pts.Add(endSys);
+        }
 
         totalLength = 0f;
         Vector3 headingTarget = pts[^1];
@@ -112,16 +137,19 @@ public static class HomotopySampler
 
         for (int i = 1; i < pts.Count; ++i)
         {
-            float seg = Vector3.Distance(pts[i - 1], pts[i]);
-            totalLength += seg;
-            if (!foundHeading && totalLength >= 6.0f)
+            var a = pts[i - 1];
+            var b = pts[i];
+            float seg = Vector3.Distance(a, b);
+            if (!foundHeading && totalLength + seg >= 6.0f && seg > 1e-4f)
             {
-                headingTarget = pts[i];
+                float t = (6.0f - totalLength) / seg;
+                headingTarget = Vector3.Lerp(a, b, Math.Clamp(t, 0f, 1f));
                 foundHeading = true;
             }
+            totalLength += seg;
         }
 
-        var d = headingTarget - startPos;
+        var d = headingTarget - startSys;
         initialHeading = MathF.Atan2(d.X, d.Z);
         return pts;
     }
@@ -140,24 +168,52 @@ public static class HomotopySampler
         if (minCount > 0 && (float)overlap / minCount >= 0.80f)
             return false;
 
-        // Check max lateral XZ separation of pts2 relative to pts1
+        // Measure max point-to-polyline XZ distance from pts2 onto pts1 segments
         float maxMinDistSq = 0f;
-        for (int i = 1; i < pts2.Count - 1; ++i)
+        for (int i = 0; i < pts2.Count; ++i)
         {
-            var p = pts2[i];
-            float bestSq = float.MaxValue;
-            for (int j = 0; j < pts1.Count; ++j)
+            // Sample densely along long string-pulled segments so wide divergence between two corners is caught
+            var pA = pts2[i];
+            var pB = i + 1 < pts2.Count ? pts2[i + 1] : pA;
+            int samples = Math.Max(1, (int)MathF.Ceiling(Vector3.Distance(pA, pB) / 3.0f));
+            for (int s = 0; s <= samples; ++s)
             {
-                float dx = p.X - pts1[j].X;
-                float dz = p.Z - pts1[j].Z;
-                float sq = dx * dx + dz * dz;
-                if (sq < bestSq)
-                    bestSq = sq;
+                var p = samples > 0 ? Vector3.Lerp(pA, pB, (float)s / samples) : pA;
+                float dSq = MinDistToPolylineXZSq(p, pts1);
+                if (dSq > maxMinDistSq)
+                    maxMinDistSq = dSq;
             }
-            if (bestSq > maxMinDistSq)
-                maxMinDistSq = bestSq;
         }
 
-        return maxMinDistSq > 2.5f * 2.5f;
+        return maxMinDistSq > 3.0f * 3.0f;
+    }
+
+    private static float MinDistToPolylineXZSq(Vector3 p, List<Vector3> poly)
+    {
+        if (poly.Count == 0)
+            return 0f;
+        if (poly.Count == 1)
+        {
+            float dx = p.X - poly[0].X;
+            float dz = p.Z - poly[0].Z;
+            return dx * dx + dz * dz;
+        }
+
+        float best = float.MaxValue;
+        for (int j = 1; j < poly.Count; ++j)
+        {
+            var a = poly[j - 1];
+            var b = poly[j];
+            float abx = b.X - a.X;
+            float abz = b.Z - a.Z;
+            float lenSq = abx * abx + abz * abz;
+            float t = lenSq > 1e-6f ? Math.Clamp(((p.X - a.X) * abx + (p.Z - a.Z) * abz) / lenSq, 0f, 1f) : 0f;
+            float dx = a.X + t * abx - p.X;
+            float dz = a.Z + t * abz - p.Z;
+            float sq = dx * dx + dz * dz;
+            if (sq < best)
+                best = sq;
+        }
+        return best;
     }
 }

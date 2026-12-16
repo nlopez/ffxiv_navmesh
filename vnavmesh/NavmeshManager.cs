@@ -131,12 +131,14 @@ public sealed class NavmeshManager : IDisposable
 
 	private static bool InCutscene => Service.Condition[ConditionFlag.WatchingCutscene] || Service.Condition[ConditionFlag.OccupiedInCutSceneEvent];
 
-	public Task<List<Waypoint>> QueryPath(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)
+	public async Task<List<Waypoint>> QueryPath(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)
+		=> (await QueryPathWithMeta(from, to, flying, range, externalCancel, avoidCenter, avoidRadius)).Waypoints;
+
+	public Task<PathQueryResult> QueryPathWithMeta(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)
 	{
 		if (_currentCTS == null)
 			throw new Exception($"Can't initiate query - navmesh is not loaded");
 
-		// task can be cancelled either by internal request (i.e. when navmesh is reloaded) or external
 		var combined = CancellationTokenSource.CreateLinkedTokenSource(_currentCTS.Token, externalCancel);
 		++_numActivePathfinds;
 		float? cameraForwardYaw = TryGetActiveCameraForwardYaw();
@@ -144,22 +146,23 @@ public sealed class NavmeshManager : IDisposable
 		{
 			using var autoDisposeCombined = combined;
 			using var autoDecrementCounter = new OnDispose(() => --_numActivePathfinds);
+
 			LogInfo($"Kicking off pathfind from {from} to {to}");
-			var path = await Task.Run(() =>
+			combined.Token.ThrowIfCancellationRequested();
+			var res = await Task.Run(() =>
 			{
 				combined.Token.ThrowIfCancellationRequested();
 				if (Query == null)
 					throw new Exception($"Can't pathfind, navmesh did not build successfully");
 				Log($"Executing pathfind from {from} to {to}");
 				if (flying)
-					return Query.PathfindVolume(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range);
-				// same fast-path as volume: don't pay for avoid filtering when the straight line never enters
+					return Query.PathfindVolumeWithMeta(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range);
 				IDtQueryFilter? filter = avoidRadius > 0 && avoidCenter is { } center && NavmeshQuery.SegmentEntersAvoid(from, to, center, avoidRadius)
 					? new NavmeshQuery.AvoidRadiusFilter(center, avoidRadius) : null;
-				return Query.PathfindMesh(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius);
+				return Query.PathfindMeshWithMeta(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius);
 			}, combined.Token);
-			Log($"Pathfinding done: {path.Count} waypoints");
-			return path;
+			Log($"Pathfinding done: {res.Waypoints.Count} waypoints (dispersed={res.TargetDispersed})");
+			return res;
 		}, combined.Token);
 	}
 

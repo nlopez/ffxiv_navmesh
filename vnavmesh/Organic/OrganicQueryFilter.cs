@@ -1,6 +1,5 @@
 using DotRecast.Core.Numerics;
 using DotRecast.Detour;
-using System;
 using System.Collections.Generic;
 using System.Numerics;
 
@@ -55,10 +54,13 @@ public sealed class OrganicQueryFilter : IDtQueryFilter
 
         if (_cfg.EnableSimplexPheromone)
         {
-            var p = new Vector3(pb.X, pb.Y, pb.Z);
+            var p = new Vector3(0.5f * (pa.X + pb.X), 0.5f * (pa.Y + pb.Y), 0.5f * (pa.Z + pb.Z));
             float effAlpha = _cfg.SimplexAmplitude * _cfg.RandomnessMultiplier;
             if (effAlpha > 0f)
-                mult += effAlpha * _simplex.Sample(p);
+            {
+                float simplex01 = 0.5f * (_simplex.Sample(p) + 1f); // [0, 1] -> strictly admissible
+                mult += effAlpha * simplex01;
+            }
             if (_cfg.PheromoneWeight > 0f && !_pheromone.IsEmpty)
                 mult += _cfg.PheromoneWeight * _pheromone.Sample(p);
         }
@@ -70,10 +72,6 @@ public sealed class OrganicQueryFilter : IDtQueryFilter
             float roughPenalty = roughness01 * _cfg.TerrainRoughnessWeight;
             mult += edgePenalty + roughPenalty;
         }
-
-        // TeleportAwareFilter scales ground cost by 10x; keeping mult >= 0.45 ensures effective cost >= 4.5x (> H_SCALE=0.999)
-        if (mult < 0.45f)
-            mult = 0.45f;
 
         if (_penalizedPolys != null && _penalizedPolys.Contains(curRef))
             mult *= _homotopyPenalty;

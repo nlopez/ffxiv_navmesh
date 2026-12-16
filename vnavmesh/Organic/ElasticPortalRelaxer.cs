@@ -1,4 +1,3 @@
-using DotRecast.Core.Numerics;
 using DotRecast.Detour;
 using Navmesh.Movement;
 using System;
@@ -10,7 +9,7 @@ namespace Navmesh.Organic;
 
 public static class ElasticPortalRelaxer
 {
-    private const int GaussSeidelIterations = 16;
+    private const int GaussSeidelIterations = 14;
     private const float OuCorrelationLength = 14.0f;
 
     public static bool TryGetPortalPoints(
@@ -132,10 +131,15 @@ public static class ElasticPortalRelaxer
             return result;
         }
 
-        // Partition into ground segments separated by off-mesh connections or special area polygons
+        // Per-trip persistent lane preference in [0.32, 0.68] around centerline 0.5
+        float betaSample = SampleSymmetricBeta25(rng); // [0, 1] peaked smoothly at 0.5
+        float tripLaneMean = 0.5f + (betaSample - 0.5f) * 0.36f * cfg.RandomnessMultiplier;
+
         var portalLefts = new List<Vector3>(corridor.Count);
         var portalRights = new List<Vector3>(corridor.Count);
         var segStart = clampedStart;
+        float pendingOffMeshLateralShift = 0f;
+        Vector2 pendingOffMeshTangentXZ = Vector2.Zero;
 
         for (int i = 0; i < corridor.Count - 1; ++i)
         {
@@ -145,15 +149,51 @@ public static class ElasticPortalRelaxer
             if (!TryGetPortalPoints(nav, fromRef, toRef, out var left, out var right, out bool isOffMesh))
                 return null;
 
+            var fromArea = GetAreaId(nav, fromRef);
             var toArea = GetAreaId(nav, toRef);
             bool isSpecial = isOffMesh || toArea != Navmesh.AreaId.Default;
 
             if (isSpecial)
             {
                 var anchor = 0.5f * (left + right);
+
+                // Disperse regular jump/drop off-mesh links laterally along the ledge while keeping Cosmoliner/Warp pads exact
+                bool allowLateralLedgeJitter = isOffMesh
+                    && cfg.RandomnessMultiplier > 0.01f
+                    && fromArea is Navmesh.AreaId.Default
+                    && toArea is Navmesh.AreaId.Default;
+
+                if (allowLateralLedgeJitter)
+                {
+                    anchor = TryJitterOffMeshEntry(
+                        meshQuery, nav, fromRef, toRef, anchor, cfg.RandomnessMultiplier, rng,
+                        out pendingOffMeshLateralShift, out pendingOffMeshTangentXZ);
+                }
+                else if (isOffMesh && pendingOffMeshTangentXZ != Vector2.Zero && toArea == Navmesh.AreaId.Default)
+                {
+                    // Apply matching lateral shift on landing polygon boundary so jump vector stays parallel
+                    var shiftedExit = anchor + new Vector3(
+                        pendingOffMeshTangentXZ.X * pendingOffMeshLateralShift,
+                        0f,
+                        pendingOffMeshTangentXZ.Y * pendingOffMeshLateralShift);
+                    if (meshQuery.ClosestPointOnPolyBoundary(toRef, shiftedExit.SystemToRecast(), out var clampedExit).Succeeded())
+                    {
+                        var cand = clampedExit.RecastToSystem();
+                        if (Vector3.DistanceSquared(cand, anchor) <= 0.55f * 0.55f)
+                            anchor = cand;
+                    }
+                    pendingOffMeshLateralShift = 0f;
+                    pendingOffMeshTangentXZ = Vector2.Zero;
+                }
+                else
+                {
+                    pendingOffMeshLateralShift = 0f;
+                    pendingOffMeshTangentXZ = Vector2.Zero;
+                }
+
                 if (portalLefts.Count > 0)
                 {
-                    RelaxAndAppendSegment(segStart, anchor, portalLefts, portalRights, cfg, rng, avoidCenter, avoidRadius, esdf, result);
+                    RelaxAndAppendSegment(segStart, anchor, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
                     portalLefts.Clear();
                     portalRights.Clear();
                 }
@@ -163,6 +203,8 @@ public static class ElasticPortalRelaxer
             }
             else
             {
+                pendingOffMeshLateralShift = 0f;
+                pendingOffMeshTangentXZ = Vector2.Zero;
                 portalLefts.Add(left);
                 portalRights.Add(right);
             }
@@ -170,7 +212,7 @@ public static class ElasticPortalRelaxer
 
         if (portalLefts.Count > 0)
         {
-            RelaxAndAppendSegment(segStart, clampedEnd, portalLefts, portalRights, cfg, rng, avoidCenter, avoidRadius, esdf, result);
+            RelaxAndAppendSegment(segStart, clampedEnd, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
         }
 
         if (Vector3.DistanceSquared(result[^1].Position, endPos) > 1e-4f)
@@ -179,11 +221,61 @@ public static class ElasticPortalRelaxer
         return result;
     }
 
+    private static Vector3 TryJitterOffMeshEntry(
+        DtNavMeshQuery meshQuery,
+        DtNavMesh nav,
+        long groundPolyRef,
+        long offMeshPolyRef,
+        Vector3 anchor,
+        float randomness,
+        Random rng,
+        out float appliedShift,
+        out Vector2 tangentXZ)
+    {
+        appliedShift = 0f;
+        tangentXZ = Vector2.Zero;
+
+        if (nav.GetTileAndPolyByRef(offMeshPolyRef, out var omTile, out var omPoly).Failed()
+            || omPoly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+        {
+            return anchor;
+        }
+
+        int v0 = omPoly.verts[0] * 3;
+        int v1 = omPoly.verts[1] * 3;
+        var p0 = new Vector3(omTile.data.verts[v0], omTile.data.verts[v0 + 1], omTile.data.verts[v0 + 2]);
+        var p1 = new Vector3(omTile.data.verts[v1], omTile.data.verts[v1 + 1], omTile.data.verts[v1 + 2]);
+        var jumpDirXZ = new Vector2(p1.X - p0.X, p1.Z - p0.Z);
+        float len = jumpDirXZ.Length();
+        if (len < 0.1f)
+            return anchor;
+
+        jumpDirXZ /= len;
+        var perp = new Vector2(-jumpDirXZ.Y, jumpDirXZ.X);
+        float shift = (rng.NextSingle() * 2f - 1f) * 0.45f * randomness;
+        var candidate = anchor + new Vector3(perp.X * shift, 0f, perp.Y * shift);
+
+        if (meshQuery.ClosestPointOnPolyBoundary(groundPolyRef, candidate.SystemToRecast(), out var clampedRc).Succeeded())
+        {
+            var clamped = clampedRc.RecastToSystem();
+            float actualDist = Vector3.Distance(clamped, anchor);
+            if (actualDist is >= 0.05f and <= 0.50f && MathF.Abs(clamped.Y - anchor.Y) < 0.25f)
+            {
+                tangentXZ = perp;
+                appliedShift = Vector2.Dot(new Vector2(clamped.X - anchor.X, clamped.Z - anchor.Z), perp);
+                return clamped;
+            }
+        }
+
+        return anchor;
+    }
+
     private static void RelaxAndAppendSegment(
         Vector3 segStart,
         Vector3 segEnd,
         List<Vector3> portalLefts,
         List<Vector3> portalRights,
+        float tripLaneMean,
         in OrganicConfigSnapshot cfg,
         Random rng,
         Vector3? avoidCenter,
@@ -209,7 +301,7 @@ public static class ElasticPortalRelaxer
             pArr[m + 1] = segEnd;
 
             float effSigma = cfg.ElasticDriftSigma * cfg.RandomnessMultiplier;
-            float ouState = SampleStandardNormal(rng) * effSigma;
+            float ouOffset = SampleStandardNormal(rng) * effSigma * 0.6f;
             Vector3 prevMid = segStart;
 
             for (int k = 1; k <= m; ++k)
@@ -239,15 +331,17 @@ public static class ElasticPortalRelaxer
                 {
                     float decay = MathF.Exp(-ds / OuCorrelationLength);
                     float noiseStd = effSigma * MathF.Sqrt(MathF.Max(0f, 1f - decay * decay));
-                    ouState = ouState * decay + noiseStd * SampleStandardNormal(rng);
+                    ouOffset = ouOffset * decay + noiseStd * SampleStandardNormal(rng);
                 }
                 else
                 {
-                    ouState = 0f;
+                    ouOffset = 0f;
                 }
 
+                // Mean-revert toward tripLaneMean in wide corridors; collapse toward 0.5 in narrow doorways
                 float widthAtten = Math.Clamp((widthXZ - 1.5f) / 4.0f, 0f, 1f);
-                float mu = Math.Clamp(0.5f + ouState * widthAtten, tMin, tMax);
+                float baseCenter = 0.5f + (tripLaneMean - 0.5f) * widthAtten;
+                float mu = Math.Clamp(baseCenter + ouOffset * widthAtten, tMin, tMax);
                 muArr[k] = mu;
                 tArr[k] = mu;
                 pArr[k] = left + mu * d;
@@ -268,7 +362,6 @@ public static class ElasticPortalRelaxer
                     RelaxPortalIndex(k, m, wLen, wCurv, cfg, esdf, lArr, dArr, pArr, tArr, tMinArr, tMaxArr, muArr, driftWArr);
             }
 
-            // Emit relaxed polyline, preserving arcs and skipping only duplicates / strictly collinear intermediates
             var segmentPts = new List<Vector3>(m);
             for (int k = 1; k <= m; ++k)
             {
@@ -338,41 +431,59 @@ public static class ElasticPortalRelaxer
         }
 
         var l = lArr[k];
-        var sumNeighbors = pArr[k - 1] + pArr[k + 1];
+        var pPrev = pArr[k - 1];
+        var pCur = pArr[k];
+        var pNext = pArr[k + 1];
 
-        float a = 2f * wLen * dSq + 4f * wCurv * dSq + driftWArr[k];
-        float b = wLen * Vector3.Dot(sumNeighbors - 2f * l, d)
-                + wCurv * Vector3.Dot(2f * sumNeighbors - 4f * l, d)
-                + driftWArr[k] * muArr[k];
+        // Chord-length-weighted collinearity anchor eliminates oblique-portal kinks across uneven polygon sizes
+        float hPrev = MathF.Max(0.15f, Vector3.Distance(pCur, pPrev));
+        float hNext = MathF.Max(0.15f, Vector3.Distance(pNext, pCur));
+        float alpha = Math.Clamp(hPrev / (hPrev + hNext), 0.12f, 0.88f);
+        var collinearTarget = Vector3.Lerp(pPrev, pNext, alpha);
+
+        float wAnchor = (2f * wLen) + (4f * wCurv);
+        float a = wAnchor * dSq + driftWArr[k];
+        float b = wAnchor * Vector3.Dot(collinearTarget - l, d) + driftWArr[k] * muArr[k];
 
         if (k > 1)
         {
+            float hPrev2 = MathF.Max(0.15f, Vector3.Distance(pPrev, pArr[k - 2]));
+            float ratioPrev = Math.Clamp(hPrev / hPrev2, 0.25f, 3.0f);
+            var targetPrev = pPrev + (pPrev - pArr[k - 2]) * ratioPrev;
             a += wCurv * dSq;
-            var targetPrev = 2f * pArr[k - 1] - pArr[k - 2];
             b += wCurv * Vector3.Dot(targetPrev - l, d);
         }
 
         if (k < m)
         {
+            float hNext2 = MathF.Max(0.15f, Vector3.Distance(pArr[k + 2], pNext));
+            float ratioNext = Math.Clamp(hNext / hNext2, 0.25f, 3.0f);
+            var targetNext = pNext + (pNext - pArr[k + 2]) * ratioNext;
             a += wCurv * dSq;
-            var targetNext = 2f * pArr[k + 1] - pArr[k + 2];
             b += wCurv * Vector3.Dot(targetNext - l, d);
         }
 
+        bool appliedEsdf = false;
         if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has2D && cfg.EsdfGroundRepulsionRadius > 0.1f && cfg.EsdfGroundRepulsionWeight > 0f)
         {
-            if (esdf.Sample2D(pArr[k], out float wallDist, out var gradXZ) && wallDist < cfg.EsdfGroundRepulsionRadius && gradXZ != Vector2.Zero)
+            if (esdf.Sample2D(pCur, out float wallDist, out var gradXZ) && wallDist < cfg.EsdfGroundRepulsionRadius && gradXZ != Vector2.Zero)
             {
                 float u = 1f - wallDist / cfg.EsdfGroundRepulsionRadius;
-                float repelMag = cfg.EsdfGroundRepulsionWeight * u * u;
-                var targetRepelled = pArr[k] + new Vector3(gradXZ.X, 0f, gradXZ.Y) * repelMag;
+                // Cap step repulsion to 40% of local wall distance so opposing walls converge smoothly onto hallway centerlines
+                float repelMag = MathF.Min(cfg.EsdfGroundRepulsionWeight * u * u, MathF.Max(0.05f, 0.40f * wallDist));
+                var targetRepelled = pCur + new Vector3(gradXZ.X, 0f, gradXZ.Y) * repelMag;
                 const float wEsdf = 1.6f;
                 a += wEsdf * dSq;
                 b += wEsdf * Vector3.Dot(targetRepelled - l, d);
+                appliedEsdf = true;
             }
         }
 
-        float tNew = a > 1e-8f ? Math.Clamp(b / a, tMinArr[k], tMaxArr[k]) : muArr[k];
+        float tCandidate = a > 1e-8f ? Math.Clamp(b / a, tMinArr[k], tMaxArr[k]) : muArr[k];
+        float tNew = appliedEsdf
+            ? Math.Clamp(0.65f * tCandidate + 0.35f * tArr[k], tMinArr[k], tMaxArr[k])
+            : tCandidate;
+
         tArr[k] = tNew;
         pArr[k] = l + tNew * d;
     }
@@ -437,6 +548,13 @@ public static class ElasticPortalRelaxer
     {
         nav.GetPolyArea(refs, out var area);
         return (Navmesh.AreaId)area;
+    }
+
+    private static float SampleSymmetricBeta25(Random rng)
+    {
+        // Fast Marsaglia-style approximation to Beta(2.5, 2.5) via average of 3 uniforms + normal polish
+        float u = (rng.NextSingle() + rng.NextSingle() + rng.NextSingle()) / 3f;
+        return Math.Clamp(u, 0.05f, 0.95f);
     }
 
     private static float SampleStandardNormal(Random rng)

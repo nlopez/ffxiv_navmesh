@@ -49,14 +49,14 @@ public sealed class GpuVoxelizer : IDisposable
         public uint VoxNumX;
         public uint VoxNumY;
         public uint VoxNumZ;
-        public uint Pad;
+        public uint FillInteriors;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct DrawConstants
     {
         public uint PrimFlagsOffset;
-        public uint Pad0;
+        public uint MeshBatchTag;
         public uint Pad1;
         public uint Pad2;
     }
@@ -368,6 +368,7 @@ public sealed class GpuVoxelizer : IDisposable
         float walkableNormalThreshold,
         int walkableClimbVoxels,
         int minSpanGap,
+        bool fillInteriors,
         Voxelizer? vox,
         out GpuSurfaceField? surfaceField)
     {
@@ -377,7 +378,7 @@ public sealed class GpuVoxelizer : IDisposable
 
         lock (_gpu.SyncRoot)
         {
-            return RasterizeTileLocked(shf, walkableNormalThreshold, walkableClimbVoxels, minSpanGap, vox, out surfaceField);
+            return RasterizeTileLocked(shf, walkableNormalThreshold, walkableClimbVoxels, minSpanGap, fillInteriors, vox, out surfaceField);
         }
     }
 
@@ -386,6 +387,7 @@ public sealed class GpuVoxelizer : IDisposable
         float walkableNormalThreshold,
         int walkableClimbVoxels,
         int minSpanGap,
+        bool fillInteriors,
         Voxelizer? vox,
         out GpuSurfaceField? surfaceField)
     {
@@ -477,6 +479,7 @@ public sealed class GpuVoxelizer : IDisposable
                 VoxNumX = (uint)_voxNumX,
                 VoxNumY = (uint)_voxNumY,
                 VoxNumZ = (uint)_voxNumZ,
+                FillInteriors = fillInteriors ? 1u : 0u,
             });
 
             ctx.ClearUnorderedAccessView(_headUav, new RawInt4(-1, -1, -1, -1));
@@ -508,13 +511,19 @@ public sealed class GpuVoxelizer : IDisposable
             ctx.OutputMerger.SetBlendState(_blendState);
             ctx.OutputMerger.SetTargets((DepthStencilView?)null, _dummyRtv, 1, [_headUav, _nodeUav, _counterUav]);
 
+            uint batchOrdinal = 1u;
             foreach (var (batch, firstInst, instCount) in visibleBatches)
             {
                 foreach (var part in batch.Parts)
                 {
-                    _gpu.UpdateConstantBuffer(_cbDraw, new DrawConstants { PrimFlagsOffset = (uint)part.PrimFlagsOffset });
+                    _gpu.UpdateConstantBuffer(_cbDraw, new DrawConstants
+                    {
+                        PrimFlagsOffset = (uint)part.PrimFlagsOffset,
+                        MeshBatchTag = batchOrdinal,
+                    });
                     ctx.DrawIndexedInstanced(part.IndexCount, instCount, part.FirstIndex, part.FirstVertex, firstInst);
                 }
+                batchOrdinal++;
             }
 
             ctx.OutputMerger.ResetTargets();
@@ -714,13 +723,13 @@ public sealed class GpuVoxelizer : IDisposable
             uint cVoxNumX;
             uint cVoxNumY;
             uint cVoxNumZ;
-            uint cPad;
+            uint cFillInteriors;
         };
 
         cbuffer DrawConstants : register(b1)
         {
             uint cPrimFlagsOffset;
-            uint cPad0;
+            uint cMeshBatchTag;
             uint cPad1;
             uint cPad2;
         };
@@ -740,6 +749,7 @@ public sealed class GpuVoxelizer : IDisposable
         {
             float3 worldPos : TEXCOORD0;
             uint2 instFlags : TEXCOORD1;
+            uint instTag : TEXCOORD2;
         };
 
         struct GSOut
@@ -751,9 +761,10 @@ public sealed class GpuVoxelizer : IDisposable
             nointerpolation float3 normal : TEXCOORD3;
             nointerpolation float2 yBounds : TEXCOORD4;
             nointerpolation uint packedFlags : TEXCOORD5;
+            nointerpolation uint instTag : TEXCOORD6;
         };
 
-        VSOut vs(VSIn input)
+        VSOut vs(VSIn input, uint instID : SV_InstanceID)
         {
             VSOut o;
             float4 lp = float4(input.pos, 1.0);
@@ -762,6 +773,7 @@ public sealed class GpuVoxelizer : IDisposable
                 dot(lp, input.worldColY),
                 dot(lp, input.worldColZ));
             o.instFlags = input.flags;
+            o.instTag = (((cMeshBatchTag * 16777619u) ^ ((instID + 1u) * 2654435761u)) % 254u) + 1u;
             return o;
         }
 
@@ -820,7 +832,7 @@ public sealed class GpuVoxelizer : IDisposable
                 || (normal.y < cWalkableNormalY)
                 || (cHasVolume != 0u && (flags & 4u) != 0u && (flags & 8u) == 0u);
             uint areaId = unwalkable ? 0u : 63u;
-            uint normalUp = normal.y > 0.0 ? 1u : 0u;
+            uint normalDown = (realSolid && normal.y < -1e-4) ? 1u : 0u;
 
             GSOut tpl;
             tpl.v0 = w0;
@@ -828,7 +840,8 @@ public sealed class GpuVoxelizer : IDisposable
             tpl.v2 = w2;
             tpl.normal = normal;
             tpl.yBounds = float2(triMinY, triMaxY);
-            tpl.packedFlags = areaId | (realSolid ? 64u : 0u) | (normalUp ? 128u : 0u);
+            tpl.packedFlags = areaId | (realSolid ? 64u : 0u) | (normalDown ? 128u : 0u);
+            tpl.instTag = input[0].instTag;
 
             float2 p0 = w0.xz;
             float2 p1 = w1.xz;
@@ -838,7 +851,6 @@ public sealed class GpuVoxelizer : IDisposable
             float area2 = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
             if (abs(normal.y) < 1e-4 || abs(area2) < cCellSize * cCellSize * 1e-3)
             {
-                // Vertical or near-vertical triangle: emit tight oriented quad along longest XZ projection
                 float2 d01 = p1 - p0;
                 float2 d12 = p2 - p1;
                 float2 d20 = p0 - p2;
@@ -923,31 +935,103 @@ public sealed class GpuVoxelizer : IDisposable
         RWStructuredBuffer<GpuFragmentNode> gNodes : register(u2);
         RWBuffer<uint> gCounter : register(u3);
 
-        bool TriOverlapsCellXZ(float2 p0, float2 p1, float2 p2, float cx0, float cx1, float cz0, float cz1)
+        // Exact 3D Sutherland-Hodgman polygon clipper against cell XZ bounds [cx0, cx1] x [cz0, cz1].
+        // Eliminates infinite-plane corner extrapolation and vertical-triangle full-AABB Y-extrusion.
+        bool ClipTriangleToCell3D(
+            float3 v0, float3 v1, float3 v2,
+            float cx0, float cx1, float cz0, float cz1,
+            out float outMinY, out float outMaxY, out float outMeanY)
         {
-            float2 bc = float2(0.5 * (cx0 + cx1), 0.5 * (cz0 + cz1));
-            float2 bh = float2(0.5 * (cx1 - cx0) + 1e-5, 0.5 * (cz1 - cz0) + 1e-5);
-            float2 q0 = p0 - bc;
-            float2 q1 = p1 - bc;
-            float2 q2 = p2 - bc;
+            outMinY = 0.0;
+            outMaxY = 0.0;
+            outMeanY = 0.0;
 
-            if (max(q0.x, max(q1.x, q2.x)) < -bh.x || min(q0.x, min(q1.x, q2.x)) > bh.x)
-                return false;
-            if (max(q0.y, max(q1.y, q2.y)) < -bh.y || min(q0.y, min(q1.y, q2.y)) > bh.y)
-                return false;
+            const float eps = 1e-5;
+            float minX = cx0 - eps;
+            float maxX = cx1 + eps;
+            float minZ = cz0 - eps;
+            float maxZ = cz1 + eps;
 
-            float2 edges[3] = { q1 - q0, q2 - q1, q0 - q2 };
-            [unroll]
-            for (int i = 0; i < 3; ++i)
+            float3 a[8];
+            float3 b[8];
+            [unroll] for (uint clr = 0u; clr < 8u; ++clr) { a[clr] = 0.0; b[clr] = 0.0; }
+            a[0] = v0; a[1] = v1; a[2] = v2;
+            uint na = 3u;
+
+            // Plane 1: x >= minX
+            uint nb = 0u;
+            float3 prev = a[na - 1u];
+            float prevD = prev.x - minX;
+            for (uint i0 = 0u; i0 < na; ++i0)
             {
-                float2 n = float2(-edges[i].y, edges[i].x);
-                float r = bh.x * abs(n.x) + bh.y * abs(n.y);
-                float d0 = dot(q0, n);
-                float d1 = dot(q1, n);
-                float d2 = dot(q2, n);
-                if (max(d0, max(d1, d2)) < -r || min(d0, min(d1, d2)) > r)
-                    return false;
+                float3 cur = a[i0];
+                float curD = cur.x - minX;
+                if ((prevD >= 0.0) != (curD >= 0.0))
+                    b[nb++] = lerp(prev, cur, saturate(prevD / (prevD - curD)));
+                if (curD >= 0.0)
+                    b[nb++] = cur;
+                prev = cur; prevD = curD;
             }
+            if (nb == 0u) return false;
+
+            // Plane 2: x <= maxX
+            na = 0u;
+            prev = b[nb - 1u];
+            prevD = maxX - prev.x;
+            for (uint i1 = 0u; i1 < nb; ++i1)
+            {
+                float3 cur = b[i1];
+                float curD = maxX - cur.x;
+                if ((prevD >= 0.0) != (curD >= 0.0))
+                    a[na++] = lerp(prev, cur, saturate(prevD / (prevD - curD)));
+                if (curD >= 0.0)
+                    a[na++] = cur;
+                prev = cur; prevD = curD;
+            }
+            if (na == 0u) return false;
+
+            // Plane 3: z >= minZ
+            nb = 0u;
+            prev = a[na - 1u];
+            prevD = prev.z - minZ;
+            for (uint i2 = 0u; i2 < na; ++i2)
+            {
+                float3 cur = a[i2];
+                float curD = cur.z - minZ;
+                if ((prevD >= 0.0) != (curD >= 0.0))
+                    b[nb++] = lerp(prev, cur, saturate(prevD / (prevD - curD)));
+                if (curD >= 0.0)
+                    b[nb++] = cur;
+                prev = cur; prevD = curD;
+            }
+            if (nb == 0u) return false;
+
+            // Plane 4: z <= maxZ
+            na = 0u;
+            prev = b[nb - 1u];
+            prevD = maxZ - prev.z;
+            for (uint i3 = 0u; i3 < nb; ++i3)
+            {
+                float3 cur = b[i3];
+                float curD = maxZ - cur.z;
+                if ((prevD >= 0.0) != (curD >= 0.0))
+                    a[na++] = lerp(prev, cur, saturate(prevD / (prevD - curD)));
+                if (curD >= 0.0)
+                    a[na++] = cur;
+                prev = cur; prevD = curD;
+            }
+            if (na == 0u) return false;
+
+            outMinY = a[0].y;
+            outMaxY = a[0].y;
+            float sumY = a[0].y;
+            for (uint k = 1u; k < na; ++k)
+            {
+                outMinY = min(outMinY, a[k].y);
+                outMaxY = max(outMaxY, a[k].y);
+                sumY += a[k].y;
+            }
+            outMeanY = sumY / (float)na;
             return true;
         }
 
@@ -963,34 +1047,17 @@ public sealed class GpuVoxelizer : IDisposable
             float cz0 = cBMin.z + (float)pz * cCellSize;
             float cz1 = cz0 + cCellSize;
 
-            if (!TriOverlapsCellXZ(input.v0.xz, input.v1.xz, input.v2.xz, cx0, cx1, cz0, cz1))
+            float cellMinY, cellMaxY, clipMeanY;
+            if (!ClipTriangleToCell3D(input.v0, input.v1, input.v2, cx0, cx1, cz0, cz1, out cellMinY, out cellMaxY, out clipMeanY))
                 return;
 
             float triMinY = input.yBounds.x;
             float triMaxY = input.yBounds.y;
             float3 n = input.normal;
 
-            float cellMinY = triMinY;
-            float cellMaxY = triMaxY;
-            float preciseY = triMaxY;
-
-            if (abs(n.y) > 1e-4)
-            {
-                float invNy = 1.0 / n.y;
-                float y00 = input.v0.y - (n.x * (cx0 - input.v0.x) + n.z * (cz0 - input.v0.z)) * invNy;
-                float y10 = input.v0.y - (n.x * (cx1 - input.v0.x) + n.z * (cz0 - input.v0.z)) * invNy;
-                float y01 = input.v0.y - (n.x * (cx0 - input.v0.x) + n.z * (cz1 - input.v0.z)) * invNy;
-                float y11 = input.v0.y - (n.x * (cx1 - input.v0.x) + n.z * (cz1 - input.v0.z)) * invNy;
-                float cMinY = min(min(y00, y10), min(y01, y11));
-                float cMaxY = max(max(y00, y10), max(y01, y11));
-                cellMinY = clamp(cMinY, triMinY, triMaxY);
-                cellMaxY = clamp(cMaxY, cellMinY, triMaxY);
-
-                float cxMid = 0.5 * (cx0 + cx1);
-                float czMid = 0.5 * (cz0 + cz1);
-                float yMid = input.v0.y - (n.x * (cxMid - input.v0.x) + n.z * (czMid - input.v0.z)) * invNy;
-                preciseY = clamp(yMid, cellMinY, cellMaxY);
-            }
+            cellMinY = clamp(cellMinY, triMinY, triMaxY);
+            cellMaxY = clamp(cellMaxY, cellMinY, triMaxY);
+            float preciseY = abs(n.y) > 0.2 ? clamp(clipMeanY, cellMinY, cellMaxY) : cellMaxY;
 
             if (cellMaxY < cBMin.y || cellMinY >= cBMax.y)
                 return;
@@ -1018,7 +1085,8 @@ public sealed class GpuVoxelizer : IDisposable
             node.next = prev;
             node.packedY = ((uint)y0 & 0xFFFFu) | (((uint)y1 & 0xFFFFu) << 16);
             node.packedMeta = (input.packedFlags & 0xFFu) | (nxQ << 8) | (nyQ << 16) | (nzQ << 24);
-            node.preciseYBits = asuint(preciseY);
+            // Store 8-bit non-zero mesh-instance tag in bottom 8 mantissa bits of preciseY (retaining 15-bit mantissa precision)
+            node.preciseYBits = (asuint(preciseY) & 0xFFFFFF00u) | (input.instTag & 0xFFu);
             gNodes[idx] = node;
         }
         """;
@@ -1045,7 +1113,7 @@ public sealed class GpuVoxelizer : IDisposable
             uint cVoxNumX;
             uint cVoxNumY;
             uint cVoxNumZ;
-            uint cPad;
+            uint cFillInteriors;
         };
 
         struct GpuFragmentNode
@@ -1131,7 +1199,7 @@ public sealed class GpuVoxelizer : IDisposable
 
             uint fragY[MAX_COL_FRAGS];
             uint fragMeta[MAX_COL_FRAGS];
-            float fragPreciseY[MAX_COL_FRAGS];
+            uint fragPreciseBits[MAX_COL_FRAGS];
             uint count = 0;
 
             while (ptr != 0xFFFFFFFFu)
@@ -1145,16 +1213,8 @@ public sealed class GpuVoxelizer : IDisposable
                 GpuFragmentNode node = gNodes[ptr];
                 fragY[count] = node.packedY;
                 fragMeta[count] = node.packedMeta;
-                fragPreciseY[count] = asfloat(node.preciseYBits);
+                fragPreciseBits[count] = node.preciseYBits;
                 count++;
-
-                if (cHasVolume != 0u && ((node.packedMeta & 64u) != 0u))
-                {
-                    int fy0 = (int)(node.packedY & 0xFFFFu);
-                    int fy1 = (int)(node.packedY >> 16);
-                    MarkVolumeSpan((int)DTid.x, (int)DTid.y, fy0, fy1);
-                }
-
                 ptr = node.next;
             }
 
@@ -1166,7 +1226,7 @@ public sealed class GpuVoxelizer : IDisposable
             {
                 uint ky = fragY[i];
                 uint km = fragMeta[i];
-                float kp = fragPreciseY[i];
+                uint kp = fragPreciseBits[i];
                 uint ky0 = ky & 0xFFFFu;
                 uint ky1 = ky >> 16;
 
@@ -1180,12 +1240,107 @@ public sealed class GpuVoxelizer : IDisposable
                         break;
                     fragY[j + 1] = jy;
                     fragMeta[j + 1] = fragMeta[j];
-                    fragPreciseY[j + 1] = fragPreciseY[j];
+                    fragPreciseBits[j + 1] = fragPreciseBits[j];
                     j--;
                 }
                 fragY[j + 1] = ky;
                 fragMeta[j + 1] = km;
-                fragPreciseY[j + 1] = kp;
+                fragPreciseBits[j + 1] = kp;
+            }
+
+            // Per-instance Filter.Interiors: pair downward-facing solid bottom shell with matching-instance upward top shell
+            if (cFillInteriors != 0u)
+            {
+                uint openTag[4] = { 0u, 0u, 0u, 0u };
+                int openY0[4] = { 0, 0, 0, 0 };
+
+                for (uint fi = 0u; fi < count; ++fi)
+                {
+                    uint meta = fragMeta[fi];
+                    if ((meta & 64u) == 0u)
+                        continue;
+
+                    uint tag = fragPreciseBits[fi] & 0xFFu;
+                    if (tag == 0u)
+                        continue;
+
+                    int y0 = (int)(fragY[fi] & 0xFFFFu);
+                    int y1 = (int)(fragY[fi] >> 16);
+                    bool isDown = (meta & 128u) != 0u;
+
+                    if (isDown)
+                    {
+                        int slot = -1;
+                        [unroll]
+                        for (int s = 0; s < 4; ++s)
+                        {
+                            if (openTag[s] == tag) { slot = s; break; }
+                            if (slot < 0 && openTag[s] == 0u) slot = s;
+                        }
+                        if (slot >= 0 && openTag[slot] == 0u)
+                        {
+                            openTag[slot] = tag;
+                            openY0[slot] = y0;
+                        }
+                    }
+                    else
+                    {
+                        [unroll]
+                        for (int s = 0; s < 4; ++s)
+                        {
+                            if (openTag[s] == tag)
+                            {
+                                if (y1 >= openY0[s])
+                                {
+                                    int bridgedY0 = min(y0, openY0[s]);
+                                    fragY[fi] = ((uint)bridgedY0 & 0xFFFFu) | (((uint)y1 & 0xFFFFu) << 16);
+                                }
+                                openTag[s] = 0u;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Re-sort after interior y0 extensions so merged span walk remains strictly monotonic in y0
+                for (uint ri = 1u; ri < count; ++ri)
+                {
+                    uint ky = fragY[ri];
+                    uint km = fragMeta[ri];
+                    uint kp = fragPreciseBits[ri];
+                    uint ky0 = ky & 0xFFFFu;
+                    uint ky1 = ky >> 16;
+
+                    int rj = (int)ri - 1;
+                    while (rj >= 0)
+                    {
+                        uint jy = fragY[rj];
+                        uint jy0 = jy & 0xFFFFu;
+                        uint jy1 = jy >> 16;
+                        if (jy0 < ky0 || (jy0 == ky0 && jy1 <= ky1))
+                            break;
+                        fragY[rj + 1] = jy;
+                        fragMeta[rj + 1] = fragMeta[rj];
+                        fragPreciseBits[rj + 1] = fragPreciseBits[rj];
+                        rj--;
+                    }
+                    fragY[rj + 1] = ky;
+                    fragMeta[rj + 1] = km;
+                    fragPreciseBits[rj + 1] = kp;
+                }
+            }
+
+            if (cHasVolume != 0u)
+            {
+                for (uint vi = 0u; vi < count; ++vi)
+                {
+                    if ((fragMeta[vi] & 64u) != 0u)
+                    {
+                        int vy0 = (int)(fragY[vi] & 0xFFFFu);
+                        int vy1 = (int)(fragY[vi] >> 16);
+                        MarkVolumeSpan((int)DTid.x, (int)DTid.y, vy0, vy1);
+                    }
+                }
             }
 
             GpuMergedSpan merged[MAX_COL_FRAGS];
@@ -1194,7 +1349,7 @@ public sealed class GpuVoxelizer : IDisposable
             int curMin = (int)(fragY[0] & 0xFFFFu);
             int curMax = (int)(fragY[0] >> 16);
             uint curArea = fragMeta[0] & 63u;
-            float curPreciseMaxY = fragPreciseY[0];
+            float curPreciseMaxY = asfloat(fragPreciseBits[0] & 0xFFFFFF00u);
             float3 firstN = UnpackNormal(fragMeta[0]);
             float3 sumN = curArea != 0u ? firstN : float3(0.0, 0.0, 0.0);
             uint walkCount = curArea != 0u ? 1u : 0u;
@@ -1205,7 +1360,7 @@ public sealed class GpuVoxelizer : IDisposable
                 int fy0 = (int)(fragY[k] & 0xFFFFu);
                 int fy1 = (int)(fragY[k] >> 16);
                 uint farea = fragMeta[k] & 63u;
-                float fprecise = fragPreciseY[k];
+                float fprecise = asfloat(fragPreciseBits[k] & 0xFFFFFF00u);
                 float3 fn = UnpackNormal(fragMeta[k]);
 
                 if (fy0 <= curMax + (int)cMinSpanGap + 1)

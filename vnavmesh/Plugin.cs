@@ -39,6 +39,8 @@ public sealed class Plugin : IDalamudPlugin
 
         _navmeshManager = new(new($"{dalamud.ConfigDirectory.FullName}/meshcache"));
         _followPath = new(dalamud, _navmeshManager);
+        Service.Config.ActiveManager = _navmeshManager;
+        Service.Config.ActiveFollowPath = _followPath;
         _asyncMove = new(_navmeshManager, _followPath);
         _dtrProvider = new(_navmeshManager, _asyncMove, _followPath);
         _wndMain = new(_navmeshManager, _followPath, _asyncMove, _dtrProvider, dalamud.ConfigDirectory.FullName) { IsOpen = dalamud.IsDev };
@@ -96,6 +98,8 @@ public sealed class Plugin : IDalamudPlugin
         _wndMain.Dispose();
         _dtrProvider.Dispose();
         _asyncMove.Dispose();
+        Service.Config.ActiveFollowPath = null;
+        Service.Config.ActiveManager = null;
         _followPath.Dispose();
         _navmeshManager.Dispose();
     }

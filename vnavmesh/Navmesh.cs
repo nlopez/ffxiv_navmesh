@@ -12,7 +12,7 @@ namespace Navmesh;
 public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume, Gpu.EsdfField? Esdf = null)
 {
 	public static readonly uint Magic = 0x444D564E; // 'NVMD'
-	public static readonly uint Version = 27;
+	public static readonly uint Version = 28;
 	public const int FLAG_UNREACHABLE = 0x10;
 	public const int CURB_SHIFT = 5;
 	public const int CURB_MASK = 0x00E0;

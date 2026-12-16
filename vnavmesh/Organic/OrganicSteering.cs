@@ -8,6 +8,7 @@ namespace Navmesh.Organic;
 
 public readonly record struct SteeringOutput(
     Vector3 SteeringTarget,
+    bool UseCustomWalkVector,
     float WalkLeft,
     float WalkForward,
     float CameraDesiredAzimuthRad,
@@ -33,10 +34,14 @@ public sealed class OrganicSteering
     private float _smoothedYaw;
     private float _yawRate;
     private bool _inSaccade;
+    private float _saccadePeakErr;
     private float _chordTimer;
     private Vector2 _avoidOffsetEma;
     private float _avoidSideBias;
     private float _jumpCooldown;
+
+    public Vector3 LastSteeringTarget { get; private set; }
+    public float LastLookahead { get; private set; }
 
     public void Reset()
     {
@@ -46,6 +51,7 @@ public sealed class OrganicSteering
         _smoothedYaw = 0f;
         _yawRate = 0f;
         _inSaccade = false;
+        _saccadePeakErr = 0f;
         _chordTimer = 0f;
         _avoidOffsetEma = Vector2.Zero;
         _avoidSideBias = 0f;
@@ -67,33 +73,54 @@ public sealed class OrganicSteering
         DtNavMeshQuery? navQuery = null,
         IDtQueryFilter? navFilter = null)
     {
+        _ = legacyMode;
         dt = Math.Clamp(dt, 1f / 240f, 0.1f);
         _jumpCooldown = MathF.Max(0f, _jumpCooldown - dt);
 
         if (_prevPos.HasValue)
         {
-            float distMoved = FlatDist(playerPos, _prevPos.Value);
+            float distMoved = isFlying
+                ? Vector3.Distance(playerPos, _prevPos.Value)
+                : FlatDist(playerPos, _prevPos.Value);
             float instSpeed = distMoved / dt;
-            if (instSpeed < 30f)
-                _speedEma = _speedEma + (Math.Clamp(instSpeed, 3.0f, 22.0f) - _speedEma) * Math.Clamp(dt * 6f, 0f, 1f);
+            if (instSpeed < 35f)
+            {
+                float maxClamp = isFlying ? 24.0f : 16.0f;
+                _speedEma += (Math.Clamp(instSpeed, 3.0f, maxClamp) - _speedEma) * Math.Clamp(dt * 6f, 0f, 1f);
+            }
         }
         _prevPos = playerPos;
 
         float cornerAngle = ComputeCornerAngleXZ(playerPos, waypoints);
         float turnAtten = 1f - 0.55f * Math.Min(1f, MathF.Abs(cornerAngle) / (MathF.PI * 0.5f));
-        float lookahead = Math.Clamp(_speedEma * 0.42f * turnAtten, 1.4f, 6.5f);
 
-        var (steeringTarget, distToForcedOrEnd) = SamplePathTarget(playerPos, waypoints, lookahead, applyChordSafety: true);
+        // Scale lookahead and chord-sagitta envelope up for 3D aerial mount kinematics
+        float lookahead;
+        float maxChordSagitta = 0.65f;
+        if (isFlying)
+        {
+            lookahead = Math.Clamp(_speedEma * 0.62f * turnAtten, 3.5f, 13.5f);
+            if (esdf != null && esdf.Has3D && esdf.Sample3D(playerPos, out float airClearance, out _))
+                maxChordSagitta = Math.Clamp(airClearance * 0.45f, 0.85f, 2.40f);
+            else
+                maxChordSagitta = 1.65f;
+        }
+        else
+        {
+            lookahead = Math.Clamp(_speedEma * 0.42f * turnAtten, 1.4f, 6.5f);
+        }
 
-        Vector2 fwdXZ = new(steeringTarget.X - playerPos.X, steeringTarget.Z - playerPos.Z);
+        var (rawTarget, distToForcedOrEnd) = SamplePathTarget(playerPos, waypoints, lookahead, applyChordSafety: true, maxChordSagitta);
+
+        Vector2 fwdXZ = new(rawTarget.X - playerPos.X, rawTarget.Z - playerPos.Z);
         float fwdLen = fwdXZ.Length();
         fwdXZ = fwdLen > 1e-4f ? fwdXZ / fwdLen : new Vector2(MathF.Sin(playerRotationRad), MathF.Cos(playerRotationRad));
 
         if (!isFlying && cfg.EnableDynamicEntityAvoidance && dynamicCostField != null && dynamicCostField.HasEntities && waypoints.Count > 0)
         {
-            steeringTarget = ApplyDynamicEntityAvoidance(
+            rawTarget = ApplyDynamicEntityAvoidance(
                 playerPos,
-                steeringTarget,
+                rawTarget,
                 fwdXZ,
                 lookahead,
                 distToForcedOrEnd,
@@ -119,7 +146,8 @@ public sealed class OrganicSteering
                 _jumpCooldown = 1.2f;
         }
 
-        float targetYaw = MathF.Atan2(steeringTarget.X - playerPos.X, steeringTarget.Z - playerPos.Z);
+        float rawHorizDist = MathF.Max(0.25f, FlatDist(playerPos, rawTarget));
+        float targetYaw = MathF.Atan2(rawTarget.X - playerPos.X, rawTarget.Z - playerPos.Z);
         if (!_hasYaw || distToForcedOrEnd < 1.2f)
         {
             _smoothedYaw = targetYaw;
@@ -128,74 +156,114 @@ public sealed class OrganicSteering
         }
         else
         {
+            float maxRate = isFlying ? 4.2f : MaxYawRate;
+            float maxAccel = isFlying ? 12.0f : MaxYawAccel;
             float yawErr = NormalizeAngle(targetYaw - _smoothedYaw);
-            float desiredRate = Math.Clamp(yawErr * 9.0f, -MaxYawRate, MaxYawRate);
-            float maxDeltaRate = MaxYawAccel * dt;
-            _yawRate = _yawRate + Math.Clamp(desiredRate - _yawRate, -maxDeltaRate, maxDeltaRate);
+            float desiredRate = Math.Clamp(yawErr * 9.0f, -maxRate, maxRate);
+            float maxDeltaRate = maxAccel * dt;
+            _yawRate += Math.Clamp(desiredRate - _yawRate, -maxDeltaRate, maxDeltaRate);
             float step = _yawRate * dt;
-            if (MathF.Abs(step) > MathF.Abs(yawErr))
-                _smoothedYaw = targetYaw;
-            else
-                _smoothedYaw = NormalizeAngle(_smoothedYaw + step);
+            _smoothedYaw = MathF.Abs(step) > MathF.Abs(yawErr)
+                ? targetYaw
+                : NormalizeAngle(_smoothedYaw + step);
         }
 
-        float refYaw = legacyMode && cameraDirHRad.HasValue ? NormalizeAngle(cameraDirHRad.Value + MathF.PI) : playerRotationRad;
-        float relYaw = NormalizeAngle(_smoothedYaw - refYaw);
+        // Reconstruct 3D steering target along _smoothedYaw so OverrideMovement.DirectionToDestination inherits smooth angular inertia
+        var steeringTarget = new Vector3(
+            playerPos.X + MathF.Sin(_smoothedYaw) * rawHorizDist,
+            rawTarget.Y,
+            playerPos.Z + MathF.Cos(_smoothedYaw) * rawHorizDist);
 
-        float walkLeft;
-        float walkForward;
+        // rmiWalk inputs are always camera-relative in FFXIV (both Legacy and Standard).
+        // Engage custom chord duty-cycling strictly inside the forward cone where WalkForward > 0.
+        bool useCustomWalk = false;
+        float walkLeft = 0f;
+        float walkForward = 1f;
         float deadbandRad = cfg.ChordDeadbandDeg * DegToRad;
 
-        if (!isFlying && distToForcedOrEnd > 1.5f && deadbandRad > 0.01f && MathF.Abs(relYaw) < deadbandRad)
+        if (!isFlying && cameraDirHRad.HasValue && distToForcedOrEnd > 1.5f && deadbandRad > 0.01f)
         {
-            float smallDeadband = 3.5f * DegToRad;
-            if (MathF.Abs(relYaw) < smallDeadband)
+            float camForwardYaw = NormalizeAngle(cameraDirHRad.Value + MathF.PI);
+            float relCamYaw = NormalizeAngle(_smoothedYaw - camForwardYaw);
+
+            if (MathF.Abs(relCamYaw) < deadbandRad)
             {
-                walkLeft = 0f;
-                walkForward = 1f;
-                _chordTimer = 0f;
-            }
-            else
-            {
-                _chordTimer = (_chordTimer + dt) % ChordPeriod;
-                float duty = Math.Clamp(MathF.Abs(relYaw) / deadbandRad, 0.15f, 1.0f);
-                if (_chordTimer < duty * ChordPeriod)
-                {
-                    const float invSqrt2 = 0.70710677f;
-                    walkLeft = MathF.Sign(relYaw) * invSqrt2;
-                    walkForward = invSqrt2;
-                }
-                else
+                useCustomWalk = true;
+                float smallDeadband = 3.2f * DegToRad;
+                if (MathF.Abs(relCamYaw) < smallDeadband)
                 {
                     walkLeft = 0f;
                     walkForward = 1f;
+                    _chordTimer = 0f;
                 }
+                else
+                {
+                    _chordTimer = (_chordTimer + dt) % ChordPeriod;
+                    float duty = Math.Clamp(MathF.Abs(relCamYaw) / deadbandRad, 0.15f, 1.0f);
+                    if (_chordTimer < duty * ChordPeriod)
+                    {
+                        const float invSqrt2 = 0.70710677f;
+                        walkLeft = MathF.Sign(relCamYaw) * invSqrt2;
+                        walkForward = invSqrt2;
+                    }
+                    else
+                    {
+                        walkLeft = 0f;
+                        walkForward = 1f;
+                    }
+                }
+            }
+            else
+            {
+                _chordTimer = 0f;
             }
         }
         else
         {
-            walkLeft = MathF.Sin(relYaw);
-            walkForward = MathF.Cos(relYaw);
             _chordTimer = 0f;
         }
 
-        // Saccadic camera lead
+        // Saccadic camera lead with minimum-jerk bell-shaped angular velocity profile
         float camLeadDist = lookahead + _speedEma * (cfg.SaccadicCameraLeadMs * 0.001f);
-        var (camLookTarget, _) = SamplePathTarget(playerPos, waypoints, camLeadDist, applyChordSafety: false);
+        var (camLookTarget, _) = SamplePathTarget(playerPos, waypoints, camLeadDist, applyChordSafety: false, maxChordSagitta);
         float camDesiredAz = NormalizeAngle(MathF.Atan2(camLookTarget.X - playerPos.X, camLookTarget.Z - playerPos.Z) + MathF.PI);
 
         float camSpeedH;
         if (cameraDirHRad.HasValue && cfg.SaccadicCameraLeadMs > 0f)
         {
             float err = MathF.Abs(NormalizeAngle(camDesiredAz - cameraDirHRad.Value));
-            if (!_inSaccade && err > 8f * DegToRad)
-                _inSaccade = true;
-            else if (_inSaccade && err < 2.5f * DegToRad)
-                _inSaccade = false;
+            const float triggerRad = 10f * DegToRad;
+            const float stopRad = 1.2f * DegToRad;
 
-            camSpeedH = _inSaccade
-                ? Math.Clamp(120f + err * RadToDeg * 3.5f, 120f, 300f) * DegToRad
-                : 0f;
+            if (!_inSaccade && err > triggerRad)
+            {
+                _inSaccade = true;
+                _saccadePeakErr = err;
+            }
+            else if (_inSaccade && err < stopRad)
+            {
+                _inSaccade = false;
+                _saccadePeakErr = 0f;
+            }
+
+            if (_inSaccade)
+            {
+                if (err > _saccadePeakErr)
+                    _saccadePeakErr = err;
+
+                // Progress u in [0, 1] through saccade -> minimum-jerk bell 4*u*(1-u) + soft proportional landing tail
+                float u = _saccadePeakErr > stopRad
+                    ? Math.Clamp(1f - (err - stopRad) / MathF.Max(0.05f, _saccadePeakErr - stopRad), 0f, 1f)
+                    : 1f;
+                float bell = 0.30f + 0.70f * MathF.Sin(Math.Clamp(u, 0.05f, 0.95f) * MathF.PI);
+                float peakDegPerSec = Math.Clamp(110f + _saccadePeakErr * RadToDeg * 3.8f, 110f, 320f);
+                float tailClampDegPerSec = MathF.Max(18f, err * RadToDeg * 8.5f);
+                camSpeedH = MathF.Min(peakDegPerSec * bell, tailClampDegPerSec) * DegToRad;
+            }
+            else
+            {
+                camSpeedH = 0f;
+            }
         }
         else
         {
@@ -214,8 +282,12 @@ public sealed class OrganicSteering
             }
         }
 
+        LastSteeringTarget = steeringTarget;
+        LastLookahead = lookahead;
+
         return new SteeringOutput(
             steeringTarget,
+            useCustomWalk,
             walkLeft,
             walkForward,
             camDesiredAz,
@@ -399,7 +471,8 @@ public sealed class OrganicSteering
         Vector3 playerPos,
         IReadOnlyList<Waypoint> waypoints,
         float targetArcDist,
-        bool applyChordSafety)
+        bool applyChordSafety,
+        float maxChordSagitta)
     {
         if (waypoints.Count == 0)
             return (playerPos, 0f);
@@ -443,13 +516,12 @@ public sealed class OrganicSteering
         if (!hitForced)
             chosen = waypoints[^1].Position;
 
-        // Prevent chord-cutting tight corners when lookahead advances past waypoints[0]
         if (applyChordSafety)
         {
             float sagitta = PointToSegmentDistXZ(wp0.Position, playerPos, chosen);
-            if (sagitta > 0.65f)
+            if (sagitta > maxChordSagitta)
             {
-                float scale = Math.Clamp(0.65f / sagitta, 0f, 1f);
+                float scale = Math.Clamp(maxChordSagitta / sagitta, 0f, 1f);
                 chosen = Vector3.Lerp(wp0.Position, chosen, scale);
             }
         }

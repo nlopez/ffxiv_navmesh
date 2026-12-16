@@ -1,4 +1,7 @@
+using DotRecast.Core.Numerics;
 using DotRecast.Detour;
+using FFXIVClientStructs.FFXIV.Client.System.Framework;
+using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Navmesh.NavVolume;
 using System;
 using System.Numerics;
@@ -26,7 +29,6 @@ public static class ArrivalDispersion
         if (!ComputeAnnulus(range, cfg, out float rMin, out float rMax))
             return (to, false);
 
-        // Do not jitter if already inside or right beside the target
         float startDistXZ = FlatDist(from, to);
         if (startDistXZ <= rMax + 0.5f)
             return (to, false);
@@ -34,14 +36,20 @@ public static class ArrivalDispersion
         float baseAngle = MathF.Atan2(from.Z - to.Z, from.X - to.X);
         float rMid = 0.5f * (rMin + rMax);
         float rSigma = MathF.Max(0.02f, 0.28f * (rMax - rMin));
-        const float maxAngleOffset = 85f * (MathF.PI / 180f);
-        const float angleSigma = 35f * (MathF.PI / 180f);
+        const float maxAngleOffset = 75f * (MathF.PI / 180f);
+        const float angleSigma = 30f * (MathF.PI / 180f);
         float maxAllowedXZ = range > 0f ? MathF.Max(0.1f, range - 0.25f) : rMax + 0.05f;
 
         var filter = reachableFilter ?? DefaultFilter;
-        var halfExt = new DotRecast.Core.Numerics.RcVec3f(1.5f, 3.0f, 1.5f);
+        var halfExt = new RcVec3f(1.5f, 3.0f, 1.5f);
+        var nav = meshQuery.GetAttachedNavMesh();
 
-        for (int attempt = 0; attempt < 6; ++attempt)
+        meshQuery.FindNearestPoly(to.SystemToRecast(), halfExt, filter, out var targetPolyRef, out var targetOnMeshRc, out _);
+        if (targetPolyRef == 0)
+            meshQuery.FindNearestPoly(to.SystemToRecast(), halfExt, DefaultFilter, out targetPolyRef, out targetOnMeshRc, out _);
+        Vector3 targetNavAnchor = targetPolyRef != 0 ? targetOnMeshRc.RecastToSystem() : to;
+
+        for (int attempt = 0; attempt < 8; ++attempt)
         {
             float r = SampleTruncatedGaussian(rng, rMid, rSigma, rMin, rMax);
             float dTheta = SampleTruncatedGaussian(rng, 0f, angleSigma, -maxAngleOffset, maxAngleOffset);
@@ -57,18 +65,25 @@ public static class ArrivalDispersion
 
             meshQuery.FindNearestPoly(candidate.SystemToRecast(), halfExt, filter, out var polyRef, out var closestRc, out _);
             if (polyRef == 0)
-            {
-                meshQuery.FindNearestPoly(candidate.SystemToRecast(), halfExt, DefaultFilter, out polyRef, out closestRc, out _);
-                if (polyRef == 0)
-                    continue;
-            }
+                continue;
 
             var proj = closestRc.RecastToSystem();
             if (FlatDist(proj, to) > maxAllowedXZ)
                 continue;
-            if (MathF.Abs(proj.Y - to.Y) > 2.5f)
+            if (MathF.Abs(proj.Y - to.Y) > 2.2f)
                 continue;
             if (avoidRadius > 0f && avoidCenter.HasValue && FlatDist(proj, avoidCenter.Value) < avoidRadius + 0.05f)
+                continue;
+
+            // 1. Navmesh boundary check: ensure no unlinked wall/cliff edge separates proj from targetNavAnchor
+            if (targetPolyRef != 0 && FlatDist(targetNavAnchor, to) < 1.2f)
+            {
+                if (!HasNavmeshLineOfSight(nav, polyRef, proj, targetNavAnchor))
+                    continue;
+            }
+
+            // 2. 3D BGCollision eye/chest-height line-of-sight check (catches stalls, counters, partitions)
+            if (!HasWorldCollisionLineOfSight(proj, to))
                 continue;
 
             return (proj, true);
@@ -99,10 +114,10 @@ public static class ArrivalDispersion
         float baseAngle = MathF.Atan2(from.Z - to.Z, from.X - to.X);
         float rMid = 0.5f * (rMin + rMax);
         float rSigma = MathF.Max(0.02f, 0.28f * (rMax - rMin));
-        const float maxAngleOffset = 85f * (MathF.PI / 180f);
-        const float angleSigma = 35f * (MathF.PI / 180f);
+        const float maxAngleOffset = 75f * (MathF.PI / 180f);
+        const float angleSigma = 30f * (MathF.PI / 180f);
 
-        for (int attempt = 0; attempt < 6; ++attempt)
+        for (int attempt = 0; attempt < 8; ++attempt)
         {
             float r = SampleTruncatedGaussian(rng, rMid, rSigma, rMin, rMax);
             float dTheta = SampleTruncatedGaussian(rng, 0f, angleSigma, -maxAngleOffset, maxAngleOffset);
@@ -118,12 +133,141 @@ public static class ArrivalDispersion
                 continue;
 
             var leaf = volume.FindLeafVoxel(candidate);
-            if (leaf.voxel != VoxelMap.InvalidVoxel && leaf.empty)
-                return (candidate, true);
+            if (leaf.voxel == VoxelMap.InvalidVoxel || !leaf.empty)
+                continue;
+
+            if (!HasWorldCollisionLineOfSight(candidate, to, verticalOffset: 0.5f))
+                continue;
+
+            return (candidate, true);
         }
 
         return (to, false);
     }
+
+    /// <summary>
+    /// Allocation-free 2D convex-polygon portal raymarcher across DtNavMesh links.
+    /// Returns false if segment startPos->endPos crosses a solid/unlinked polygon boundary edge.
+    /// </summary>
+    private static bool HasNavmeshLineOfSight(DtNavMesh nav, long startRef, Vector3 startPos, Vector3 endPos)
+    {
+        var dir = new Vector2(endPos.X - startPos.X, endPos.Z - startPos.Z);
+        if (dir.LengthSquared() < 1e-4f)
+            return true;
+
+        long curRef = startRef;
+        long prevRef = 0;
+        float curT = 0f;
+
+        for (int hop = 0; hop < 16 && curT < 0.995f; ++hop)
+        {
+            if (nav.GetTileAndPolyByRef(curRef, out var tile, out var poly).Failed())
+                return false;
+            if (poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+                return false;
+
+            int nv = poly.vertCount;
+            float tExit = 1.0f;
+            int exitEdge = -1;
+
+            // Detour polygons are clockwise in XZ when viewed from +Y; compute ray exit parameter across convex edges
+            for (int e = 0; e < nv; ++e)
+            {
+                int i0 = poly.verts[e] * 3;
+                int i1 = poly.verts[(e + 1) % nv] * 3;
+                var v0 = new Vector2(tile.data.verts[i0], tile.data.verts[i0 + 2]);
+                var v1 = new Vector2(tile.data.verts[i1], tile.data.verts[i1 + 2]);
+                var edge = v1 - v0;
+
+                // Cross2D(edge, p - v0): check signed half-plane of ray direction relative to edge
+                float denom = Cross2D(edge, dir);
+                float numer = Cross2D(v0 - new Vector2(startPos.X, startPos.Z), edge);
+
+                if (MathF.Abs(denom) < 1e-6f)
+                    continue;
+
+                float t = numer / denom;
+                // Exiting edge has ray crossing from interior toward exterior
+                if (denom > 0f)
+                {
+                    if (t >= curT - 1e-3f && t < tExit)
+                    {
+                        tExit = t;
+                        exitEdge = e;
+                    }
+                }
+            }
+
+            if (tExit >= 0.995f || exitEdge < 0)
+                return true;
+
+            // Find neighbor polygon linked across exitEdge (checking sub-edge bmin/bmax on tile seams)
+            long nextRef = 0;
+            var hitXZ = new Vector2(startPos.X, startPos.Z) + dir * tExit;
+            int ei0 = poly.verts[exitEdge] * 3;
+            int ei1 = poly.verts[(exitEdge + 1) % nv] * 3;
+            var ev0 = new Vector2(tile.data.verts[ei0], tile.data.verts[ei0 + 2]);
+            var ev1 = new Vector2(tile.data.verts[ei1], tile.data.verts[ei1 + 2]);
+            var eVec = ev1 - ev0;
+            float eLenSq = eVec.LengthSquared();
+            float edgeU = eLenSq > 1e-6f ? Math.Clamp(Vector2.Dot(hitXZ - ev0, eVec) / eLenSq, 0f, 1f) : 0.5f;
+
+            for (int l = tile.polyLinks[poly.index]; l != DtNavMesh.DT_NULL_LINK; l = tile.links[l].next)
+            {
+                var link = tile.links[l];
+                if (link.edge != exitEdge || link.refs == 0 || link.refs == prevRef)
+                    continue;
+
+                if (link.side != 0xff && (link.bmin != 0 || link.bmax != 255))
+                {
+                    float uMin = (link.bmin / 255f) - 0.03f;
+                    float uMax = (link.bmax / 255f) + 0.03f;
+                    if (edgeU < uMin || edgeU > uMax)
+                        continue;
+                }
+
+                nextRef = link.refs;
+                break;
+            }
+
+            if (nextRef == 0)
+                return false;
+
+            prevRef = curRef;
+            curRef = nextRef;
+            curT = MathF.Max(curT + 1e-3f, tExit);
+        }
+
+        return curT >= 0.995f;
+    }
+
+    private static unsafe bool HasWorldCollisionLineOfSight(Vector3 candidate, Vector3 target, float verticalOffset = 1.35f)
+    {
+        var fwk = Framework.Instance();
+        if (fwk == null || fwk->BGCollisionModule == null)
+            return true;
+
+        var origin = new Vector3(candidate.X, candidate.Y + verticalOffset, candidate.Z);
+        var aim = new Vector3(target.X, target.Y + verticalOffset, target.Z);
+        var delta = aim - origin;
+        float dist = delta.Length();
+
+        // Leave 0.42y margin around target center so we do not hit the target object/node's own static collider
+        float testDist = dist - 0.42f;
+        if (testDist <= 0.15f)
+            return true;
+
+        var dir = delta / dist;
+        if (BGCollisionModule.RaycastMaterialFilter(origin, dir, out var hit, testDist))
+        {
+            if (hit.Distance < testDist)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static float Cross2D(Vector2 a, Vector2 b) => a.X * b.Y - a.Y * b.X;
 
     private static bool ComputeAnnulus(float range, in OrganicConfigSnapshot cfg, out float rMin, out float rMax)
     {

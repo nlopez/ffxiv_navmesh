@@ -21,6 +21,8 @@ public class FollowPath : IDisposable
 	public float Tolerance = 0.25f;
 	public float DestinationTolerance = 0;
 	public List<Waypoint> Waypoints = [];
+	public Gpu.DynamicEntityCostField DynamicCostField => _dynamicCostField;
+	public Vector3 LastSteeringTarget => _steering.LastSteeringTarget;
 
 	private IDalamudPluginInterface _dalamud;
 	private NavmeshManager _manager;
@@ -104,14 +106,25 @@ public class FollowPath : IDisposable
 				continue;
 			}
 
-			// Advance past intermediate waypoints once crossed during curved pure-pursuit steering
-			if (Waypoints.Count > 1 && iid == Navmesh.AreaId.Default)
+			// Advance past intermediate default waypoints once crossed; never skip special ClientPath (Cosmoliner) pads
+			if (Waypoints.Count > 1 && iid == Navmesh.AreaId.Default && Waypoints[1].Type == Navmesh.AreaId.Default)
 			{
 				var nextPos = Waypoints[1].Position;
 				if (IgnoreDeltaY)
 					nextPos.Y = 0;
 				var seg = nextPos - a;
-				if (seg.LengthSquared() > 0.01f && Vector3.Dot(b - a, seg) > 0f && (b - a).Length() <= MathF.Max(Tolerance, 0.85f))
+
+				float handoffRadius = MathF.Max(Tolerance, 0.85f);
+				if (!IgnoreDeltaY)
+				{
+					var esdf = _manager.Navmesh?.Esdf;
+					if (esdf != null && esdf.Has3D && esdf.Sample3D(player.Position, out float airClear, out _) && airClear > 4.0f)
+						handoffRadius = MathF.Max(handoffRadius, 2.20f);
+					else
+						handoffRadius = MathF.Max(handoffRadius, 1.45f);
+				}
+
+				if (seg.LengthSquared() > 0.01f && Vector3.Dot(b - a, seg) > 0f && (b - a).Length() <= handoffRadius)
 				{
 					Waypoints.RemoveAt(0);
 					continue;
@@ -167,9 +180,11 @@ public class FollowPath : IDisposable
 			var cfg = Service.Config.CreateOrganicSnapshot();
 			if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f && _manager.Query != null)
 			{
-				if (!_lastPheromonePos.HasValue || Vector3.DistanceSquared(player.Position, _lastPheromonePos.Value) >= 16f)
+				float depositStepSq = IgnoreDeltaY ? 3.5f * 3.5f : 6.0f * 6.0f;
+				float depositAmount = IgnoreDeltaY ? 0.35f : 0.50f;
+				if (!_lastPheromonePos.HasValue || Vector3.DistanceSquared(player.Position, _lastPheromonePos.Value) >= depositStepSq)
 				{
-					_manager.Query.Pheromones.Deposit(player.Position, 0.30f, cfg.PheromoneDecaySeconds);
+					_manager.Query.Pheromones.Deposit(player.Position, depositAmount, cfg.PheromoneDecaySeconds);
 					_lastPheromonePos = player.Position;
 				}
 			}
@@ -200,18 +215,19 @@ public class FollowPath : IDisposable
 					_steeringNavFilter);
 
 				_movement.DesiredPosition = steer.SteeringTarget;
-				if (IgnoreDeltaY)
+				if (IgnoreDeltaY && steer.UseCustomWalkVector)
 				{
 					_movement.UseCustomWalkVector = true;
 					_movement.CustomLeft = steer.WalkLeft;
 					_movement.CustomForward = steer.WalkForward;
-					if (steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving))
-						ExecuteJump();
 				}
 				else
 				{
 					_movement.UseCustomWalkVector = false;
 				}
+
+				if (IgnoreDeltaY && steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving))
+					ExecuteJump();
 
 				if (_movement.DesiredPosition.Y > player.Position.Y && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
 				{
@@ -316,8 +332,18 @@ public class FollowPath : IDisposable
 		}
 	}
 
-	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0)
+	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, bool alreadyOrganic = false)
 	{
+		if (!alreadyOrganic && ignoreDeltaY && waypoints.Count > 0 && _manager.Query != null)
+		{
+			var cfg = Service.Config.CreateOrganicSnapshot();
+			if (cfg.EnableOrganicMovement && cfg.EnableRawPathRelaxation)
+			{
+				var startPos = Service.ObjectTable.LocalPlayer?.Position ?? waypoints[0].Position;
+				waypoints = _manager.Query.RelaxRawWaypoints(startPos, waypoints, cfg);
+			}
+		}
+
 		UpdateSharedState(true);
 		_steering.Reset();
 		Waypoints = waypoints;

@@ -74,7 +74,7 @@ public class NavmeshBuilder : IDisposable
         var esdf = Service.Config.EnableEsdfWallRepulsion ? new Gpu.EsdfField(BoundsMin, BoundsMax, NumTilesX, NumTilesZ, flyable) : null;
         Navmesh = new(customization.Version, navmesh, volume, esdf);
 
-        bool useGpuVoxel = Service.Config.EnableGpuVoxelization && !Settings.Filtering.HasFlag(NavmeshSettings.Filter.Interiors);
+        bool useGpuVoxel = Service.Config.EnableGpuVoxelization;
         _cellSize = useGpuVoxel && MathF.Abs(Settings.CellSize - 0.25f) < 1e-4f
             ? Math.Clamp(Service.Config.GpuCellSize, 0.08f, 0.25f)
             : Settings.CellSize;
@@ -183,6 +183,7 @@ public class NavmeshBuilder : IDisposable
             results.Add(result);
         }
 
+        Navmesh.Esdf?.StitchTileSeams();
         return results;
     }
 
@@ -237,7 +238,8 @@ public class NavmeshBuilder : IDisposable
         var shf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
         var vox = Navmesh.Volume != null ? new Voxelizer(_voxelizerNumX, _voxelizerNumY, _voxelizerNumZ) : null;
         Gpu.GpuSurfaceField? surfaceField = null;
-        bool gpuOk = _gpuVoxelizer != null && _gpuVoxelizer.RasterizeTile(shf, _walkableNormalThreshold, _walkableClimbVoxels, _walkableHeightVoxels, vox, out surfaceField);
+        bool fillInteriors = Settings.Filtering.HasFlag(NavmeshSettings.Filter.Interiors);
+        bool gpuOk = _gpuVoxelizer != null && _gpuVoxelizer.RasterizeTile(shf, _walkableNormalThreshold, _walkableClimbVoxels, _walkableHeightVoxels, fillInteriors, vox, out surfaceField);
         if (!gpuOk)
         {
             shf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
@@ -383,7 +385,16 @@ public class NavmeshBuilder : IDisposable
             }
         }
 
-        if (Settings.GenerateEdgeClimbLinks)
+        float climbDist = Settings.GenerateEdgeClimbLinks ? Settings.ClimbDownDistance : MathF.Max(Settings.ClimbDownDistance, 0.55f);
+        float minDrop = Settings.GenerateEdgeClimbLinks && Settings.ClimbDownMinHeight > 0f
+            ? Settings.ClimbDownMinHeight
+            : MathF.Max(0.80f, Settings.AgentMaxClimb + 0.25f);
+        float maxDrop = Settings.GenerateEdgeClimbLinks && Settings.ClimbDownMaxHeight > minDrop
+            ? Settings.ClimbDownMaxHeight
+            : 4.50f;
+        bool generateLedgeDrops = Settings.GenerateEdgeClimbLinks
+            || (Service.Config.EnableOrganicMovement && Service.Config.EnableLedgeDropLinks);
+        if (generateLedgeDrops)
         {
             var cfg = new JumpLinkBuilderConfig(
                 _cellSize,
@@ -393,9 +404,9 @@ public class NavmeshBuilder : IDisposable
                 Settings.AgentMaxClimb,
                 Settings.GroundTolerance,
                 -Settings.AgentRadius * 0.2f,
-                _cellSize + 2 * Settings.AgentRadius + Settings.ClimbDownDistance,
-                -Settings.ClimbDownMaxHeight,
-                -Settings.ClimbDownMinHeight,
+                _cellSize + 2 * Settings.AgentRadius + climbDist,
+                -maxDrop,
+                -minDrop,
                 0
             );
             addConnections(bl.Build(cfg, JumpLinkType.EDGE_CLIMB_DOWN));
