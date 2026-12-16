@@ -122,9 +122,9 @@ public class NavmeshBuilder : IDisposable
     }
 
     // TODO this is kinda more complicated than it needs to be because we're trying to maintain tile order in the output mesh
-    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null, CancellationToken cancel = default)
+    public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null, CancellationToken cancel = default, bool keepIntermediates = false)
     {
-        var tasks = new List<Task<(DtMeshData?, VoxelMap?, RcBuilderResult?)>>();
+        var tasks = new List<Task<(int tileX, int tileZ, DtMeshData? tile, VoxelMap? volume, RcBuilderResult? rc)>>();
 
         int threadCount;
 
@@ -147,12 +147,12 @@ public class NavmeshBuilder : IDisposable
                 tasks.Add(Task.Run(async () =>
                 {
                     if (cancel.IsCancellationRequested)
-                        return ((DtMeshData?)null, (VoxelMap?)null, (RcBuilderResult?)null);
+                        return (x0, z0, (DtMeshData?)null, (VoxelMap?)null, (RcBuilderResult?)null);
                     await sem.WaitAsync(cancel);
                     try
                     {
                         cancel.ThrowIfCancellationRequested();
-                        var (tile, vox, rc) = BuildTile(x0, z0);
+                        var (tile, vox, rc) = BuildTile(x0, z0, keepIntermediates);
 
                         VoxelMap? thisVolume = null;
                         if (vox != null)
@@ -165,7 +165,7 @@ public class NavmeshBuilder : IDisposable
                         }
 
                         onTileFinished?.Invoke();
-                        return (tile, thisVolume, rc);
+                        return (x0, z0, tile, thisVolume, rc);
                     }
                     finally
                     {
@@ -182,15 +182,16 @@ public class NavmeshBuilder : IDisposable
             foreach (var t in tasks)
         {
             t.Wait(cancel);
-            var (tile, vox, result) = t.Result;
-            if (result == null)
+            var (tileX, tileZ, tile, vox, result) = t.Result;
+            if (result == null && tile == null && vox == null)
                 continue;
             if (tile != null)
                 Navmesh.Mesh.AddTile(tile, 0, 0);
             if (Navmesh.Volume != null && vox != null)
-                MergeTile(Navmesh.Volume, result.tileX, result.tileZ, vox);
+                MergeTile(Navmesh.Volume, tileX, tileZ, vox);
 
-            results.Add(result);
+            if (result != null)
+                results.Add(result);
         }
 
             Navmesh.Esdf?.StitchTileSeams();
@@ -228,7 +229,7 @@ public class NavmeshBuilder : IDisposable
     }
 
     // this can be called concurrently; returns intermediate data that can be discarded if not used
-    public (DtMeshData?, Voxelizer?, RcBuilderResult) BuildTile(int x, int z)
+    public (DtMeshData?, Voxelizer?, RcBuilderResult?) BuildTile(int x, int z, bool keepIntermediates = true)
     {
         var timer = Timer.Create();
 
@@ -247,6 +248,8 @@ public class NavmeshBuilder : IDisposable
 
         if (!SceneHasOverlap(tileBoundsMin, tileBoundsMax))
         {
+            if (!keepIntermediates)
+                return (null, null, null);
             var emptyShf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
             var emptyChf = RcCompacts.BuildCompactHeightfield(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, emptyShf);
             var emptyCset = RcContours.BuildContours(Telemetry, emptyChf, Settings.PolyMaxSimplificationError, (int)(Settings.PolyMaxEdgeLen / _cellSize), RcBuildContoursFlags.RC_CONTOUR_TESS_WALL_EDGES);
@@ -386,8 +389,12 @@ public class NavmeshBuilder : IDisposable
         };
         customization.CustomizeSettings(navmeshConfig);
 
-        var builderResult = new RcBuilderResult(x, z, shf, chf, cset, pmesh, dmesh, Telemetry);
-        var bl = new JumpLinkBuilder([builderResult]);
+        bool generateLedgeDrops = Settings.GenerateEdgeClimbLinks
+            || (Service.Config.EnableOrganicMovement && Service.Config.EnableLedgeDropLinks);
+        var builderResult = (keepIntermediates || generateLedgeDrops || Settings.GenerateEdgeJumpLinks)
+            ? new RcBuilderResult(x, z, shf, chf, cset, pmesh, dmesh, Telemetry)
+            : null;
+        var bl = builderResult != null ? new JumpLinkBuilder([builderResult]) : null;
 
         void addConnections(List<JumpLink> links)
         {
@@ -414,8 +421,7 @@ public class NavmeshBuilder : IDisposable
         float maxDrop = Settings.GenerateEdgeClimbLinks && Settings.ClimbDownMaxHeight > minDrop
             ? Settings.ClimbDownMaxHeight
             : 4.50f;
-        bool generateLedgeDrops = Settings.GenerateEdgeClimbLinks
-            || (Service.Config.EnableOrganicMovement && Service.Config.EnableLedgeDropLinks);
+        // generateLedgeDrops computed above
         if (generateLedgeDrops)
         {
             var cfg = new JumpLinkBuilderConfig(
@@ -431,7 +437,7 @@ public class NavmeshBuilder : IDisposable
                 -minDrop,
                 0
             );
-            addConnections(bl.Build(cfg, JumpLinkType.EDGE_CLIMB_DOWN));
+            addConnections(bl!.Build(cfg, JumpLinkType.EDGE_CLIMB_DOWN));
         }
 
         if (Settings.GenerateEdgeJumpLinks)
@@ -449,13 +455,13 @@ public class NavmeshBuilder : IDisposable
                 -Settings.EdgeJumpMinDrop,
                 Settings.EdgeJumpHeight
             );
-            addConnections(bl.Build(cfg, JumpLinkType.EDGE_JUMP));
+            addConnections(bl!.Build(cfg, JumpLinkType.EDGE_JUMP));
         }
 
         var navmeshData = DtNavMeshBuilder.CreateNavMeshData(navmeshConfig);
 
         Service.Log.Debug($"built navmesh tile {x}x{z} in {timer.Value().TotalMilliseconds}ms");
-        return (navmeshData, vox, builderResult);
+        return (navmeshData, vox, keepIntermediates ? builderResult : null);
     }
 
     private bool SceneHasOverlap(Vector3 bmin, Vector3 bmax)

@@ -9,7 +9,7 @@ namespace Navmesh;
 
 public class Config
 {
-    private const int _version = 1;
+    private const int _version = 2;
 
     public bool AutoLoadNavmesh = true;
     public bool EnableDTR = true;
@@ -57,8 +57,8 @@ public class Config
     public bool EnableFlightSmoothing = true;
 
     public bool EnableGpuVoxelization = true;
-    public float GpuCellSize = 0.10f;
-    public float GpuCellHeight = 0.10f;
+    public float GpuCellSize = 0.25f;
+    public float GpuCellHeight = 0.125f;
     public bool EnableAnticipatoryCurbJump = true;
 
     public bool EnableEsdfWallRepulsion = true;
@@ -366,7 +366,7 @@ public class Config
                         ImGui.SetNextItemWidth(200);
                         if (ImGui.SliderFloat("GPU cell size XZ (yalms)", ref GpuCellSize, 0.08f, 0.25f, "%.2f")) NotifyModified();
                         ImGui.SetNextItemWidth(200);
-                        if (ImGui.SliderFloat("GPU cell height Y (yalms)", ref GpuCellHeight, 0.05f, 0.25f, "%.2f")) NotifyModified();
+                        if (ImGui.SliderFloat("GPU cell height Y (yalms)", ref GpuCellHeight, 0.05f, 0.25f, "%.3f")) NotifyModified();
                     }
                     if (ImGui.Checkbox("Anticipatory running jump over curbs", ref EnableAnticipatoryCurbJump)) NotifyModified();
 
@@ -439,6 +439,8 @@ public class Config
                         }
                     }
                 }
+                if (version < _version)
+                    Save(file);
             }
         }
         catch (Exception e)
@@ -449,6 +451,13 @@ public class Config
 
     private static JObject ConvertConfig(JObject payload, int version)
     {
+        if (version < 2)
+        {
+            if ((float?)payload["GpuCellSize"] is float cs && MathF.Abs(cs - 0.10f) < 1e-3f)
+                payload["GpuCellSize"] = 0.25f;
+            if ((float?)payload["GpuCellHeight"] is float ch && MathF.Abs(ch - 0.10f) < 1e-3f)
+                payload["GpuCellHeight"] = 0.125f;
+        }
         return payload;
     }
 }
