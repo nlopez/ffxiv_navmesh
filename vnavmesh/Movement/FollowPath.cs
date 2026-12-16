@@ -93,7 +93,8 @@ public class FollowPath : IDisposable
 				break;
 			}
 
-			if (IgnoreDeltaY)
+			bool suppressY = IgnoreDeltaY && !(Waypoints.Count == 1 && Service.Condition[ConditionFlag.InFlight] && b.Y > a.Y + 0.35f);
+			if (suppressY)
 			{
 				a.Y = 0;
 				b.Y = 0;
@@ -118,7 +119,7 @@ public class FollowPath : IDisposable
 				if (!IgnoreDeltaY)
 				{
 					var esdf = _manager.Navmesh?.Esdf;
-					if (esdf != null && esdf.Has3D && esdf.Sample3D(player.Position, out float airClear, out _) && airClear > 4.0f)
+					if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(player.Position, out float airClear) && airClear > 4.0f)
 						handoffRadius = MathF.Max(handoffRadius, 2.20f);
 					else
 						handoffRadius = MathF.Max(handoffRadius, 1.45f);
@@ -229,10 +230,10 @@ public class FollowPath : IDisposable
 					_movement.UseCustomWalkVector = false;
 				}
 
-				if (IgnoreDeltaY && steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving))
+				if (IgnoreDeltaY && steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving, ConditionFlag.Mounted))
 					ExecuteJump();
 
-				if (_movement.DesiredPosition.Y > player.Position.Y && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
+				if (ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
 				{
 					// walk->fly transition (TODO: reconsider?)
 					if (Service.Condition[ConditionFlag.Mounted])
@@ -254,7 +255,7 @@ public class FollowPath : IDisposable
 			{
 				_movement.UseCustomWalkVector = false;
 				_movement.DesiredPosition = Waypoints[0].Position;
-				if (_movement.DesiredPosition.Y > player.Position.Y && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
+				if (ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
 				{
 					// walk->fly transition (TODO: reconsider?)
 					if (Service.Condition[ConditionFlag.Mounted])
@@ -272,6 +273,23 @@ public class FollowPath : IDisposable
 				_camera.DesiredAltitude = Service.Config.AlignCameraHeight.Degrees();
 			}
 		}
+	}
+
+	private static bool ShouldTakeOff(Vector3 playerPos, Vector3 desiredPos, List<Waypoint> waypoints)
+	{
+		if (waypoints.Count == 0)
+			return false;
+
+		if (waypoints.Count <= 2)
+		{
+			var finalPos = waypoints[^1].Position;
+			float dx = finalPos.X - playerPos.X;
+			float dz = finalPos.Z - playerPos.Z;
+			if (dx * dx + dz * dz <= 6.0f * 6.0f)
+				return finalPos.Y > playerPos.Y + 1.5f;
+		}
+
+		return desiredPos.Y > playerPos.Y + 0.35f;
 	}
 
 	private static float DistanceToLineSegment(Vector3 v, Vector3 a, Vector3 b)

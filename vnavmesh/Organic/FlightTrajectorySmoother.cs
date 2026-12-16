@@ -16,7 +16,9 @@ public static class FlightTrajectorySmoother
         in OrganicConfigSnapshot cfg,
         Vector3? avoidCenter = null,
         float avoidRadius = 0f,
-        Gpu.EsdfField? esdf = null)
+        Gpu.EsdfField? esdf = null,
+        ulong startVoxel = VoxelMap.InvalidVoxel,
+        ulong endVoxel = VoxelMap.InvalidVoxel)
     {
         if (rawPoints.Count <= 1 || !cfg.EnableFlightSmoothing)
             return rawPoints;
@@ -32,6 +34,8 @@ public static class FlightTrajectorySmoother
         if (pts.Count < 2)
             return rawPoints;
 
+        var startAnchor = ResolveEndpointAnchor(volume, pts[0], startVoxel);
+        var endAnchor = ResolveEndpointAnchor(volume, pts[^1], endVoxel);
         bool goalIsGround = ProbeDownwardClearance(volume, pts[^1], 6f) <= 2.5f;
 
         // If A* collapsed to 2 endpoints over a long distance, seed a gentle liftoff-cruise-flare arc when unobstructed
@@ -39,23 +43,23 @@ public static class FlightTrajectorySmoother
         {
             float distXZ = FlatDist(pts[0], pts[1]);
             if (distXZ > 28f)
-                TryInsertCruiseArc(volume, pts, cfg.FlightCruiseClearance, avoidCenter, avoidRadius);
+                TryInsertCruiseArc(volume, pts, cfg.FlightCruiseClearance, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
 
         if (pts.Count == 2 && cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
         {
             var mid = 0.5f * (pts[0] + pts[1]);
-            if (esdf.Sample3D(mid, out float midD, out _) && midD < cfg.EsdfFlightRepulsionRadius
+            if (esdf.Sample3DDistance(mid, out float midD) && midD < cfg.EsdfFlightRepulsionRadius
                 && IsEmpty(volume, mid)
-                && HasClearLine(volume, pts[0], mid, avoidCenter, avoidRadius)
-                && HasClearLine(volume, mid, pts[1], avoidCenter, avoidRadius))
+                && HasClearLine(volume, startAnchor, mid, avoidCenter, avoidRadius)
+                && HasClearLine(volume, mid, endAnchor, avoidCenter, avoidRadius))
             {
                 pts.Insert(1, mid);
             }
         }
 
         if (goalIsGround && pts.Count >= 2)
-            TryInsertLandingApproach(volume, pts, avoidCenter, avoidRadius);
+            TryInsertLandingApproach(volume, pts, startAnchor, endAnchor, avoidCenter, avoidRadius);
 
         if (pts.Count < 3)
             return pts;
@@ -65,10 +69,10 @@ public static class FlightTrajectorySmoother
 
         for (int pass = 0; pass < 5; ++pass)
         {
-            ApplyBankedTurnPass(volume, work, avoidCenter, avoidRadius);
-            ApplyPitchFlarePass(volume, work, goalIsGround, avoidCenter, avoidRadius);
+            ApplyBankedTurnPass(volume, work, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            ApplyPitchFlarePass(volume, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
             if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
-                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, avoidCenter, avoidRadius);
+                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
 
         // Light collinear cleanup preserving curves and flare points
@@ -82,18 +86,28 @@ public static class FlightTrajectorySmoother
             if (Vector3.DistanceSquared(prev, cur) < 1.0f)
                 continue;
 
+            var prevCheck = cleaned.Count == 1 ? startAnchor : prev;
+            var nextCheck = i + 1 == work.Count - 1 ? endAnchor : next;
+
+            if (goalIsGround && FlatDist(cur, work[^1]) < 8.0f
+                && cur.Y > MathF.Max(prev.Y, nextCheck.Y) + 0.30f
+                && HasClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius))
+            {
+                continue;
+            }
+
             var ac = next - prev;
             float lenSq = ac.LengthSquared();
             if (lenSq > 1e-4f)
             {
                 float t = Math.Clamp(Vector3.Dot(cur - prev, ac) / lenSq, 0f, 1f);
                 var proj = prev + t * ac;
-                if (Vector3.DistanceSquared(cur, proj) < 0.15f * 0.15f && HasClearLine(volume, prev, next, avoidCenter, avoidRadius))
+                if (Vector3.DistanceSquared(cur, proj) < 0.15f * 0.15f && HasClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius))
                 {
                     bool preserveEsdf = cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D
-                        && esdf.Sample3D(cur, out float curD, out _)
+                        && esdf.Sample3DDistance(cur, out float curD)
                         && curD < cfg.EsdfFlightRepulsionRadius
-                        && esdf.Sample3D(proj, out float projD, out _)
+                        && esdf.Sample3DDistance(proj, out float projD)
                         && curD - projD > 0.25f;
                     if (!preserveEsdf)
                         continue;
@@ -110,6 +124,8 @@ public static class FlightTrajectorySmoother
         VoxelMap volume,
         List<Vector3> pts,
         float cruiseClearance,
+        Vector3 startAnchor,
+        Vector3 endAnchor,
         Vector3? avoidCenter,
         float avoidRadius)
     {
@@ -121,9 +137,9 @@ public static class FlightTrajectorySmoother
         var p2 = new Vector3(a.X + (b.X - a.X) * t2, cruiseY, a.Z + (b.Z - a.Z) * t2);
 
         if (IsEmpty(volume, p1) && IsEmpty(volume, p2)
-            && HasClearLine(volume, a, p1, avoidCenter, avoidRadius)
+            && HasClearLine(volume, startAnchor, p1, avoidCenter, avoidRadius)
             && HasClearLine(volume, p1, p2, avoidCenter, avoidRadius)
-            && HasClearLine(volume, p2, b, avoidCenter, avoidRadius))
+            && HasClearLine(volume, p2, endAnchor, avoidCenter, avoidRadius))
         {
             pts.Insert(1, p1);
             pts.Insert(2, p2);
@@ -164,7 +180,7 @@ public static class FlightTrajectorySmoother
         return outPts;
     }
 
-    private static void ApplyBankedTurnPass(VoxelMap volume, List<Vector3> pts, Vector3? avoidCenter, float avoidRadius)
+    private static void ApplyBankedTurnPass(VoxelMap volume, List<Vector3> pts, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
     {
         for (int i = 1; i < pts.Count - 1; ++i)
         {
@@ -177,7 +193,15 @@ public static class FlightTrajectorySmoother
             float l1 = v1.Length();
             float l2 = v2.Length();
             if (l1 < 0.5f || l2 < 0.5f)
+            {
+                if (Vector3.Distance(prev, cur) >= 0.5f && Vector3.Distance(cur, next) >= 0.5f)
+                {
+                    var verticalTarget = 0.25f * prev + 0.50f * cur + 0.25f * next;
+                    var verticalDesired = Vector3.Lerp(cur, verticalTarget, 0.65f);
+                    TryMovePoint(volume, pts, i, verticalDesired, startAnchor, endAnchor, avoidCenter, avoidRadius);
+                }
                 continue;
+            }
 
             float cosTheta = Math.Clamp(Vector2.Dot(v1, v2) / (l1 * l2), -1f, 1f);
             float turnAngle = MathF.Acos(cosTheta);
@@ -192,11 +216,11 @@ public static class FlightTrajectorySmoother
             float blend = Math.Clamp(turnAngle / MathF.PI, 0.25f, 0.75f);
             var desired = Vector3.Lerp(cur, bezierTarget, blend);
 
-            TryMovePoint(volume, pts, i, desired, avoidCenter, avoidRadius);
+            TryMovePoint(volume, pts, i, desired, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
     }
 
-    private static void ApplyPitchFlarePass(VoxelMap volume, List<Vector3> pts, bool goalIsGround, Vector3? avoidCenter, float avoidRadius)
+    private static void ApplyPitchFlarePass(VoxelMap volume, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
     {
         var endPos = pts[^1];
         for (int i = 1; i < pts.Count - 1; ++i)
@@ -218,14 +242,14 @@ public static class FlightTrajectorySmoother
             float distToEndXZ = FlatDist(cur, endPos);
             if (goalIsGround && distToEndXZ < 22f && cur.Y > endPos.Y + 0.5f)
             {
-                float glideY = endPos.Y + MathF.Max(0.55f, distToEndXZ * 0.20f);
+                float glideY = endPos.Y + MathF.Max(0.30f, distToEndXZ * 0.16f);
                 targetY = MathF.Min(targetY, glideY);
             }
 
             if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ < 22f))
             {
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
-                TryMovePoint(volume, pts, i, desired, avoidCenter, avoidRadius);
+                TryMovePoint(volume, pts, i, desired, startAnchor, endAnchor, avoidCenter, avoidRadius);
             }
         }
     }
@@ -236,6 +260,8 @@ public static class FlightTrajectorySmoother
         List<Vector3> pts,
         in OrganicConfigSnapshot cfg,
         bool goalIsGround,
+        Vector3 startAnchor,
+        Vector3 endAnchor,
         Vector3? avoidCenter,
         float avoidRadius)
     {
@@ -270,13 +296,15 @@ public static class FlightTrajectorySmoother
 
             float u = 1f - dist / radius;
             float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
-            TryMovePoint(volume, pts, i, cur + grad * pushMag, avoidCenter, avoidRadius);
+            TryMovePoint(volume, pts, i, cur + grad * pushMag, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
     }
 
     private static void TryInsertLandingApproach(
         VoxelMap volume,
         List<Vector3> pts,
+        Vector3 startAnchor,
+        Vector3 endAnchor,
         Vector3? avoidCenter,
         float avoidRadius)
     {
@@ -284,7 +312,7 @@ public static class FlightTrajectorySmoother
         var b = pts[^1];
         float segXZ = FlatDist(a, b);
         float dy = a.Y - b.Y;
-        if (segXZ <= 7.0f || dy <= segXZ * 0.25f + 0.8f)
+        if (segXZ <= 5.0f || dy <= segXZ * 0.22f + 0.6f)
             return;
 
         float backDist = MathF.Min(6.5f, segXZ * 0.45f);
@@ -292,19 +320,20 @@ public static class FlightTrajectorySmoother
         float px = b.X + (a.X - b.X) * frac;
         float pz = b.Z + (a.Z - b.Z) * frac;
         float chordY = b.Y + dy * frac;
-        float targetGlideY = b.Y + MathF.Max(0.65f, backDist * 0.20f);
+        float targetGlideY = b.Y + MathF.Max(0.35f, backDist * 0.16f);
         float maxCandY = chordY - 0.5f;
         if (maxCandY <= targetGlideY)
             return;
 
+        var aCheck = pts.Count == 2 ? startAnchor : a;
         float stepY = (maxCandY - targetGlideY) / 3f;
         for (int attempt = 0; attempt < 4; ++attempt)
         {
             float y = targetGlideY + stepY * attempt;
             var cand = new Vector3(px, y, pz);
             if (IsEmpty(volume, cand)
-                && HasClearLine(volume, a, cand, avoidCenter, avoidRadius)
-                && HasClearLine(volume, cand, b, avoidCenter, avoidRadius))
+                && HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
+                && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius))
             {
                 pts.Insert(pts.Count - 1, cand);
                 return;
@@ -333,18 +362,62 @@ public static class FlightTrajectorySmoother
         return maxDepth;
     }
 
-    private static void TryMovePoint(VoxelMap volume, List<Vector3> pts, int index, Vector3 desired, Vector3? avoidCenter, float avoidRadius)
+    private static Vector3 ResolveEndpointAnchor(VoxelMap volume, Vector3 pos, ulong hintVoxel)
+    {
+        var leaf = volume.FindLeafVoxel(pos);
+        if (leaf.voxel != VoxelMap.InvalidVoxel && leaf.empty)
+            return pos;
+
+        ulong emptyVoxel = hintVoxel != VoxelMap.InvalidVoxel && volume.IsEmpty(hintVoxel)
+            ? hintVoxel
+            : VoxelSearch.FindNearestEmptyVoxel(volume, pos, new Vector3(5f, 5f, 5f));
+
+        return emptyVoxel != VoxelMap.InvalidVoxel
+            ? VoxelSearch.FindClosestVoxelPoint(volume, emptyVoxel, pos, 0.1f)
+            : pos;
+    }
+
+    private static void TryMovePoint(VoxelMap volume, List<Vector3> pts, int index, Vector3 desired, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
     {
         var orig = pts[index];
-        var prev = pts[index - 1];
-        var next = pts[index + 1];
+        var prev = index - 1 == 0 ? startAnchor : pts[index - 1];
+        var next = index + 1 == pts.Count - 1 ? endAnchor : pts[index + 1];
 
         for (int scaleStep = 0; scaleStep < 3; ++scaleStep)
         {
             float s = scaleStep == 0 ? 1.0f : scaleStep == 1 ? 0.5f : 0.25f;
             var cand = Vector3.Lerp(orig, desired, s);
             if (!IsEmpty(volume, cand))
-                continue;
+            {
+                if (desired.Y < orig.Y)
+                {
+                    var leaf = volume.FindLeafVoxel(cand);
+                    if (leaf.voxel != VoxelMap.InvalidVoxel && !leaf.empty)
+                    {
+                        float raisedY = volume.VoxelBounds(leaf.voxel, 0f).max.Y + 0.15f;
+                        if (raisedY < orig.Y - 0.05f)
+                        {
+                            var snapped = new Vector3(cand.X, raisedY, cand.Z);
+                            if (IsEmpty(volume, snapped))
+                                cand = snapped;
+                            else
+                                continue;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    continue;
+                }
+            }
             if (HasClearLine(volume, prev, cand, avoidCenter, avoidRadius)
                 && HasClearLine(volume, cand, next, avoidCenter, avoidRadius))
             {
@@ -369,6 +442,9 @@ public static class FlightTrajectorySmoother
         var vb = volume.FindLeafVoxel(b);
         if (va.voxel == VoxelMap.InvalidVoxel || vb.voxel == VoxelMap.InvalidVoxel || !va.empty || !vb.empty)
             return false;
+
+        if (va.voxel == vb.voxel)
+            return true;
 
         try
         {

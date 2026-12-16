@@ -101,7 +101,7 @@ public sealed class OrganicSteering
         if (isFlying)
         {
             lookahead = Math.Clamp(_speedEma * 0.62f * turnAtten, 3.5f, 13.5f);
-            if (esdf != null && esdf.Has3D && esdf.Sample3D(playerPos, out float airClearance, out _))
+            if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(playerPos, out float airClearance))
                 maxChordSagitta = Math.Clamp(airClearance * 0.45f, 0.85f, 2.40f);
             else
                 maxChordSagitta = 1.65f;
@@ -169,7 +169,8 @@ public sealed class OrganicSteering
                 _jumpCooldown = 1.2f;
         }
 
-        float rawHorizDist = MathF.Max(0.25f, FlatDist(playerPos, rawTarget));
+        float actualHorizDist = FlatDist(playerPos, rawTarget);
+        float rawHorizDist = MathF.Max(0.25f, actualHorizDist);
         float targetYaw = MathF.Atan2(rawTarget.X - playerPos.X, rawTarget.Z - playerPos.Z);
         if (!_hasYaw
             || distToForcedOrEnd < 2.2f
@@ -195,10 +196,12 @@ public sealed class OrganicSteering
         }
 
         // Reconstruct 3D steering target along _smoothedYaw so OverrideMovement.DirectionToDestination inherits smooth angular inertia
-        var steeringTarget = new Vector3(
-            playerPos.X + MathF.Sin(_smoothedYaw) * rawHorizDist,
-            rawTarget.Y,
-            playerPos.Z + MathF.Cos(_smoothedYaw) * rawHorizDist);
+        var steeringTarget = isFlying && actualHorizDist < 0.5f
+            ? rawTarget
+            : new Vector3(
+                playerPos.X + MathF.Sin(_smoothedYaw) * rawHorizDist,
+                rawTarget.Y,
+                playerPos.Z + MathF.Cos(_smoothedYaw) * rawHorizDist);
 
         // Engage custom chord duty-cycling only in Legacy mode within a forward straight-away cone.
         bool useCustomWalk = false;

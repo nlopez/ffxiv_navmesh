@@ -457,7 +457,7 @@ public sealed class NavmeshManager : IDisposable
 			var t = task(token);
 			await ((Task)t).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
 			LogTaskError(t);
-			return t.Result;
+			return await t.ConfigureAwait(false);
 		}, token);
 		_lastLoadQueryTask = res;
 		return res;

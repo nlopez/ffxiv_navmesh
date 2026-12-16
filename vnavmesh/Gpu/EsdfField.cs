@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.IO;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 namespace Navmesh.Gpu;
@@ -30,6 +31,7 @@ public sealed class TileEsdf3D
     public float VoxelSize { get; }
     public float MaxDist { get; }
     public byte[] Data { get; }
+    internal float DistScale { get; }
 
     public TileEsdf3D(int sizeXZ, int sizeY, int slabMinVoxelY, float voxelSize, float maxDist, byte[] data)
     {
@@ -39,10 +41,12 @@ public sealed class TileEsdf3D
         VoxelSize = voxelSize;
         MaxDist = maxDist;
         Data = data;
+        DistScale = maxDist * (1f / 255.0f);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float SampleVoxel(int lx, int ly, int lz)
-        => (Data[(lz * SizeXZ + lx) * SizeY + ly] / 255.0f) * MaxDist;
+        => Data[(lz * SizeXZ + lx) * SizeY + ly] * DistScale;
 }
 
 /// <summary>
@@ -66,6 +70,9 @@ public sealed class EsdfField
     private int _res2D;
     private int _size3DXZ;
     private float _voxelSize3D;
+    private float _invVoxelSize3D;
+    private int _maxGlobal3DXZ;
+    private int _maxGlobal3DZZ;
 
     public bool Has2D => _has2D;
     public bool Has3D => _has3D;
@@ -101,6 +108,9 @@ public sealed class EsdfField
         {
             _size3DXZ = tile.SizeXZ;
             _voxelSize3D = tile.VoxelSize;
+            _invVoxelSize3D = tile.VoxelSize > 0f ? 1f / tile.VoxelSize : 0f;
+            _maxGlobal3DXZ = NumTilesX * tile.SizeXZ;
+            _maxGlobal3DZZ = NumTilesZ * tile.SizeXZ;
             _has3D = true;
         }
     }
@@ -174,6 +184,38 @@ public sealed class EsdfField
         return true;
     }
 
+    /// <summary>
+    /// Samples trilinearly interpolated 3D ESDF distance without computing the finite-difference gradient.
+    /// </summary>
+    public bool Sample3DDistance(Vector3 pos, out float distWorld)
+    {
+        distWorld = 0f;
+        if (!_has3D || Tiles3D == null || _size3DXZ <= 0 || _voxelSize3D <= 0f)
+            return false;
+
+        float invVs = _invVoxelSize3D;
+        float gx = (pos.X - BoundsMin.X) * invVs - 0.5f;
+        float gy = (pos.Y - BoundsMin.Y) * invVs - 0.5f;
+        float gz = (pos.Z - BoundsMin.Z) * invVs - 0.5f;
+        return Sample3DTrilinear(gx, gy, gz, _size3DXZ, _voxelSize3D, out distWorld);
+    }
+
+    /// <summary>
+    /// Nearest-voxel 3D ESDF distance lookup for high-frequency A* edge evaluations.
+    /// </summary>
+    public bool Sample3DDistanceFast(Vector3 pos, out float distWorld)
+    {
+        distWorld = 0f;
+        if (!_has3D || Tiles3D == null || _size3DXZ <= 0 || _voxelSize3D <= 0f)
+            return false;
+
+        float invVs = _invVoxelSize3D;
+        int vx = (int)MathF.Floor((pos.X - BoundsMin.X) * invVs);
+        int vy = (int)MathF.Floor((pos.Y - BoundsMin.Y) * invVs);
+        int vz = (int)MathF.Floor((pos.Z - BoundsMin.Z) * invVs);
+        return TryRead3DVoxel(vx, vy, vz, _size3DXZ, _voxelSize3D, out distWorld);
+    }
+
     public bool Sample3D(Vector3 pos, out float distWorld, out Vector3 gradXYZ)
     {
         distWorld = 0f;
@@ -183,9 +225,10 @@ public sealed class EsdfField
 
         int sizeXZ = _size3DXZ;
         float vs = _voxelSize3D;
-        float gx = (pos.X - BoundsMin.X) / vs - 0.5f;
-        float gy = (pos.Y - BoundsMin.Y) / vs - 0.5f;
-        float gz = (pos.Z - BoundsMin.Z) / vs - 0.5f;
+        float invVs = _invVoxelSize3D;
+        float gx = (pos.X - BoundsMin.X) * invVs - 0.5f;
+        float gy = (pos.Y - BoundsMin.Y) * invVs - 0.5f;
+        float gz = (pos.Z - BoundsMin.Z) * invVs - 0.5f;
 
         if (!Sample3DTrilinear(gx, gy, gz, sizeXZ, vs, out distWorld))
             return false;
@@ -197,7 +240,7 @@ public sealed class EsdfField
         float dpz = Sample3DTrilinear(gx, gy, gz + 1f, sizeXZ, vs, out float pz) ? pz : distWorld;
         float dmz = Sample3DTrilinear(gx, gy, gz - 1f, sizeXZ, vs, out float mz) ? mz : distWorld;
 
-        float inv2Vs = 1f / (2f * vs);
+        float inv2Vs = 0.5f * invVs;
         var g = new Vector3((dpx - dmx) * inv2Vs, (dpy - dmy) * inv2Vs, (dpz - dmz) * inv2Vs);
         float len = g.Length();
         gradXYZ = len > 1e-4f ? g / len : Vector3.Zero;
@@ -214,25 +257,70 @@ public sealed class EsdfField
         float fy = gy - y0;
         float fz = gz - z0;
 
+        int maxGlobalX = _maxGlobal3DXZ;
+        int maxGlobalZ = _maxGlobal3DZZ;
+        if (x0 >= 0 && x0 + 1 < maxGlobalX && z0 >= 0 && z0 + 1 < maxGlobalZ)
+        {
+            int tileX = x0 / sizeXZ;
+            int tileZ = z0 / sizeXZ;
+            if ((x0 + 1) / sizeXZ == tileX && (z0 + 1) / sizeXZ == tileZ)
+            {
+                var tile = Tiles3D![tileZ * NumTilesX + tileX];
+                if (tile == null)
+                    return false;
+
+                int ly0 = y0 - tile.SlabMinVoxelY;
+                if (ly0 >= 0 && ly0 + 1 < tile.SizeY)
+                {
+                    int lx0 = x0 - tileX * sizeXZ;
+                    int lz0 = z0 - tileZ * sizeXZ;
+                    int strideX = tile.SizeY;
+                    int strideZ = sizeXZ * strideX;
+                    int baseIdx = (lz0 * sizeXZ + lx0) * strideX + ly0;
+                    byte[] data = tile.Data;
+                    float scale = tile.DistScale;
+
+                    float c000 = data[baseIdx] * scale;
+                    float c100 = data[baseIdx + strideX] * scale;
+                    float c010 = data[baseIdx + 1] * scale;
+                    float c110 = data[baseIdx + strideX + 1] * scale;
+                    float c001 = data[baseIdx + strideZ] * scale;
+                    float c101 = data[baseIdx + strideZ + strideX] * scale;
+                    float c011 = data[baseIdx + strideZ + 1] * scale;
+                    float c111 = data[baseIdx + strideZ + strideX + 1] * scale;
+
+                    float tx00 = c000 + (c100 - c000) * fx;
+                    float tx10 = c010 + (c110 - c010) * fx;
+                    float tx01 = c001 + (c101 - c001) * fx;
+                    float tx11 = c011 + (c111 - c011) * fx;
+
+                    float ty00 = tx00 + (tx10 - tx00) * fy;
+                    float ty11 = tx01 + (tx11 - tx01) * fy;
+                    dist = ty00 + (ty11 - ty00) * fz;
+                    return true;
+                }
+            }
+        }
+
         int cx = (int)MathF.Round(gx);
         int cy = (int)MathF.Round(gy);
         int cz = (int)MathF.Round(gz);
         if (!TryRead3DVoxel(cx, cy, cz, sizeXZ, voxelSize, out float center))
             return false;
 
-        float c000 = TryRead3DVoxel(x0, y0, z0, sizeXZ, voxelSize, out float v000) ? v000 : center;
-        float c100 = TryRead3DVoxel(x0 + 1, y0, z0, sizeXZ, voxelSize, out float v100) ? v100 : center;
-        float c010 = TryRead3DVoxel(x0, y0 + 1, z0, sizeXZ, voxelSize, out float v010) ? v010 : center;
-        float c110 = TryRead3DVoxel(x0 + 1, y0 + 1, z0, sizeXZ, voxelSize, out float v110) ? v110 : center;
-        float c001 = TryRead3DVoxel(x0, y0, z0 + 1, sizeXZ, voxelSize, out float v001) ? v001 : center;
-        float c101 = TryRead3DVoxel(x0 + 1, y0, z0 + 1, sizeXZ, voxelSize, out float v101) ? v101 : center;
-        float c011 = TryRead3DVoxel(x0, y0 + 1, z0 + 1, sizeXZ, voxelSize, out float v011) ? v011 : center;
-        float c111 = TryRead3DVoxel(x0 + 1, y0 + 1, z0 + 1, sizeXZ, voxelSize, out float v111) ? v111 : center;
+        float d000 = TryRead3DVoxel(x0, y0, z0, sizeXZ, voxelSize, out float v000) ? v000 : center;
+        float d100 = TryRead3DVoxel(x0 + 1, y0, z0, sizeXZ, voxelSize, out float v100) ? v100 : center;
+        float d010 = TryRead3DVoxel(x0, y0 + 1, z0, sizeXZ, voxelSize, out float v010) ? v010 : center;
+        float d110 = TryRead3DVoxel(x0 + 1, y0 + 1, z0, sizeXZ, voxelSize, out float v110) ? v110 : center;
+        float d001 = TryRead3DVoxel(x0, y0, z0 + 1, sizeXZ, voxelSize, out float v001) ? v001 : center;
+        float d101 = TryRead3DVoxel(x0 + 1, y0, z0 + 1, sizeXZ, voxelSize, out float v101) ? v101 : center;
+        float d011 = TryRead3DVoxel(x0, y0 + 1, z0 + 1, sizeXZ, voxelSize, out float v011) ? v011 : center;
+        float d111 = TryRead3DVoxel(x0 + 1, y0 + 1, z0 + 1, sizeXZ, voxelSize, out float v111) ? v111 : center;
 
-        float x00 = c000 + (c100 - c000) * fx;
-        float x10 = c010 + (c110 - c010) * fx;
-        float x01 = c001 + (c101 - c001) * fx;
-        float x11 = c011 + (c111 - c011) * fx;
+        float x00 = d000 + (d100 - d000) * fx;
+        float x10 = d010 + (d110 - d010) * fx;
+        float x01 = d001 + (d101 - d001) * fx;
+        float x11 = d011 + (d111 - d011) * fx;
 
         float y00 = x00 + (x10 - x00) * fy;
         float y11 = x01 + (x11 - x01) * fy;

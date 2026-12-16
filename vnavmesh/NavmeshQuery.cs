@@ -299,7 +299,7 @@ public class NavmeshQuery
 		pts.Add(targetPos);
 
 		if (cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing)
-			pts = Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, pts, cfg, avoidCenter, avoidRadius, Esdf);
+			pts = Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, pts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel);
 
 		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
 	}

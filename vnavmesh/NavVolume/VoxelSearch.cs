@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 
 namespace Navmesh.NavVolume;
@@ -84,5 +83,37 @@ public static class VoxelSearch
     }
 
     public static bool LineOfSight(VoxelMap volume, ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos)
-        => EnumerateVoxelsInLine(volume, fromVoxel, toVoxel, fromPos, toPos).All(v => v.empty);
+    {
+        if (fromVoxel == toVoxel)
+            return true;
+
+        var origFrom = fromVoxel;
+        var ab = toPos - fromPos;
+        float len = ab.Length();
+        if (len < 1e-6f)
+            return true;
+
+        float eps = 0.1f / len;
+        float invAbX = ab.X != 0 ? 1f / ab.X : 0f;
+        float invAbY = ab.Y != 0 ? 1f / ab.Y : 0f;
+        float invAbZ = ab.Z != 0 ? 1f / ab.Z : 0f;
+
+        while (fromVoxel != toVoxel)
+        {
+            var (vmin, vmax) = volume.VoxelBounds(fromVoxel, 0);
+            var tx = ab.X == 0 ? float.MaxValue : ((ab.X > 0 ? vmax.X : vmin.X) - fromPos.X) * invAbX;
+            var ty = ab.Y == 0 ? float.MaxValue : ((ab.Y > 0 ? vmax.Y : vmin.Y) - fromPos.Y) * invAbY;
+            var tz = ab.Z == 0 ? float.MaxValue : ((ab.Z > 0 ? vmax.Z : vmin.Z) - fromPos.Z) * invAbZ;
+            var t = Math.Min(Math.Min(tx, ty), Math.Min(tz, 1f));
+            var tAdj = Math.Min(t + eps, 1f);
+            var proj = fromPos + tAdj * ab;
+            var (nextVoxel, nextEmpty) = volume.FindLeafVoxel(proj.Floor());
+            if (nextVoxel == fromVoxel)
+                throw new PathfindLoopException(origFrom, toVoxel, fromPos, toPos);
+            if (!nextEmpty)
+                return false;
+            fromVoxel = nextVoxel;
+        }
+        return true;
+    }
 }
