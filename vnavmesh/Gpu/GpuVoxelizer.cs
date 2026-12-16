@@ -495,6 +495,7 @@ public sealed class GpuVoxelizer : IDisposable
 
             ctx.VertexShader.Set(_vs);
             ctx.VertexShader.SetConstantBuffer(0, _cbTile);
+            ctx.VertexShader.SetConstantBuffer(1, _cbDraw);
 
             ctx.GeometryShader.Set(_gs);
             ctx.GeometryShader.SetConstantBuffer(0, _cbTile);
@@ -1048,7 +1049,7 @@ public sealed class GpuVoxelizer : IDisposable
             float cz1 = cz0 + cCellSize;
 
             float cellMinY, cellMaxY, clipMeanY;
-            if (!ClipTriangleToCell3D(input.v0, input.v1, input.v2, cx0, cx1, cz0, cz1, out cellMinY, out cellMaxY, out clipMeanY))
+            if (!ClipTriangleToCell3D(input.v0, input.v1, input.v2, cx0, cx1, cz0, cz1, cellMinY, cellMaxY, clipMeanY))
                 return;
 
             float triMinY = input.yBounds.x;

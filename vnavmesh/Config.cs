@@ -77,8 +77,8 @@ public class Config
     public bool EnableRawPathRelaxation = true;
     public bool EnableLedgeDropLinks = true;
 
-    [NonSerialized] public NavmeshManager? ActiveManager;
-    [NonSerialized] public Movement.FollowPath? ActiveFollowPath;
+    [NonSerialized, Newtonsoft.Json.JsonIgnore] public NavmeshManager? ActiveManager;
+    [NonSerialized, Newtonsoft.Json.JsonIgnore] public Movement.FollowPath? ActiveFollowPath;
 
     public void ApplyOrganicPreset(Organic.OrganicPreset preset)
     {
