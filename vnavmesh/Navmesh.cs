@@ -1,10 +1,12 @@
 using DotRecast.Detour;
 using Navmesh.NavVolume;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Navmesh;
 
@@ -12,7 +14,8 @@ namespace Navmesh;
 public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume, Gpu.EsdfField? Esdf = null)
 {
 	public static readonly uint Magic = 0x444D564E; // 'NVMD'
-	public static readonly uint Version = 28;
+	public static readonly uint Version = 29;
+	public const uint LegacyVersion = 28;
 	public const int FLAG_UNREACHABLE = 0x10;
 	public const int CURB_SHIFT = 5;
 	public const int CURB_MASK = 0x00E0;
@@ -73,32 +76,54 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 	// throws an exception on failure
 	public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion)
 	{
+		if (!BitConverter.IsLittleEndian)
+			throw new NotSupportedException("Big-endian platforms are not supported");
+
 		var magic = reader.ReadUInt32();
 		var version = reader.ReadUInt32();
-		if (magic != Magic || version != Version)
+		if (magic != Magic || (version != Version && version != LegacyVersion))
 			throw new Exception("Incorrect header");
 		var customizationVersion = reader.ReadInt32();
 		if (customizationVersion != expectedCustomizationVersion)
 			throw new Exception("Outdated customization version");
 
-		using var compressedReader = new BinaryReader(new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true));
-		var mesh = DeserializeMesh(compressedReader);
-		var volume = DeserializeVolume(compressedReader);
-		var esdf = compressedReader.ReadBoolean() ? Gpu.EsdfField.Deserialize(compressedReader) : null;
-		return new(customizationVersion, mesh, volume, esdf);
+		if (version == LegacyVersion)
+		{
+			using var brotli = new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true);
+			using var buffered = new BufferedStream(brotli, 65536);
+			using var compressedReader = new BinaryReader(buffered);
+			var mesh = DeserializeMeshV28(compressedReader);
+			var volume = DeserializeVolumeV28(compressedReader);
+			var esdf = compressedReader.ReadBoolean() ? Gpu.EsdfField.Deserialize(compressedReader) : null;
+			return new(customizationVersion, mesh, volume, esdf);
+		}
+
+		using var deflate = new DeflateStream(reader.BaseStream, CompressionMode.Decompress, true);
+		using var fastBuffered = new BufferedStream(deflate, 65536);
+		using var fastReader = new BinaryReader(fastBuffered);
+		var fastMesh = DeserializeMesh(fastReader);
+		var fastVolume = DeserializeVolume(fastReader);
+		var fastEsdf = fastReader.ReadBoolean() ? Gpu.EsdfField.Deserialize(fastReader) : null;
+		return new(customizationVersion, fastMesh, fastVolume, fastEsdf);
 	}
 
 	public void Serialize(BinaryWriter writer)
 	{
+		if (!BitConverter.IsLittleEndian)
+			throw new NotSupportedException("Big-endian platforms are not supported");
+
 		writer.Write(Magic);
 		writer.Write(Version);
 		writer.Write(CustomizationVersion);
 
-		using var compressedWriter = new BinaryWriter(new BrotliStream(writer.BaseStream, CompressionLevel.Optimal, true));
+		using var deflate = new DeflateStream(writer.BaseStream, CompressionLevel.Fastest, true);
+		using var buffered = new BufferedStream(deflate, 65536);
+		using var compressedWriter = new BinaryWriter(buffered);
 		SerializeMesh(compressedWriter, Mesh);
 		SerializeVolume(compressedWriter, Volume);
 		compressedWriter.Write(Esdf != null);
 		Esdf?.Serialize(compressedWriter);
+		compressedWriter.Flush();
 	}
 
 	private static DtNavMesh DeserializeMesh(BinaryReader reader)
@@ -115,9 +140,30 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		return result;
 	}
 
+	private static DtNavMesh DeserializeMeshV28(BinaryReader reader)
+	{
+		var numTiles = reader.ReadInt32();
+		var opts = DeserializeMeshParams(reader);
+		var result = new DtNavMesh(opts, reader.ReadInt32());
+		for (int i = 0; i < numTiles; ++i)
+		{
+			var tileRef = reader.ReadInt64();
+			var tile = DeserializeMeshTileV28(reader);
+			result.AddTile(tile, i, tileRef);
+		}
+		return result;
+	}
+
 	private static void SerializeMesh(BinaryWriter writer, DtNavMesh mesh)
 	{
-		writer.Write(mesh.GetTileCount());
+		int tileCount = 0;
+		for (int i = 0; i < mesh.GetMaxTiles(); ++i)
+		{
+			DtMeshTile tile = mesh.GetTile(i);
+			if (tile?.data?.header != null)
+				tileCount++;
+		}
+		writer.Write(tileCount);
 		SerializeMeshParams(writer, mesh.GetParams());
 		writer.Write(mesh.GetMaxVertsPerPoly());
 
@@ -166,6 +212,118 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		tile.header.bmin = bounds.min.SystemToRecast();
 		tile.header.bmax = bounds.max.SystemToRecast();
 
+		int vertCount = tile.header.vertCount = reader.ReadInt32();
+		tile.verts = new float[vertCount * 3];
+		if (vertCount > 0)
+			reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(tile.verts.AsSpan()));
+
+		int polyCount = tile.header.polyCount = reader.ReadInt32();
+		tile.polys = new DtPoly[polyCount];
+		for (int i = 0; i < polyCount; ++i)
+		{
+			var nv = reader.ReadByte();
+			var poly = tile.polys[i] = new DtPoly(i, nv);
+			poly.vertCount = nv;
+			poly.areaAndtype = reader.ReadByte();
+			poly.flags = reader.ReadUInt16();
+			for (int j = 0; j < nv; ++j)
+				poly.verts[j] = reader.ReadUInt16();
+			for (int j = 0; j < nv; ++j)
+				poly.neis[j] = reader.ReadUInt16();
+		}
+
+		int detailMeshCount = tile.header.detailMeshCount = reader.ReadInt32();
+		tile.detailMeshes = new DtPolyDetail[detailMeshCount];
+		for (int i = 0; i < detailMeshCount; ++i)
+			tile.detailMeshes[i] = new(reader.ReadInt32(), reader.ReadInt32(), reader.ReadByte(), reader.ReadByte());
+
+		int detailVertCount = tile.header.detailVertCount = reader.ReadInt32();
+		tile.detailVerts = new float[detailVertCount * 3];
+		if (detailVertCount > 0)
+			reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(tile.detailVerts.AsSpan()));
+
+		int detailTriCount = tile.header.detailTriCount = reader.ReadInt32();
+		int detailTriLen = detailTriCount * 4;
+		tile.detailTris = new int[detailTriLen];
+		if (detailTriLen > 0)
+		{
+			var triBytes = ArrayPool<byte>.Shared.Rent(detailTriLen);
+			try
+			{
+				reader.BaseStream.ReadExactly(triBytes.AsSpan(0, detailTriLen));
+				for (int i = 0; i < detailTriLen; ++i)
+					tile.detailTris[i] = triBytes[i];
+			}
+			finally
+			{
+				ArrayPool<byte>.Shared.Return(triBytes);
+			}
+		}
+
+		tile.header.bvQuantFactor = reader.ReadSingle();
+		int bvNodeCount = tile.header.bvNodeCount = reader.ReadInt32();
+		tile.bvTree = new DtBVNode[bvNodeCount];
+		if (bvNodeCount > 0)
+		{
+			int bvIntCount = bvNodeCount * 7;
+			var bvInts = ArrayPool<int>.Shared.Rent(bvIntCount);
+			try
+			{
+				reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(bvInts.AsSpan(0, bvIntCount)));
+				for (int i = 0; i < bvNodeCount; ++i)
+				{
+					int b = i * 7;
+					var node = tile.bvTree[i] = new();
+					node.bmin[0] = bvInts[b + 0];
+					node.bmin[1] = bvInts[b + 1];
+					node.bmin[2] = bvInts[b + 2];
+					node.bmax[0] = bvInts[b + 3];
+					node.bmax[1] = bvInts[b + 4];
+					node.bmax[2] = bvInts[b + 5];
+					node.i = bvInts[b + 6];
+				}
+			}
+			finally
+			{
+				ArrayPool<int>.Shared.Return(bvInts);
+			}
+		}
+
+		tile.header.offMeshBase = reader.ReadInt32();
+		tile.header.offMeshConCount = reader.ReadInt32();
+		tile.offMeshCons = new DtOffMeshConnection[tile.header.offMeshConCount];
+		for (int i = 0; i < tile.header.offMeshConCount; i++)
+		{
+			var conn = tile.offMeshCons[i] = new();
+			conn.pos[0] = DeserializeVector3(reader).SystemToRecast();
+			conn.pos[1] = DeserializeVector3(reader).SystemToRecast();
+			conn.rad = reader.ReadSingle();
+			conn.poly = reader.ReadUInt16();
+			conn.flags = reader.ReadByte();
+			conn.side = reader.ReadByte();
+			conn.userId = reader.ReadInt32();
+		}
+
+		return tile;
+	}
+
+	private static DtMeshData DeserializeMeshTileV28(BinaryReader reader)
+	{
+		var tile = new DtMeshData();
+		tile.header = new();
+		tile.header.magic = DtNavMesh.DT_NAVMESH_MAGIC;
+		tile.header.version = DtNavMesh.DT_NAVMESH_VERSION;
+		tile.header.x = reader.ReadInt32();
+		tile.header.y = reader.ReadInt32();
+		tile.header.layer = reader.ReadInt32();
+		tile.header.userId = reader.ReadInt32();
+		tile.header.walkableHeight = reader.ReadSingle();
+		tile.header.walkableRadius = reader.ReadSingle();
+		tile.header.walkableClimb = reader.ReadSingle();
+		var bounds = DeserializeBounds(reader);
+		tile.header.bmin = bounds.min.SystemToRecast();
+		tile.header.bmax = bounds.max.SystemToRecast();
+
 		tile.header.vertCount = reader.ReadInt32();
 		tile.verts = new float[tile.header.vertCount * 3];
 		for (int i = 0; i < tile.verts.Length; ++i)
@@ -185,7 +343,6 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 			for (int j = 0; j < nv; ++j)
 				poly.neis[j] = reader.ReadUInt16();
 		}
-		//tile.header.maxLinkCount = reader.ReadInt32(); - some legacy thing, always 0
 
 		tile.header.detailMeshCount = reader.ReadInt32();
 		tile.detailMeshes = new DtPolyDetail[tile.header.detailMeshCount];
@@ -246,9 +403,10 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		writer.Write(tile.header.walkableClimb);
 		SerializeBounds(writer, tile.header.bmin.RecastToSystem(), tile.header.bmax.RecastToSystem());
 
-		writer.Write(tile.header.vertCount);
-		for (int i = 0; i < tile.header.vertCount * 3; ++i)
-			writer.Write(tile.verts[i]);
+		int vertCount = tile.header.vertCount;
+		writer.Write(vertCount);
+		if (vertCount > 0)
+			writer.Write(MemoryMarshal.AsBytes(tile.verts.AsSpan(0, vertCount * 3)));
 
 		writer.Write(tile.header.polyCount);
 		for (int i = 0; i < tile.header.polyCount; ++i)
@@ -262,7 +420,6 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 			for (int j = 0; j < poly.vertCount; ++j)
 				writer.Write((ushort)poly.neis[j]);
 		}
-		//writer.Write(tile.header.maxLinkCount); - some legacy thing, always 0
 
 		writer.Write(tile.header.detailMeshCount);
 		for (int i = 0; i < tile.header.detailMeshCount; ++i)
@@ -274,26 +431,56 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 			writer.Write((byte)mesh.triCount);
 		}
 
-		writer.Write(tile.header.detailVertCount);
-		for (int i = 0; i < tile.header.detailVertCount * 3; ++i)
-			writer.Write(tile.detailVerts[i]);
+		int detailVertCount = tile.header.detailVertCount;
+		writer.Write(detailVertCount);
+		if (detailVertCount > 0)
+			writer.Write(MemoryMarshal.AsBytes(tile.detailVerts.AsSpan(0, detailVertCount * 3)));
 
-		writer.Write(tile.header.detailTriCount);
-		for (int i = 0; i < tile.header.detailTriCount * 4; ++i)
-			writer.Write((byte)tile.detailTris[i]);
+		int detailTriCount = tile.header.detailTriCount;
+		int detailTriLen = detailTriCount * 4;
+		writer.Write(detailTriCount);
+		if (detailTriLen > 0)
+		{
+			var triBytes = ArrayPool<byte>.Shared.Rent(detailTriLen);
+			try
+			{
+				for (int i = 0; i < detailTriLen; ++i)
+					triBytes[i] = (byte)tile.detailTris[i];
+				writer.Write(triBytes.AsSpan(0, detailTriLen));
+			}
+			finally
+			{
+				ArrayPool<byte>.Shared.Return(triBytes);
+			}
+		}
 
 		writer.Write(tile.header.bvQuantFactor);
-		writer.Write(tile.header.bvNodeCount);
-		for (int i = 0; i < tile.header.bvNodeCount; ++i)
+		int bvNodeCount = tile.header.bvNodeCount;
+		writer.Write(bvNodeCount);
+		if (bvNodeCount > 0)
 		{
-			var node = tile.bvTree[i];
-			writer.Write(node.bmin[0]);
-			writer.Write(node.bmin[1]);
-			writer.Write(node.bmin[2]);
-			writer.Write(node.bmax[0]);
-			writer.Write(node.bmax[1]);
-			writer.Write(node.bmax[2]);
-			writer.Write(node.i);
+			int bvIntCount = bvNodeCount * 7;
+			var bvInts = ArrayPool<int>.Shared.Rent(bvIntCount);
+			try
+			{
+				for (int i = 0; i < bvNodeCount; ++i)
+				{
+					int b = i * 7;
+					var node = tile.bvTree[i];
+					bvInts[b + 0] = node.bmin[0];
+					bvInts[b + 1] = node.bmin[1];
+					bvInts[b + 2] = node.bmin[2];
+					bvInts[b + 3] = node.bmax[0];
+					bvInts[b + 4] = node.bmax[1];
+					bvInts[b + 5] = node.bmax[2];
+					bvInts[b + 6] = node.i;
+				}
+				writer.Write(MemoryMarshal.AsBytes(bvInts.AsSpan(0, bvIntCount)));
+			}
+			finally
+			{
+				ArrayPool<int>.Shared.Return(bvInts);
+			}
 		}
 
 		writer.Write(tile.header.offMeshBase);
@@ -326,6 +513,21 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		return volume;
 	}
 
+	private static VoxelMap? DeserializeVolumeV28(BinaryReader reader)
+	{
+		var numLevels = reader.ReadInt32();
+		if (numLevels == 0)
+			return null;
+
+		var tilesPerLevel = new int[numLevels];
+		foreach (ref var l in tilesPerLevel.AsSpan())
+			l = reader.ReadInt32();
+		var (min, max) = DeserializeBounds(reader);
+		var volume = new VoxelMap(min, max, tilesPerLevel);
+		DeserializeVolumeTileV28(reader, volume.RootTile);
+		return volume;
+	}
+
 	private static void SerializeVolume(BinaryWriter writer, VoxelMap? volume)
 	{
 		if (volume == null)
@@ -342,7 +544,22 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		SerializeVolumeTile(writer, volume.RootTile);
 	}
 
-	private static unsafe void DeserializeVolumeTile(BinaryReader reader, VoxelMap.Tile tile)
+	private static void DeserializeVolumeTile(BinaryReader reader, VoxelMap.Tile tile)
+	{
+		reader.BaseStream.ReadExactly(MemoryMarshal.AsBytes(tile.Contents.AsSpan()));
+
+		var numSubtiles = reader.ReadInt32();
+		tile.Subdivision.Capacity = Math.Max(tile.Subdivision.Capacity, numSubtiles);
+		for (int i = 0; i < numSubtiles; ++i)
+		{
+			var subBounds = DeserializeBounds(reader);
+			var subTile = new VoxelMap.Tile(tile.Owner, subBounds.min, subBounds.max, tile.Level + 1);
+			DeserializeVolumeTile(reader, subTile);
+			tile.Subdivision.Add(subTile);
+		}
+	}
+
+	private static unsafe void DeserializeVolumeTileV28(BinaryReader reader, VoxelMap.Tile tile)
 	{
 		for (int i = 0; i < tile.Contents.Length; ++i)
 		{
@@ -360,29 +577,14 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		{
 			var subBounds = DeserializeBounds(reader);
 			var subTile = new VoxelMap.Tile(tile.Owner, subBounds.min, subBounds.max, tile.Level + 1);
-			DeserializeVolumeTile(reader, subTile);
+			DeserializeVolumeTileV28(reader, subTile);
 			tile.Subdivision.Add(subTile);
 		}
 	}
 
-	private static unsafe void SerializeVolumeTile(BinaryWriter writer, VoxelMap.Tile tile)
+	private static void SerializeVolumeTile(BinaryWriter writer, VoxelMap.Tile tile)
 	{
-		// use simple run-length encoding for fully empty / fully solid tiles
-		for (int i = 0; i < tile.Contents.Length; ++i)
-		{
-			var v = tile.Contents[i];
-			writer.Write(v);
-			if (v == 0 || v == ushort.MaxValue)
-			{
-				ushort run = 0;
-				while (i + 1 < tile.Contents.Length && tile.Contents[i + 1] == v)
-				{
-					++run;
-					++i;
-				}
-				writer.Write(run);
-			}
-		}
+		writer.Write(MemoryMarshal.AsBytes(tile.Contents.AsSpan()));
 
 		writer.Write(tile.Subdivision.Count);
 		foreach (var sub in tile.Subdivision)

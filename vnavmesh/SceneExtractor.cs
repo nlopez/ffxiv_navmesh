@@ -4,6 +4,7 @@ using FFXIVClientStructs.FFXIV.Common.Component.BGCollision.Math;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Threading.Tasks;
 
 namespace Navmesh;
 
@@ -57,6 +58,7 @@ public class SceneExtractor
 		public List<MeshPart> Parts = [];
 		public List<MeshInstance> Instances = [];
 		public MeshType MeshType;
+		public AABB LocalBounds = new() { Min = new(float.MaxValue), Max = new(float.MinValue) };
 	}
 
 	public Dictionary<string, Mesh> Meshes { get; private set; } = [];
@@ -72,6 +74,8 @@ public class SceneExtractor
 	private static List<MeshPart> _meshSphere;
 	private static List<MeshPart> _meshCylinder;
 	private static List<MeshPart> _meshPlane;
+	private static readonly AABB _boundsUnit = new() { Min = new(-1, -1, -1), Max = new(1, 1, 1) };
+	private static readonly AABB _boundsPlane = new() { Min = new(-1, -1, 0), Max = new(1, 1, 0) };
 
 	static SceneExtractor()
 	{
@@ -83,36 +87,61 @@ public class SceneExtractor
 
 	public unsafe SceneExtractor(SceneDefinition scene)
 	{
-		Meshes[_keyAnalyticBox] = new() { Parts = _meshBox, MeshType = MeshType.AnalyticShape };
-		Meshes[_keyAnalyticSphere] = new() { Parts = _meshSphere, MeshType = MeshType.AnalyticShape };
-		Meshes[_keyAnalyticCylinder] = new() { Parts = _meshCylinder, MeshType = MeshType.AnalyticShape };
-		Meshes[_keyAnalyticPlaneSingle] = new() { Parts = _meshPlane, MeshType = MeshType.AnalyticPlane };
-		Meshes[_keyAnalyticPlaneDouble] = new() { Parts = _meshPlane, MeshType = MeshType.AnalyticPlane };
-		Meshes[_keyMeshCylinder] = new() { Parts = _meshCylinder, MeshType = MeshType.CylinderMesh };
+		Meshes[_keyAnalyticBox] = new() { Parts = _meshBox, MeshType = MeshType.AnalyticShape, LocalBounds = _boundsUnit };
+		Meshes[_keyAnalyticSphere] = new() { Parts = _meshSphere, MeshType = MeshType.AnalyticShape, LocalBounds = _boundsUnit };
+		Meshes[_keyAnalyticCylinder] = new() { Parts = _meshCylinder, MeshType = MeshType.AnalyticShape, LocalBounds = _boundsUnit };
+		Meshes[_keyAnalyticPlaneSingle] = new() { Parts = _meshPlane, MeshType = MeshType.AnalyticPlane, LocalBounds = _boundsPlane };
+		Meshes[_keyAnalyticPlaneDouble] = new() { Parts = _meshPlane, MeshType = MeshType.AnalyticPlane, LocalBounds = _boundsPlane };
+		Meshes[_keyMeshCylinder] = new() { Parts = _meshCylinder, MeshType = MeshType.CylinderMesh, LocalBounds = _boundsUnit };
+
+		var pendingParses = new List<(Mesh Mesh, byte[] Data)>(scene.MeshPaths.Count + 64);
+
+		void QueueMeshFile(string path, MeshType type, out Mesh mesh)
+		{
+			if (Meshes.TryGetValue(path, out var existing))
+			{
+				mesh = existing;
+				return;
+			}
+			mesh = new Mesh { MeshType = type };
+			Meshes[path] = mesh;
+			var f = Service.DataManager.GetFile(path);
+			if (f != null && f.Data.Length > 0)
+				pendingParses.Add((mesh, f.Data));
+		}
+
 		foreach (var path in scene.MeshPaths.Values)
-			AddMesh(path, MeshType.FileMesh);
+			QueueMeshFile(path, MeshType.FileMesh, out _);
 
 		foreach (var terr in scene.Terrains)
 		{
 			var list = Service.DataManager.GetFile(terr + "/list.pcb");
-			if (list != null)
+			if (list != null && list.Data.Length > 0)
 			{
 				fixed (byte* data = &list.Data[0])
 				{
 					var header = (ColliderStreamed.FileHeader*)data;
 					foreach (ref var entry in new Span<ColliderStreamed.FileEntry>(header + 1, header->NumMeshes))
 					{
-						var mesh = AddMesh($"{terr}/tr{entry.MeshId:d4}.pcb", MeshType.Terrain);
+						QueueMeshFile($"{terr}/tr{entry.MeshId:d4}.pcb", MeshType.Terrain, out var mesh);
 						AddInstance(mesh, 0, ref Matrix4x3.Identity, ref entry.Bounds, 0);
 					}
 				}
 			}
 		}
 
+		if (pendingParses.Count > 0)
+		{
+			Parallel.For(0, pendingParses.Count, i =>
+			{
+				var (mesh, rawBytes) = pendingParses[i];
+				ParseMeshBytes(mesh, rawBytes);
+			});
+		}
+
 		foreach (var part in scene.BgParts)
 		{
 			var info = ExtractBgPartInfo(scene, part.key, part.transform, part.crc, part.analytic);
-			Service.Log.Debug($"BGPart: {part.key:X} -> {info.path}");
 			if (info.path.Length > 0)
 				AddInstance(Meshes[info.path], part.key, ref info.transform, ref info.bounds, part.matId);
 		}
@@ -193,24 +222,18 @@ public class SceneExtractor
 		return (path, transform, bounds);
 	}
 
-	private unsafe Mesh AddMesh(string path, MeshType type)
+	private static unsafe void ParseMeshBytes(Mesh mesh, byte[] rawBytes)
 	{
-		var mesh = new Mesh();
-		var f = Service.DataManager.GetFile(path);
-		if (f != null)
+		var localBounds = new AABB { Min = new(float.MaxValue), Max = new(float.MinValue) };
+		fixed (byte* rawData = &rawBytes[0])
 		{
-			fixed (byte* rawData = &f.Data[0])
+			var data = (MeshPCB.FileHeader*)rawData;
+			if (data->Version is 1 or 4)
 			{
-				var data = (MeshPCB.FileHeader*)rawData;
-				if (data->Version is 1 or 4)
-				{
-					FillFromFileNode(mesh.Parts, (MeshPCB.FileNode*)(data + 1));
-				}
+				FillFromFileNode(mesh.Parts, (MeshPCB.FileNode*)(data + 1), ref localBounds);
 			}
 		}
-		mesh.MeshType = type;
-		Meshes[path] = mesh;
-		return mesh;
+		mesh.LocalBounds = localBounds;
 	}
 
 	private void AddInstance(Mesh mesh, ulong id, ref Matrix4x3 worldTransform, ref AABB worldBounds, ulong matId)
@@ -242,17 +265,16 @@ public class SceneExtractor
 
 	private static AABB CalculateMeshBounds(Mesh mesh, ref Matrix4x3 world)
 	{
-		var res = new AABB() { Min = new(float.MaxValue), Max = new(float.MinValue) };
-		foreach (var part in mesh.Parts)
-		{
-			foreach (var v in part.Vertices)
-			{
-				var p = world.TransformCoordinate(v);
-				res.Min = Vector3.Min(res.Min, p);
-				res.Max = Vector3.Max(res.Max, p);
-			}
-		}
-		return res;
+		var bmin = mesh.LocalBounds.Min;
+		var bmax = mesh.LocalBounds.Max;
+		if (bmin.X > bmax.X)
+			return mesh.LocalBounds;
+
+		var center = (bmin + bmax) * 0.5f;
+		var ext = (bmax - bmin) * 0.5f;
+		var worldCenter = world.TransformCoordinate(center);
+		var worldExt = Vector3.Abs(world.Row0) * ext.X + Vector3.Abs(world.Row1) * ext.Y + Vector3.Abs(world.Row2) * ext.Z;
+		return new AABB { Min = worldCenter - worldExt, Max = worldCenter + worldExt };
 	}
 
 	private static AABB CalculatePlaneBounds(ref Matrix4x3 world)
@@ -267,21 +289,32 @@ public class SceneExtractor
 		return res;
 	}
 
-	private unsafe void FillFromFileNode(List<MeshPart> parts, MeshPCB.FileNode* node)
+	private static unsafe void FillFromFileNode(List<MeshPart> parts, MeshPCB.FileNode* node, ref AABB localBounds)
 	{
 		if (node == null)
 			return;
-		parts.Add(BuildMeshFromNode(node));
-		FillFromFileNode(parts, node->Child1);
-		FillFromFileNode(parts, node->Child2);
+		parts.Add(BuildMeshFromNode(node, ref localBounds));
+		FillFromFileNode(parts, node->Child1, ref localBounds);
+		FillFromFileNode(parts, node->Child2, ref localBounds);
 	}
 
-	private unsafe MeshPart BuildMeshFromNode(MeshPCB.FileNode* node)
+	private static unsafe MeshPart BuildMeshFromNode(MeshPCB.FileNode* node, ref AABB localBounds)
 	{
-		var part = new MeshPart();
-		for (int i = 0; i < node->NumVertsRaw + node->NumVertsCompressed; ++i)
-			part.Vertices.Add(node->Vertex(i));
-		foreach (ref var p in node->Primitives)
+		int numVerts = node->NumVertsRaw + node->NumVertsCompressed;
+		var prims = node->Primitives;
+		var part = new MeshPart
+		{
+			Vertices = new List<Vector3>(numVerts),
+			Primitives = new List<Primitive>(prims.Length),
+		};
+		for (int i = 0; i < numVerts; ++i)
+		{
+			var v = node->Vertex(i);
+			part.Vertices.Add(v);
+			localBounds.Min = Vector3.Min(localBounds.Min, v);
+			localBounds.Max = Vector3.Max(localBounds.Max, v);
+		}
+		foreach (ref var p in prims)
 			part.Primitives.Add(new(p.V1, p.V2, p.V3, ExtractMaterialFlags(p.Material), p.Material));
 		return part;
 	}
@@ -296,7 +329,7 @@ public class SceneExtractor
         0xB400,
 	];
 
-	private PrimitiveFlags ExtractMaterialFlags(ulong mat)
+	private static PrimitiveFlags ExtractMaterialFlags(ulong mat)
 	{
 		var res = PrimitiveFlags.None;
 		foreach (var fly in _materialsFlyThrough)

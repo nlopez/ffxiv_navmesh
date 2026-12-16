@@ -40,12 +40,12 @@ public sealed class NavmeshManager : IDisposable
 	private readonly List<(List<Waypoint> Path, DateTime TimestampUtc)> _recentBasicPaths = new(4);
 	private readonly object _recentBasicPathsLock = new();
 
-	private DirectoryInfo _cacheDir;
+	private readonly DirectoryInfo _legacyCacheDir;
 
 	public unsafe NavmeshManager(DirectoryInfo cacheDir)
 	{
-		_cacheDir = cacheDir;
-		cacheDir.Create(); // ensure directory exists
+		_legacyCacheDir = cacheDir;
+		_legacyCacheDir.Create(); // ensure legacy directory exists
 
 		// prepare a task with correct task scheduler that other tasks can be chained off
 		_lastLoadQueryTask = Service.Framework.Run(() => Log("Tasks kicked off"));
@@ -385,46 +385,42 @@ public sealed class NavmeshManager : IDisposable
 		Log($"Customization for '{scene.TerritoryID}': {customization.GetType()}");
 
 		var layers = scene.FestivalLayers.ToList();
+		var cfg = Service.Config;
+		var activeCacheDir = SharedMeshCache.ResolveCacheDirectory(_legacyCacheDir, cfg.UseSharedMeshCache, cfg.SharedCacheDirectory);
+		var configFingerprint = SharedMeshCache.ComputeBuildConfigFingerprint(
+			cfg.EnableGpuVoxelization,
+			cfg.GpuCellSize,
+			cfg.GpuCellHeight,
+			cfg.EnableEsdfWallRepulsion,
+			cfg.EnableOrganicMovement && cfg.EnableLedgeDropLinks);
+		var cacheFileName = SharedMeshCache.GetCacheFileName(cacheKey, configFingerprint);
 
-		// try reading from cache
-		var cache = new FileInfo($"{_cacheDir.FullName}/{cacheKey}.navmesh");
-		if (allowLoadFromCache && cache.Exists)
-		{
-			try
+		var mesh = SharedMeshCache.GetOrBuild(
+			activeCacheDir,
+			_legacyCacheDir,
+			cacheFileName,
+			customization.Version,
+			allowLoadFromCache,
+			progress => _loadTaskProgress = progress,
+			(reportProgress, ct) =>
 			{
-				Log($"Loading cache: {cache.FullName}");
-				using var stream = cache.OpenRead();
-				using var reader = new BinaryReader(stream);
-				var mesh = Navmesh.Deserialize(reader, customization.Version);
-				customization.CustomizeMesh(mesh, layers);
-				return mesh;
-			}
-			catch (Exception ex)
-			{
-				Log($"Failed to load cache: {ex}");
-			}
-		}
-		cancel.ThrowIfCancellationRequested();
+				using var builder = new NavmeshBuilder(scene, customization);
+				int totalTiles = builder.NumTilesX * builder.NumTilesZ;
+				int finishedTiles = 0;
+				builder.BuildTiles(() =>
+				{
+					int done = Interlocked.Increment(ref finishedTiles);
+					reportProgress(Math.Clamp(done * 0.99f / totalTiles, 0f, 0.99f));
+					ct.ThrowIfCancellationRequested();
+				}, ct);
+				return builder.Navmesh;
+			},
+			cancel,
+			Log);
 
-		// cache doesn't exist or can't be used for whatever reason - build navmesh from scratch
-		using var builder = new NavmeshBuilder(scene, customization);
-		var deltaProgress = 0.99f / (builder.NumTilesX * builder.NumTilesZ);
-		builder.BuildTiles(() =>
-		{
-			_loadTaskProgress += deltaProgress;
-			cancel.ThrowIfCancellationRequested();
-		}, cancel);
-
-		// write results to cache
-		{
-			Service.Log.Debug($"Writing cache: {cache.FullName}");
-			using var stream = cache.Open(FileMode.Create, FileAccess.Write, FileShare.None);
-			using var writer = new BinaryWriter(stream);
-			builder.Navmesh.Serialize(writer);
-		}
-		customization.CustomizeMesh(builder.Navmesh, layers);
-		deltaProgress += 0.01f;
-		return builder.Navmesh;
+		customization.CustomizeMesh(mesh, layers);
+		_loadTaskProgress = 1.0f;
+		return mesh;
 	}
 
 	private void ExecuteWhenIdle(Action task, CancellationToken token)

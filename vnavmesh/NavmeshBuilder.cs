@@ -7,6 +7,7 @@ using Navmesh.NavVolume;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -17,6 +18,16 @@ namespace Navmesh;
 public class NavmeshBuilder : IDisposable
 {
     public record struct Intermediates(RcHeightfield SolidHeightfield, RcCompactHeightfield CompactHeightfield, RcContourSet ContourSet, RcPolyMesh PolyMesh, RcPolyMeshDetail? DetailMesh);
+
+    private struct TileBuildOutput
+    {
+        public DtMeshData? MeshData;
+        public Voxelizer? RawVolume;
+        public VoxelMap? BuiltVolume;
+        public RcBuilderResult? RcResult;
+        public Gpu.TileEsdf2D? Esdf2D;
+        public Gpu.TileEsdf3D? Esdf3D;
+    }
 
     public RcContext Telemetry = new();
     public NavmeshSettings Settings;
@@ -45,21 +56,23 @@ public class NavmeshBuilder : IDisposable
     private int _voxelizerNumX = 1;
     private int _voxelizerNumY = 1;
     private int _voxelizerNumZ = 1;
+    private int[] _tileWeights = [];
 
     public NavmeshBuilder(SceneDefinition scene, NavmeshCustomization customization)
+        : this(CreateScene(scene, customization), customization, customization.IsFlyingSupported(scene))
+    {
+    }
+
+    internal NavmeshBuilder(SceneExtractor prebuiltScene, NavmeshCustomization customization, bool flyable)
     {
         Settings = customization.Settings;
-        var flyable = customization.IsFlyingSupported(scene);
         this.customization = customization;
-
-        // load all meshes
-        Scene = new(scene);
-        customization.CustomizeScene(Scene);
+        Scene = prebuiltScene;
 
         BoundsMin = new(-1024);
         BoundsMax = new(1024);
         NumTilesX = NumTilesZ = Settings.NumTiles[0];
-        Service.Log.Debug($"starting building {NumTilesX}x{NumTilesZ} navmesh, customization = {customization.GetType()} v{customization.Version}");
+        Service.Log?.Debug($"starting building {NumTilesX}x{NumTilesZ} navmesh, customization = {customization.GetType()} v{customization.Version}");
 
         // create empty navmesh
         var navmeshParams = new DtNavMeshParams();
@@ -103,12 +116,68 @@ public class NavmeshBuilder : IDisposable
             }
         }
 
+        _tileWeights = ComputeTileWeights(navmeshParams.tileWidth, navmeshParams.tileHeight);
+
         if (useGpuVoxel || Service.Config.EnableEsdfWallRepulsion)
-            _gpu = Gpu.GpuComputeDevice.TryCreate();
+            _gpu = Gpu.GpuComputeDevice.GetOrCreateShared();
         if (_gpu != null && useGpuVoxel)
-            _gpuVoxelizer = new Gpu.GpuVoxelizer(_gpu, Scene, _tileSizeXVoxels, _tileSizeZVoxels, _voxelizerNumX, _voxelizerNumY, _voxelizerNumZ, volume != null);
+            _gpuVoxelizer = new Gpu.GpuVoxelizer(
+                _gpu, Scene, _tileSizeXVoxels, _tileSizeZVoxels, _voxelizerNumX, _voxelizerNumY, _voxelizerNumZ,
+                volume != null, BoundsMin, navmeshParams.tileWidth, navmeshParams.tileHeight, NumTilesX, NumTilesZ, _borderSizeWorld);
         if (Service.Config.EnableEsdfWallRepulsion)
             _gpuJumpFlood = new Gpu.GpuJumpFlood(_gpu);
+    }
+
+    private static SceneExtractor CreateScene(SceneDefinition scene, NavmeshCustomization customization)
+    {
+        var extracted = new SceneExtractor(scene);
+        customization.CustomizeScene(extracted);
+        return extracted;
+    }
+
+    private int[] ComputeTileWeights(float tileWidth, float tileHeight)
+    {
+        var weights = new int[NumTilesX * NumTilesZ];
+        foreach (var mesh in Scene.Meshes.Values)
+        {
+            if (mesh.Parts.Count == 0 || mesh.Instances.Count == 0)
+                continue;
+
+            int triCount = 0;
+            foreach (var part in mesh.Parts)
+                triCount += part.Primitives.Count;
+            if (triCount == 0)
+                continue;
+
+            foreach (var inst in mesh.Instances)
+            {
+                var wbMin = inst.WorldBounds.Min;
+                var wbMax = inst.WorldBounds.Max;
+                int tx0 = Math.Max(0, (int)MathF.Floor((wbMin.X - _borderSizeWorld - BoundsMin.X) / tileWidth));
+                int tx1 = Math.Min(NumTilesX - 1, (int)MathF.Floor((wbMax.X + _borderSizeWorld - BoundsMin.X) / tileWidth));
+                int tz0 = Math.Max(0, (int)MathF.Floor((wbMin.Z - _borderSizeWorld - BoundsMin.Z) / tileHeight));
+                int tz1 = Math.Min(NumTilesZ - 1, (int)MathF.Floor((wbMax.Z + _borderSizeWorld - BoundsMin.Z) / tileHeight));
+
+                for (int tz = tz0; tz <= tz1; ++tz)
+                {
+                    float tMinZ = BoundsMin.Z + tz * tileHeight - _borderSizeWorld;
+                    float tMaxZ = tMinZ + tileHeight + 2f * _borderSizeWorld;
+                    if (wbMax.Z <= tMinZ || wbMin.Z >= tMaxZ)
+                        continue;
+
+                    for (int tx = tx0; tx <= tx1; ++tx)
+                    {
+                        float tMinX = BoundsMin.X + tx * tileWidth - _borderSizeWorld;
+                        float tMaxX = tMinX + tileWidth + 2f * _borderSizeWorld;
+                        if (wbMax.X <= tMinX || wbMin.X >= tMaxX)
+                            continue;
+
+                        weights[tz * NumTilesX + tx] += triCount;
+                    }
+                }
+            }
+        }
+        return weights;
     }
 
     public void Dispose()
@@ -117,97 +186,86 @@ public class NavmeshBuilder : IDisposable
         _gpuJumpFlood = null;
         _gpuVoxelizer?.Dispose();
         _gpuVoxelizer = null;
-        _gpu?.Dispose();
+        // _gpu is persistent and shared across builds; disposed on Plugin.Dispose()
         _gpu = null;
     }
 
-    // TODO this is kinda more complicated than it needs to be because we're trying to maintain tile order in the output mesh
     public List<RcBuilderResult> BuildTiles(Action? onTileFinished = null, CancellationToken cancel = default, bool keepIntermediates = false)
     {
-        var tasks = new List<Task<(int tileX, int tileZ, DtMeshData? tile, VoxelMap? volume, RcBuilderResult? rc)>>();
-
-        int threadCount;
-
-        var maxThreads = Environment.ProcessorCount;
-        var wantedThreads = Service.Config.BuildMaxCores;
-        if (wantedThreads <= 0)
-            threadCount = maxThreads + wantedThreads;
-        else
-            threadCount = wantedThreads;
+        int maxThreads = Environment.ProcessorCount;
+        int wantedThreads = Service.Config.BuildMaxCores;
+        int threadCount = wantedThreads <= 0 ? maxThreads + wantedThreads : wantedThreads;
         threadCount = Math.Clamp(threadCount, 1, maxThreads);
 
-        using var sem = new SemaphoreSlim(threadCount, threadCount);
+        int totalTiles = NumTilesX * NumTilesZ;
+        var activeTiles = new List<(int X, int Z, int Weight)>(totalTiles);
 
-        for (var z = 0; z < NumTilesZ; z++)
+        for (int z = 0; z < NumTilesZ; z++)
         {
-            for (var x = 0; x < NumTilesX; x++)
+            for (int x = 0; x < NumTilesX; x++)
             {
-                var z0 = z;
-                var x0 = x;
-                tasks.Add(Task.Run(async () =>
+                cancel.ThrowIfCancellationRequested();
+                int weight = _tileWeights[z * NumTilesX + x];
+                if (!keepIntermediates && weight == 0)
                 {
-                    if (cancel.IsCancellationRequested)
-                        return (x0, z0, (DtMeshData?)null, (VoxelMap?)null, (RcBuilderResult?)null);
-                    await sem.WaitAsync(cancel);
-                    try
-                    {
-                        cancel.ThrowIfCancellationRequested();
-                        var (tile, vox, rc) = BuildTile(x0, z0, keepIntermediates);
-
-                        VoxelMap? thisVolume = null;
-                        if (vox != null)
-                        {
-                            if (!cancel.IsCancellationRequested)
-                            {
-                                thisVolume = new VoxelMap(BoundsMin, BoundsMax, Settings.NumTiles);
-                                thisVolume.Build(vox, x0, z0);
-                            }
-                        }
-
-                        onTileFinished?.Invoke();
-                        return (x0, z0, tile, thisVolume, rc);
-                    }
-                    finally
-                    {
-                        sem.Release();
-                    }
-                }));
+                    onTileFinished?.Invoke();
+                    continue;
+                }
+                activeTiles.Add((x, z, weight));
             }
         }
 
-        var results = new List<RcBuilderResult>();
+        // Schedule heaviest tiles first to eliminate parallel tail latency
+        activeTiles.Sort(static (a, b) => b.Weight.CompareTo(a.Weight));
 
-        try
+        var tileOutputs = new TileBuildOutput[totalTiles];
+        var options = new ParallelOptions
         {
-            foreach (var t in tasks)
-        {
-            t.Wait(cancel);
-            var (tileX, tileZ, tile, vox, result) = t.Result;
-            if (result == null && tile == null && vox == null)
-                continue;
-            if (tile != null)
-                Navmesh.Mesh.AddTile(tile, 0, 0);
-            if (Navmesh.Volume != null && vox != null)
-                MergeTile(Navmesh.Volume, tileX, tileZ, vox);
+            MaxDegreeOfParallelism = threadCount,
+            CancellationToken = cancel,
+        };
 
-            if (result != null)
-                results.Add(result);
-        }
-
-            Navmesh.Esdf?.StitchTileSeams();
-            return results;
-        }
-        finally
+        Parallel.ForEach(activeTiles, options, tileCoord =>
         {
-            try
+            cancel.ThrowIfCancellationRequested();
+            BuildTileInternal(tileCoord.X, tileCoord.Z, keepIntermediates, out var output);
+
+            if (output.RawVolume != null && !cancel.IsCancellationRequested)
             {
-                Task.WhenAll(tasks).GetAwaiter().GetResult();
+                var thisVolume = new VoxelMap(BoundsMin, BoundsMax, Settings.NumTiles);
+                thisVolume.Build(output.RawVolume, tileCoord.X, tileCoord.Z);
+                output.BuiltVolume = thisVolume;
+                output.RawVolume = null;
             }
-            catch
+
+            tileOutputs[tileCoord.Z * NumTilesX + tileCoord.X] = output;
+            onTileFinished?.Invoke();
+        });
+
+        var results = new List<RcBuilderResult>(keepIntermediates ? totalTiles : 0);
+        for (int idx = 0; idx < totalTiles; ++idx)
+        {
+            int x = idx % NumTilesX;
+            int z = idx / NumTilesX;
+            ref readonly var output = ref tileOutputs[idx];
+
+            if (output.MeshData != null)
+                Navmesh.Mesh.AddTile(output.MeshData, 0, 0);
+            if (Navmesh.Volume != null && output.BuiltVolume != null)
+                MergeTile(Navmesh.Volume, x, z, output.BuiltVolume);
+            if (Navmesh.Esdf != null)
             {
-                // Cancellation or task fault propagates from the try block; ensure every worker finishes before Dispose().
+                if (output.Esdf2D != null)
+                    Navmesh.Esdf.SetTile2D(x, z, output.Esdf2D);
+                if (output.Esdf3D != null)
+                    Navmesh.Esdf.SetTile3D(x, z, output.Esdf3D);
             }
+            if (output.RcResult != null)
+                results.Add(output.RcResult);
         }
+
+        Navmesh.Esdf?.StitchTileSeams();
+        return results;
     }
 
     private static void MergeTile(VoxelMap parent, int x, int z, VoxelMap child)
@@ -231,12 +289,22 @@ public class NavmeshBuilder : IDisposable
     // this can be called concurrently; returns intermediate data that can be discarded if not used
     public (DtMeshData?, Voxelizer?, RcBuilderResult?) BuildTile(int x, int z, bool keepIntermediates = true)
     {
+        BuildTileInternal(x, z, keepIntermediates, out var output);
+        if (Navmesh.Esdf != null)
+        {
+            if (output.Esdf2D != null)
+                Navmesh.Esdf.SetTile2D(x, z, output.Esdf2D);
+            if (output.Esdf3D != null)
+                Navmesh.Esdf.SetTile3D(x, z, output.Esdf3D);
+        }
+        return (output.MeshData, output.RawVolume, output.RcResult);
+    }
+
+    private void BuildTileInternal(int x, int z, bool keepIntermediates, out TileBuildOutput output)
+    {
+        output = default;
         var timer = Timer.Create();
 
-        // 0. calculate tile bounds
-        // we expand the heighfield bounding box by border size to find the extents of geometry we need to build this tile
-        // this is done in order to make sure that the navmesh tiles connect correctly at the borders, and the obstacles close to the border work correctly with the dilation process
-        // no polygons (or contours) will be created on the border area
         float widthWorld = Navmesh.Mesh.GetParams().tileWidth;
         float heightWorld = Navmesh.Mesh.GetParams().tileHeight;
         var tileBoundsMin = new Vector3(BoundsMin.X + x * widthWorld, BoundsMin.Y, BoundsMin.Z + z * heightWorld);
@@ -246,239 +314,226 @@ public class NavmeshBuilder : IDisposable
         tileBoundsMax.X += _borderSizeWorld;
         tileBoundsMax.Z += _borderSizeWorld;
 
-        if (!SceneHasOverlap(tileBoundsMin, tileBoundsMax))
+        if (_tileWeights[z * NumTilesX + x] == 0)
         {
             if (!keepIntermediates)
-                return (null, null, null);
+                return;
             var emptyShf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
-            var emptyChf = RcCompacts.BuildCompactHeightfield(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, emptyShf);
+            var emptyChf = FastRecast.BuildCompactHeightfieldFromHeightfield(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, emptyShf);
             var emptyCset = RcContours.BuildContours(Telemetry, emptyChf, Settings.PolyMaxSimplificationError, (int)(Settings.PolyMaxEdgeLen / _cellSize), RcBuildContoursFlags.RC_CONTOUR_TESS_WALL_EDGES);
             var emptyPmesh = RcMeshs.BuildPolyMesh(Telemetry, emptyCset, Settings.PolyMaxVerts);
-            return (null, null, new RcBuilderResult(x, z, emptyShf, emptyChf, emptyCset, emptyPmesh, null, Telemetry));
+            output.RcResult = new RcBuilderResult(x, z, emptyShf, emptyChf, emptyCset, emptyPmesh, null, Telemetry);
+            return;
         }
 
-        // 1. voxelize raw geometry
-        // this creates a 'solid heightfield', which is a grid of sorted linked lists of spans
-        // each span contains an 'area id', which is either walkable (if normal is good) or not (otherwise); areas outside spans contains no geometry at all
-        var shf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
-        var vox = Navmesh.Volume != null ? new Voxelizer(_voxelizerNumX, _voxelizerNumY, _voxelizerNumZ) : null;
+        // 1. Voxelization + Heightfield Filtering
+        RcHeightfield? shf = null;
+        Voxelizer? vox = null;
         Gpu.GpuSurfaceField? surfaceField = null;
-        bool fillInteriors = Settings.Filtering.HasFlag(NavmeshSettings.Filter.Interiors);
-        bool gpuOk = _gpuVoxelizer != null && _gpuVoxelizer.RasterizeTile(shf, _walkableNormalThreshold, _walkableClimbVoxels, _walkableHeightVoxels, fillInteriors, vox, out surfaceField);
-        if (!gpuOk)
+        RcCompactHeightfield chf;
+        Gpu.GpuTileData? gpuData = null;
+
+        bool hasVolume = Navmesh.Volume != null;
+        bool gpuOk = _gpuVoxelizer != null && _gpuVoxelizer.RasterizeTileRaw(
+            x, z, tileBoundsMin, tileBoundsMax, _cellSize, _cellHeight, _borderSizeVoxels,
+            _walkableNormalThreshold, _walkableClimbVoxels, _walkableHeightVoxels,
+            Settings.Filtering, hasVolume, out gpuData) && gpuData != null;
+
+        try
         {
-            shf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
-            vox = Navmesh.Volume != null ? new Voxelizer(_voxelizerNumX, _voxelizerNumY, _voxelizerNumZ) : null;
-            var rasterizer = new NavmeshRasterizer(shf, _walkableNormalThreshold, _walkableClimbVoxels, _walkableHeightVoxels, Settings.Filtering.HasFlag(NavmeshSettings.Filter.Interiors), vox, Telemetry);
-            rasterizer.Rasterize(Scene, SceneExtractor.MeshType.FileMesh | SceneExtractor.MeshType.CylinderMesh | SceneExtractor.MeshType.AnalyticShape, true, true); // rasterize normal geometry
-            rasterizer.Rasterize(Scene, SceneExtractor.MeshType.Terrain | SceneExtractor.MeshType.AnalyticPlane, false, true); // rasterize terrain and bounding planes
-        }
-
-        // 2. perform a bunch of postprocessing on a heightfield
-        if (Settings.Filtering.HasFlag(NavmeshSettings.Filter.LowHangingObstacles))
-        {
-            // mark non-walkable spans as walkable if their maximum is within climb distance of the span below
-            // this allows climbing stairs, walking over curbs, etc
-            RcFilters.FilterLowHangingWalkableObstacles(Telemetry, _walkableClimbVoxels, shf);
-        }
-
-        if (Settings.Filtering.HasFlag(NavmeshSettings.Filter.LedgeSpans))
-        {
-            // mark 'ledge' spans as non-walkable - spans that have too large height distance to the neighbour
-            // this reduces the impact of voxelization error
-            RcFilters.FilterLedgeSpans(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, shf);
-        }
-
-        if (Settings.Filtering.HasFlag(NavmeshSettings.Filter.WalkableLowHeightSpans))
-        {
-            // mark walkable spans of very low height (smaller than agent height) as non-walkable (TODO: do we still need it?)
-            RcFilters.FilterWalkableLowHeightSpans(Telemetry, _walkableHeightVoxels, shf);
-        }
-
-        // 3. create a 'compact heightfield' structure
-        // this is very similar to a normal heightfield, except that spans are now stored in a single array, and grid cells just contain consecutive ranges
-        // this also contains connectivity data (links to neighbouring cells)
-        // note that spans from null areas are not added to the compact heightfield
-        // also note that for each span, y is equal to the solid span's smax (makes sense - in solid, walkable voxel is one containing walkable geometry, so free area is 'above')
-        // h is not really used beyond connectivity calculations (it's a distance to the next span - potentially of null area - or to maxheight)
-        var chf = RcCompacts.BuildCompactHeightfield(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, shf);
-
-        // 4. mark spans that are too close to unwalkable as unwalkable, to account for actor's non-zero radius
-        // this changes area of some spans from walkable to non-walkable
-        // note that before this step, compact heightfield has no non-walkable spans
-        RcAreas.ErodeWalkableArea(Telemetry, _walkableRadiusVoxels, chf);
-        // note: this is the good time to mark convex poly areas with custom area ids
-
-        if (Navmesh.Esdf != null && _gpuJumpFlood != null)
-        {
-            Navmesh.Esdf.SetTile2D(x, z, _gpuJumpFlood.ComputeTile2D(chf, widthWorld));
-            if (vox != null)
+            if (gpuOk)
             {
-                float voxelSize3D = (BoundsMax.X - BoundsMin.X) / (NumTilesX * _voxelizerNumX);
-                Navmesh.Esdf.SetTile3D(x, z, _gpuJumpFlood.ComputeTile3D(vox, voxelSize3D));
-            }
-        }
+                if (gpuData!.VoxelWords != null)
+                    vox = new Voxelizer(_voxelizerNumX, _voxelizerNumY, _voxelizerNumZ, gpuData.VoxelWords);
 
-        // 5. build connected regions; this assigns region ids to spans in the compact heightfield
-        // there are different algorithms with different tradeoffs
-        var resScale = _cellSize < 0.25f ? (0.25f / _cellSize) : 1.0f;
-        var regionMinArea = (int)(Settings.RegionMinSize * Settings.RegionMinSize * resScale * resScale);
-        var regionMergeArea = (int)(Settings.RegionMergeSize * Settings.RegionMergeSize * resScale * resScale);
-        if (Settings.Partitioning == RcPartition.WATERSHED)
-        {
-            RcRegions.BuildDistanceField(Telemetry, chf);
-            RcRegions.BuildRegions(Telemetry, chf, regionMinArea, regionMergeArea);
-        }
-        else if (Settings.Partitioning == RcPartition.MONOTONE)
-        {
-            RcRegions.BuildRegionsMonotone(Telemetry, chf, regionMinArea, regionMergeArea);
-        }
-        else
-        {
-            RcRegions.BuildLayerRegions(Telemetry, chf, regionMinArea);
-        }
-
-        if (chf.dist == null)
-            RcRegions.BuildDistanceField(Telemetry, chf);
-
-        // 6. build contours around regions, then simplify them to reduce vertex count
-        // contour set is just a list of contours, each of which is (when projected to XZ plane) a simple non-convex polygon that belong to a single region with a single area id
-        var polyMaxEdgeLenVoxels = (int)(Settings.PolyMaxEdgeLen / _cellSize);
-        var cset = RcContours.BuildContours(Telemetry, chf, Settings.PolyMaxSimplificationError, polyMaxEdgeLenVoxels, RcBuildContoursFlags.RC_CONTOUR_TESS_WALL_EDGES);
-
-        // 7. triangulate contours to build a mesh of convex polygons with adjacency information
-        var pmesh = RcMeshs.BuildPolyMesh(Telemetry, cset, Settings.PolyMaxVerts);
-        Organic.TerrainMetricsBaker.BakePolygonFlags(chf, pmesh, surfaceField);
-
-        // 8. split polygonal mesh into triangular mesh with correct height
-        // this step is optional
-        var detailSampleDist = Settings.DetailSampleDist < 0.9f ? 0 : MathF.Max(_cellSize < 0.25f ? 1.5f : 0f, _cellSize * Settings.DetailSampleDist);
-        var detailSampleMaxError = _cellHeight * Settings.DetailMaxSampleError;
-        RcPolyMeshDetail? dmesh = RcMeshDetails.BuildPolyMeshDetail(Telemetry, pmesh, chf, detailSampleDist, detailSampleMaxError);
-
-        // 9. create detour navmesh data
-        var navmeshConfig = new DtNavMeshCreateParams()
-        {
-            verts = pmesh.verts,
-            vertCount = pmesh.nverts,
-            polys = pmesh.polys,
-            polyFlags = pmesh.flags,
-            polyAreas = pmesh.areas,
-            polyCount = pmesh.npolys,
-            nvp = pmesh.nvp,
-
-            detailMeshes = dmesh?.meshes,
-            detailVerts = dmesh?.verts,
-            detailVertsCount = dmesh?.nverts ?? 0,
-            detailTris = dmesh?.tris,
-            detailTriCount = dmesh?.ntris ?? 0,
-
-            tileX = x,
-            tileZ = z,
-            tileLayer = 0, // TODO: do we care to use layers?..
-            bmin = pmesh.bmin,
-            bmax = pmesh.bmax,
-
-            walkableHeight = Settings.AgentHeight,
-            walkableRadius = Settings.AgentRadius,
-            walkableClimb = Settings.AgentMaxClimb,
-            cs = _cellSize,
-            ch = _cellHeight,
-
-            buildBvTree = true, // TODO: false if using layers?
-        };
-        customization.CustomizeSettings(navmeshConfig);
-
-        bool generateLedgeDrops = Settings.GenerateEdgeClimbLinks
-            || (Service.Config.EnableOrganicMovement && Service.Config.EnableLedgeDropLinks);
-        var builderResult = keepIntermediates
-            ? new RcBuilderResult(x, z, shf, chf, cset, pmesh, dmesh, Telemetry)
-            : null;
-        var bl = (generateLedgeDrops || Settings.GenerateEdgeJumpLinks)
-            ? new FastJumpLinkBuilder(shf, pmesh, dmesh)
-            : null;
-
-        void addConnections(List<JumpLink> links)
-        {
-            foreach (var link in links)
-            {
-                RcVec3f prev = default;
-                for (var i = 0; i < link.startSamples.Length; i++)
+                if (keepIntermediates)
                 {
-                    var p = link.startSamples[i].p;
-                    var q = link.endSamples[i].p;
-                    if (i == 0 || RcVecUtils.Dist2D(prev, p) > Settings.AgentRadius)
-                    {
-                        navmeshConfig.AddOffMeshConnection(p.RecastToSystem(), q.RecastToSystem(), Settings.AgentRadius, false);
-                        prev = p;
-                    }
+                    shf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
+                    Gpu.GpuVoxelizer.PopulateHeightfield(shf, gpuData);
+                    if (!gpuData.FiltersApplied)
+                        ApplyHeightfieldFilters(shf);
+                    chf = FastRecast.BuildCompactHeightfieldFromHeightfield(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, shf);
+                }
+                else
+                {
+                    chf = FastRecast.BuildCompactHeightfieldFromGpu(gpuData, _walkableHeightVoxels, _walkableClimbVoxels);
+                }
+
+                surfaceField = Gpu.GpuVoxelizer.BuildSurfaceField(gpuData);
+            }
+            else
+            {
+                gpuData?.Dispose();
+                gpuData = null;
+
+                shf = new RcHeightfield(_tileSizeXVoxels, _tileSizeZVoxels, tileBoundsMin.SystemToRecast(), tileBoundsMax.SystemToRecast(), _cellSize, _cellHeight, _borderSizeVoxels);
+                vox = hasVolume ? new Voxelizer(_voxelizerNumX, _voxelizerNumY, _voxelizerNumZ) : null;
+                var rasterizer = new NavmeshRasterizer(shf, _walkableNormalThreshold, _walkableClimbVoxels, _walkableHeightVoxels, Settings.Filtering.HasFlag(NavmeshSettings.Filter.Interiors), vox, Telemetry);
+                rasterizer.Rasterize(Scene, SceneExtractor.MeshType.FileMesh | SceneExtractor.MeshType.CylinderMesh | SceneExtractor.MeshType.AnalyticShape, true, true);
+                rasterizer.Rasterize(Scene, SceneExtractor.MeshType.Terrain | SceneExtractor.MeshType.AnalyticPlane, false, true);
+                ApplyHeightfieldFilters(shf);
+                chf = FastRecast.BuildCompactHeightfieldFromHeightfield(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, shf);
+            }
+
+            // 4. Erode walkable area by agent radius
+            FastRecast.ErodeWalkableArea(Telemetry, _walkableRadiusVoxels, chf);
+
+            if (Navmesh.Esdf != null && _gpuJumpFlood != null)
+            {
+                output.Esdf2D = _gpuJumpFlood.ComputeTile2D(chf, widthWorld);
+                if (vox != null)
+                {
+                    float voxelSize3D = (BoundsMax.X - BoundsMin.X) / (NumTilesX * _voxelizerNumX);
+                    output.Esdf3D = _gpuJumpFlood.ComputeTile3D(vox, voxelSize3D);
                 }
             }
-        }
 
-        float climbDist = Settings.GenerateEdgeClimbLinks ? Settings.ClimbDownDistance : MathF.Max(Settings.ClimbDownDistance, 0.55f);
-        float minDrop = Settings.GenerateEdgeClimbLinks && Settings.ClimbDownMinHeight > 0f
-            ? Settings.ClimbDownMinHeight
-            : MathF.Max(0.80f, Settings.AgentMaxClimb + 0.25f);
-        float maxDrop = Settings.GenerateEdgeClimbLinks && Settings.ClimbDownMaxHeight > minDrop
-            ? Settings.ClimbDownMaxHeight
-            : 4.50f;
-        // generateLedgeDrops computed above
-        if (generateLedgeDrops)
+            // 5. Build connected regions
+            var resScale = _cellSize < 0.25f ? (0.25f / _cellSize) : 1.0f;
+            var regionMinArea = (int)(Settings.RegionMinSize * Settings.RegionMinSize * resScale * resScale);
+            var regionMergeArea = (int)(Settings.RegionMergeSize * Settings.RegionMergeSize * resScale * resScale);
+            if (Settings.Partitioning == RcPartition.WATERSHED)
+            {
+                FastRecast.BuildDistanceField(Telemetry, chf);
+                FastRecast.BuildRegions(Telemetry, chf, regionMinArea, regionMergeArea);
+            }
+            else if (Settings.Partitioning == RcPartition.MONOTONE)
+            {
+                FastRecast.BuildRegionsMonotone(Telemetry, chf, regionMinArea, regionMergeArea);
+            }
+            else
+            {
+                FastRecast.BuildLayerRegions(Telemetry, chf, regionMinArea);
+            }
+
+            if (chf.dist == null)
+                FastRecast.BuildDistanceField(Telemetry, chf);
+
+            // 6. Build contours
+            var polyMaxEdgeLenVoxels = (int)(Settings.PolyMaxEdgeLen / _cellSize);
+            var cset = RcContours.BuildContours(Telemetry, chf, Settings.PolyMaxSimplificationError, polyMaxEdgeLenVoxels, RcBuildContoursFlags.RC_CONTOUR_TESS_WALL_EDGES);
+
+            // 7. Build polygon mesh + bake terrain metrics
+            var pmesh = RcMeshs.BuildPolyMesh(Telemetry, cset, Settings.PolyMaxVerts);
+            Organic.TerrainMetricsBaker.BakePolygonFlags(chf, pmesh, surfaceField);
+
+            // 8. Build detail mesh
+            var detailSampleDist = Settings.DetailSampleDist < 0.9f ? 0 : MathF.Max(_cellSize < 0.25f ? 1.5f : 0f, _cellSize * Settings.DetailSampleDist);
+            var detailSampleMaxError = _cellHeight * Settings.DetailMaxSampleError;
+            RcPolyMeshDetail? dmesh = RcMeshDetails.BuildPolyMeshDetail(Telemetry, pmesh, chf, detailSampleDist, detailSampleMaxError);
+
+            // 9. Create Detour navmesh data
+            var navmeshConfig = new DtNavMeshCreateParams()
+            {
+                verts = pmesh.verts,
+                vertCount = pmesh.nverts,
+                polys = pmesh.polys,
+                polyFlags = pmesh.flags,
+                polyAreas = pmesh.areas,
+                polyCount = pmesh.npolys,
+                nvp = pmesh.nvp,
+
+                detailMeshes = dmesh?.meshes,
+                detailVerts = dmesh?.verts,
+                detailVertsCount = dmesh?.nverts ?? 0,
+                detailTris = dmesh?.tris,
+                detailTriCount = dmesh?.ntris ?? 0,
+
+                tileX = x,
+                tileZ = z,
+                tileLayer = 0,
+                bmin = pmesh.bmin,
+                bmax = pmesh.bmax,
+
+                walkableHeight = Settings.AgentHeight,
+                walkableRadius = Settings.AgentRadius,
+                walkableClimb = Settings.AgentMaxClimb,
+                cs = _cellSize,
+                ch = _cellHeight,
+
+                buildBvTree = true,
+            };
+            customization.CustomizeSettings(navmeshConfig);
+
+            bool generateLedgeDrops = Settings.GenerateEdgeClimbLinks
+                || (Service.Config.EnableOrganicMovement && Service.Config.EnableLedgeDropLinks);
+            var builderResult = keepIntermediates
+                ? new RcBuilderResult(x, z, shf, chf, cset, pmesh, dmesh, Telemetry)
+                : null;
+
+            if (generateLedgeDrops || Settings.GenerateEdgeJumpLinks)
+            {
+                var bl = gpuData != null
+                    ? new FastJumpLinkBuilder(gpuData, pmesh, dmesh)
+                    : new FastJumpLinkBuilder(shf!, pmesh, dmesh);
+                var offMeshConns = new List<(Vector3 A, Vector3 B, float Radius, bool Bidir, int UserId)>(32);
+
+                float climbDist = Settings.GenerateEdgeClimbLinks ? Settings.ClimbDownDistance : MathF.Max(Settings.ClimbDownDistance, 0.55f);
+                float minDrop = Settings.GenerateEdgeClimbLinks && Settings.ClimbDownMinHeight > 0f
+                    ? Settings.ClimbDownMinHeight
+                    : MathF.Max(0.80f, Settings.AgentMaxClimb + 0.25f);
+                float maxDrop = Settings.GenerateEdgeClimbLinks && Settings.ClimbDownMaxHeight > minDrop
+                    ? Settings.ClimbDownMaxHeight
+                    : 4.50f;
+
+                if (generateLedgeDrops)
+                {
+                    var cfg = new JumpLinkBuilderConfig(
+                        _cellSize,
+                        _cellHeight,
+                        Settings.AgentRadius,
+                        Settings.AgentHeight,
+                        Settings.AgentMaxClimb,
+                        Settings.GroundTolerance,
+                        -Settings.AgentRadius * 0.2f,
+                        _cellSize + 2 * Settings.AgentRadius + climbDist,
+                        -maxDrop,
+                        -minDrop,
+                        0
+                    );
+                    bl.BuildConnections(cfg, JumpLinkType.EDGE_CLIMB_DOWN, Settings.AgentRadius, offMeshConns);
+                }
+
+                if (Settings.GenerateEdgeJumpLinks)
+                {
+                    var cfg = new JumpLinkBuilderConfig(
+                        _cellSize,
+                        _cellHeight,
+                        Settings.AgentRadius,
+                        Settings.AgentHeight,
+                        Settings.AgentMaxClimb,
+                        Settings.GroundTolerance,
+                        -Settings.AgentRadius * 0.2f,
+                        Settings.EdgeJumpEndDistance,
+                        -Settings.EdgeJumpMaxDrop,
+                        -Settings.EdgeJumpMinDrop,
+                        Settings.EdgeJumpHeight
+                    );
+                    bl.BuildConnections(cfg, JumpLinkType.EDGE_JUMP, Settings.AgentRadius, offMeshConns);
+                }
+
+                if (offMeshConns.Count > 0)
+                    navmeshConfig.AddOffMeshConnections(CollectionsMarshal.AsSpan(offMeshConns));
+            }
+
+            output.MeshData = DtNavMeshBuilder.CreateNavMeshData(navmeshConfig);
+            output.RawVolume = vox;
+            output.RcResult = builderResult;
+            Service.Log?.Debug($"built navmesh tile {x}x{z} in {timer.Value().TotalMilliseconds}ms");
+        }
+        finally
         {
-            var cfg = new JumpLinkBuilderConfig(
-                _cellSize,
-                _cellHeight,
-                Settings.AgentRadius,
-                Settings.AgentHeight,
-                Settings.AgentMaxClimb,
-                Settings.GroundTolerance,
-                -Settings.AgentRadius * 0.2f,
-                _cellSize + 2 * Settings.AgentRadius + climbDist,
-                -maxDrop,
-                -minDrop,
-                0
-            );
-            addConnections(bl!.Build(cfg, JumpLinkType.EDGE_CLIMB_DOWN));
+            gpuData?.Dispose();
         }
-
-        if (Settings.GenerateEdgeJumpLinks)
-        {
-            var cfg = new JumpLinkBuilderConfig(
-                _cellSize,
-                _cellHeight,
-                Settings.AgentRadius,
-                Settings.AgentHeight,
-                Settings.AgentMaxClimb,
-                Settings.GroundTolerance,
-                -Settings.AgentRadius * 0.2f,
-                Settings.EdgeJumpEndDistance,
-                -Settings.EdgeJumpMaxDrop,
-                -Settings.EdgeJumpMinDrop,
-                Settings.EdgeJumpHeight
-            );
-            addConnections(bl!.Build(cfg, JumpLinkType.EDGE_JUMP));
-        }
-
-        var navmeshData = DtNavMeshBuilder.CreateNavMeshData(navmeshConfig);
-
-        Service.Log.Debug($"built navmesh tile {x}x{z} in {timer.Value().TotalMilliseconds}ms");
-        return (navmeshData, vox, keepIntermediates ? builderResult : null);
     }
 
-    private bool SceneHasOverlap(Vector3 bmin, Vector3 bmax)
+    private void ApplyHeightfieldFilters(RcHeightfield shf)
     {
-        foreach (var mesh in Scene.Meshes.Values)
-        {
-            if (mesh.Parts.Count == 0)
-                continue;
-            foreach (var inst in mesh.Instances)
-            {
-                if (inst.WorldBounds.Max.X > bmin.X && inst.WorldBounds.Min.X < bmax.X &&
-                    inst.WorldBounds.Max.Z > bmin.Z && inst.WorldBounds.Min.Z < bmax.Z)
-                    return true;
-            }
-        }
-        return false;
+        if (Settings.Filtering.HasFlag(NavmeshSettings.Filter.LowHangingObstacles))
+            RcFilters.FilterLowHangingWalkableObstacles(Telemetry, _walkableClimbVoxels, shf);
+        if (Settings.Filtering.HasFlag(NavmeshSettings.Filter.LedgeSpans))
+            RcFilters.FilterLedgeSpans(Telemetry, _walkableHeightVoxels, _walkableClimbVoxels, shf);
+        if (Settings.Filtering.HasFlag(NavmeshSettings.Filter.WalkableLowHeightSpans))
+            RcFilters.FilterWalkableLowHeightSpans(Telemetry, _walkableHeightVoxels, shf);
     }
 }

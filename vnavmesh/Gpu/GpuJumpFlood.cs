@@ -2,14 +2,16 @@ using DotRecast.Recast;
 using Navmesh.NavVolume;
 using SharpDX.Direct3D11;
 using System;
+using System.Buffers;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Buffer = SharpDX.Direct3D11.Buffer;
 
 namespace Navmesh.Gpu;
 
 /// <summary>
-/// GPU Jump Flooding Algorithm (JFA+1) solver for per-tile 2D walkable-boundary ESDF
-/// and 3D flight-volume ESDF, with exact O(N) Felzenszwalb-Huttenlocher CPU fallback.
+/// Lock-free exact O(N) Felzenszwalb-Huttenlocher EDT solver (with optional lazy GPU JFA+1 path)
+/// for per-tile 2D walkable-boundary ESDF and 3D flight-volume ESDF.
 /// </summary>
 public sealed class GpuJumpFlood : IDisposable
 {
@@ -41,28 +43,31 @@ public sealed class GpuJumpFlood : IDisposable
 
     private readonly GpuComputeDevice? _gpu;
 
-    // 2D GPU resources
-    private readonly ComputeShader? _csInit2D;
-    private readonly ComputeShader? _csStep2D;
-    private readonly ComputeShader? _csFinal2D;
-    private readonly Buffer? _cb2D;
-    private readonly Buffer? _seed2DBuf;
-    private readonly ShaderResourceView? _seed2DSrv;
-    private readonly Buffer? _ping2DBuf;
-    private readonly ShaderResourceView? _ping2DSrv;
-    private readonly UnorderedAccessView? _ping2DUav;
-    private readonly Buffer? _pong2DBuf;
-    private readonly ShaderResourceView? _pong2DSrv;
-    private readonly UnorderedAccessView? _pong2DUav;
-    private readonly Buffer? _out2DBuf;
-    private readonly UnorderedAccessView? _out2DUav;
-    private readonly Buffer? _out2DStaging;
+    // 2D GPU resources (lazily compiled/allocated only if GPU JFA is explicitly requested)
+    private bool _gpu2DInitialized;
+    private ComputeShader? _csInit2D;
+    private ComputeShader? _csStep2D;
+    private ComputeShader? _csFinal2D;
+    private Buffer? _cb2D;
+    private Buffer? _seed2DBuf;
+    private ShaderResourceView? _seed2DSrv;
+    private Buffer? _ping2DBuf;
+    private ShaderResourceView? _ping2DSrv;
+    private UnorderedAccessView? _ping2DUav;
+    private Buffer? _pong2DBuf;
+    private ShaderResourceView? _pong2DSrv;
+    private UnorderedAccessView? _pong2DUav;
+    private Buffer? _out2DBuf;
+    private UnorderedAccessView? _out2DUav;
+    private Buffer? _out2DStaging;
+    private uint[]? _packed2DScratch;
 
-    // 3D GPU resources (lazily sized to tile voxel dimensions)
-    private readonly ComputeShader? _csInit3D;
-    private readonly ComputeShader? _csStep3D;
-    private readonly ComputeShader? _csFinal3D;
-    private readonly Buffer? _cb3D;
+    // 3D GPU resources (lazily compiled/allocated only if GPU JFA is explicitly requested)
+    private bool _gpu3DInitialized;
+    private ComputeShader? _csInit3D;
+    private ComputeShader? _csStep3D;
+    private ComputeShader? _csFinal3D;
+    private Buffer? _cb3D;
     private Buffer? _seed3DBuf;
     private ShaderResourceView? _seed3DSrv;
     private int _seed3DWordCap;
@@ -76,19 +81,20 @@ public sealed class GpuJumpFlood : IDisposable
     private UnorderedAccessView? _out3DUav;
     private Buffer? _out3DStaging;
     private int _voxel3DCap;
-
-    private readonly uint[] _seed2DScratch = new uint[Grid2DRes * Grid2DRes];
-    private readonly uint[] _packed2DScratch = new uint[(Grid2DRes * Grid2DRes) / 4];
-    private uint[] _seed3DWordsScratch = Array.Empty<uint>();
     private uint[] _packed3DScratch = Array.Empty<uint>();
+
     private volatile bool _disposed;
 
     public GpuJumpFlood(GpuComputeDevice? gpu)
     {
         _gpu = gpu;
-        if (gpu == null)
-            return;
+    }
 
+    private void Ensure2DInitializedLocked()
+    {
+        if (_gpu2DInitialized)
+            return;
+        var gpu = _gpu!;
         _csInit2D = gpu.CompileComputeShader(Jfa2DShaderSource, "InitSeed2D");
         _csStep2D = gpu.CompileComputeShader(Jfa2DShaderSource, "StepJfa2D");
         _csFinal2D = gpu.CompileComputeShader(Jfa2DShaderSource, "FinalizeEsdf2D");
@@ -100,14 +106,23 @@ public sealed class GpuJumpFlood : IDisposable
         _pong2DBuf = gpu.CreateRWStructuredBuffer<uint>(num2D, out _pong2DSrv, out _pong2DUav);
         _out2DBuf = gpu.CreateRWStructuredBuffer<uint>(num2D / 4, out _, out _out2DUav);
         _out2DStaging = gpu.CreateStagingBuffer((num2D / 4) * sizeof(uint));
+        _packed2DScratch = new uint[num2D / 4];
+        _gpu2DInitialized = true;
+    }
 
+    private void Ensure3DShadersLocked()
+    {
+        if (_gpu3DInitialized)
+            return;
+        var gpu = _gpu!;
         _csInit3D = gpu.CompileComputeShader(Jfa3DShaderSource, "InitSeed3D");
         _csStep3D = gpu.CompileComputeShader(Jfa3DShaderSource, "StepJfa3D");
         _csFinal3D = gpu.CompileComputeShader(Jfa3DShaderSource, "FinalizeEsdf3D");
         _cb3D = gpu.CreateConstantBuffer<Jfa3DConstants>();
+        _gpu3DInitialized = true;
     }
 
-    public TileEsdf2D? ComputeTile2D(RcCompactHeightfield chf, float tileWidthWorld)
+    public TileEsdf2D? ComputeTile2D(RcCompactHeightfield chf, float tileWidthWorld, bool forceGpu = false)
     {
         if (chf.spanCount <= 0 || chf.width <= 0 || chf.height <= 0)
             return null;
@@ -121,97 +136,104 @@ public sealed class GpuJumpFlood : IDisposable
         bool hasAnyWalkable = false;
         bool hasAnySeed = false;
 
-        uint[] seedMask = new uint[Grid2DRes * Grid2DRes];
-        for (int tz = 0; tz < Grid2DRes; ++tz)
+        int maskLen = Grid2DRes * Grid2DRes;
+        uint[] seedMask = ArrayPool<uint>.Shared.Rent(maskLen);
+        try
         {
-            int gz0 = bs + (tz * innerH) / Grid2DRes;
-            int gz1 = bs + Math.Max((tz * innerH) / Grid2DRes, ((tz + 1) * innerH - 1) / Grid2DRes);
-            gz0 = Math.Clamp(gz0, bs, chf.height - bs - 1);
-            gz1 = Math.Clamp(gz1, gz0, chf.height - bs - 1);
+            Array.Clear(seedMask, 0, maskLen);
 
-            for (int tx = 0; tx < Grid2DRes; ++tx)
+            for (int tz = 0; tz < Grid2DRes; ++tz)
             {
-                int gx0 = bs + (tx * innerW) / Grid2DRes;
-                int gx1 = bs + Math.Max((tx * innerW) / Grid2DRes, ((tx + 1) * innerW - 1) / Grid2DRes);
-                gx0 = Math.Clamp(gx0, bs, chf.width - bs - 1);
-                gx1 = Math.Clamp(gx1, gx0, chf.width - bs - 1);
+                int gz0 = bs + (tz * innerH) / Grid2DRes;
+                int gz1 = bs + Math.Max((tz * innerH) / Grid2DRes, ((tz + 1) * innerH - 1) / Grid2DRes);
+                gz0 = Math.Clamp(gz0, bs, chf.height - bs - 1);
+                gz1 = Math.Clamp(gz1, gz0, chf.height - bs - 1);
 
-                bool isBoundaryOrEmpty = false;
-                for (int gz = gz0; gz <= gz1 && !isBoundaryOrEmpty; ++gz)
+                for (int tx = 0; tx < Grid2DRes; ++tx)
                 {
-                    for (int gx = gx0; gx <= gx1; ++gx)
+                    int gx0 = bs + (tx * innerW) / Grid2DRes;
+                    int gx1 = bs + Math.Max((tx * innerW) / Grid2DRes, ((tx + 1) * innerW - 1) / Grid2DRes);
+                    gx0 = Math.Clamp(gx0, bs, chf.width - bs - 1);
+                    gx1 = Math.Clamp(gx1, gx0, chf.width - bs - 1);
+
+                    bool isBoundaryOrEmpty = false;
+                    for (int gz = gz0; gz <= gz1 && !isBoundaryOrEmpty; ++gz)
                     {
-                        ref RcCompactCell cell = ref chf.cells[gx + gz * chf.width];
-                        bool cellWalkable = false;
-                        for (int i = cell.index, ni = cell.index + cell.count; i < ni; ++i)
+                        for (int gx = gx0; gx <= gx1; ++gx)
                         {
-                            if (chf.areas[i] == RcConstants.RC_NULL_AREA)
-                                continue;
-
-                            cellWalkable = true;
-                            hasAnyWalkable = true;
-                            ref RcCompactSpan s = ref chf.spans[i];
-                            for (int dir = 0; dir < 4; ++dir)
+                            ref RcCompactCell cell = ref chf.cells[gx + gz * chf.width];
+                            bool cellWalkable = false;
+                            for (int i = cell.index, ni = cell.index + cell.count; i < ni; ++i)
                             {
-                                if (RcCommons.GetCon(ref s, dir) == RcConstants.RC_NOT_CONNECTED)
-                                {
-                                    isBoundaryOrEmpty = true;
-                                    break;
-                                }
-                            }
-                            if (isBoundaryOrEmpty)
-                                break;
-                        }
+                                if (chf.areas[i] == RcConstants.RC_NULL_AREA)
+                                    continue;
 
-                        if (!cellWalkable)
-                        {
-                            isBoundaryOrEmpty = true;
-                            break;
+                                cellWalkable = true;
+                                hasAnyWalkable = true;
+                                ref RcCompactSpan s = ref chf.spans[i];
+                                for (int dir = 0; dir < 4; ++dir)
+                                {
+                                    if (RcCommons.GetCon(ref s, dir) == RcConstants.RC_NOT_CONNECTED)
+                                    {
+                                        isBoundaryOrEmpty = true;
+                                        break;
+                                    }
+                                }
+                                if (isBoundaryOrEmpty)
+                                    break;
+                            }
+
+                            if (!cellWalkable)
+                            {
+                                isBoundaryOrEmpty = true;
+                                break;
+                            }
                         }
                     }
-                }
 
-                if (isBoundaryOrEmpty)
-                {
-                    seedMask[tz * Grid2DRes + tx] = 1u;
-                    hasAnySeed = true;
+                    if (isBoundaryOrEmpty)
+                    {
+                        seedMask[tz * Grid2DRes + tx] = 1u;
+                        hasAnySeed = true;
+                    }
                 }
             }
-        }
 
-        if (!hasAnyWalkable)
-            return null;
+            if (!hasAnyWalkable)
+                return null;
 
-        byte[] data = new byte[Grid2DRes * Grid2DRes];
-        if (!hasAnySeed)
-        {
-            Array.Fill(data, (byte)255);
+            byte[] data = new byte[maskLen];
+            if (!hasAnySeed)
+            {
+                Array.Fill(data, (byte)255);
+                return new TileEsdf2D(Grid2DRes, MaxDist2D, data);
+            }
+
+            float texelSize = tileWidthWorld / Grid2DRes;
+            if (forceGpu && _gpu != null && !_disposed)
+            {
+                lock (_gpu.SyncRoot)
+                {
+                    if (!_disposed && !_gpu.IsDisposed)
+                    {
+                        RunGpu2D(seedMask.AsSpan(0, maskLen), texelSize, data);
+                        return new TileEsdf2D(Grid2DRes, MaxDist2D, data);
+                    }
+                }
+            }
+
+            ComputeTile2DCpu(seedMask, Grid2DRes, texelSize, MaxDist2D, data);
             return new TileEsdf2D(Grid2DRes, MaxDist2D, data);
         }
-
-        float texelSize = tileWidthWorld / Grid2DRes;
-        bool ranGpu = false;
-        if (_gpu != null && !_disposed)
+        finally
         {
-            lock (_gpu.SyncRoot)
-            {
-                if (!_disposed && !_gpu.IsDisposed)
-                {
-                    RunGpu2D(seedMask, texelSize, data);
-                    ranGpu = true;
-                }
-            }
+            ArrayPool<uint>.Shared.Return(seedMask);
         }
-        if (!ranGpu)
-        {
-            ComputeTile2DCpu(seedMask, Grid2DRes, texelSize, MaxDist2D, data);
-        }
-
-        return new TileEsdf2D(Grid2DRes, MaxDist2D, data);
     }
 
-    private void RunGpu2D(uint[] seedMask, float texelSize, byte[] outData)
+    private void RunGpu2D(ReadOnlySpan<uint> seedMask, float texelSize, byte[] outData)
     {
+        Ensure2DInitializedLocked();
         var gpu = _gpu!;
         var ctx = gpu.Context;
         ctx.ClearState();
@@ -229,7 +251,6 @@ public sealed class GpuJumpFlood : IDisposable
         int groups = (Grid2DRes + 7) / 8;
         ctx.ComputeShader.SetConstantBuffer(0, _cb2D);
 
-        // Init
         ctx.ComputeShader.Set(_csInit2D);
         ctx.ComputeShader.SetShaderResource(0, _seed2DSrv);
         ctx.ComputeShader.SetUnorderedAccessView(0, _ping2DUav);
@@ -237,16 +258,12 @@ public sealed class GpuJumpFlood : IDisposable
         ctx.ComputeShader.SetUnorderedAccessView(0, null);
         ctx.ComputeShader.SetShaderResource(0, null);
 
-        // JFA+1 passes: 128, 64, 32, 16, 8, 4, 2, 1, 1
         bool pingIsSrc = true;
         ctx.ComputeShader.Set(_csStep2D);
         for (int step = Grid2DRes / 2; step >= 1; step >>= 1)
-        {
             DispatchStep2D(ctx, consts, step, ref pingIsSrc);
-        }
         DispatchStep2D(ctx, consts, 1, ref pingIsSrc);
 
-        // Finalize & pack 4 bytes per uint
         ctx.ComputeShader.Set(_csFinal2D);
         ctx.ComputeShader.SetShaderResource(0, pingIsSrc ? _ping2DSrv : _pong2DSrv);
         ctx.ComputeShader.SetUnorderedAccessView(0, _out2DUav);
@@ -256,7 +273,7 @@ public sealed class GpuJumpFlood : IDisposable
         ctx.ComputeShader.SetShaderResource(0, null);
 
         gpu.Readback(_out2DBuf!, _out2DStaging!, _packed2DScratch.AsSpan());
-        System.Buffer.BlockCopy(_packed2DScratch, 0, outData, 0, outData.Length);
+        System.Buffer.BlockCopy(_packed2DScratch!, 0, outData, 0, outData.Length);
     }
 
     private void DispatchStep2D(DeviceContext ctx, Jfa2DConstants consts, int step, ref bool pingIsSrc)
@@ -272,7 +289,7 @@ public sealed class GpuJumpFlood : IDisposable
         pingIsSrc = !pingIsSrc;
     }
 
-    public TileEsdf3D? ComputeTile3D(Voxelizer vox, float voxelSize)
+    public TileEsdf3D? ComputeTile3D(Voxelizer vox, float voxelSize, bool forceGpu = false)
     {
         int rawNx = vox.NumX;
         int rawNy = vox.NumY;
@@ -280,7 +297,6 @@ public sealed class GpuJumpFlood : IDisposable
         if (rawNx <= 0 || rawNy <= 0 || rawNz <= 0 || rawNx != rawNz)
             return null;
 
-        // Downsample fine flight volumes toward ~1.0 yalm ESDF voxels (cuts RAM and cache size by 8x-64x)
         int stride = 1;
         for (int cand = 4; cand >= 2; cand >>= 1)
         {
@@ -297,18 +313,45 @@ public sealed class GpuJumpFlood : IDisposable
 
         int minSolidY = int.MaxValue;
         int maxSolidY = int.MinValue;
+        bool wordAlignedCols = vox.NumW == 1 && (rawNy & 31) == 0;
+        int wordsPerCol = rawNy >> 5;
 
-        for (int rz = 0; rz < rawNz; ++rz)
+        if (wordAlignedCols)
         {
-            for (int rx = 0; rx < rawNx; ++rx)
+            uint[] words = vox.Words;
+            int totalCols = rawNz * rawNx;
+            int wIdx = 0;
+            for (int col = 0; col < totalCols; ++col)
             {
-                for (int ry = 0; ry < rawNy; ++ry)
+                for (int wy = 0; wy < wordsPerCol; ++wy, ++wIdx)
                 {
-                    if (vox.Get(rx, ry, rz).solid)
+                    uint w = words[wIdx];
+                    if (w == 0u)
+                        continue;
+
+                    int lowY = (wy << 5) + BitOperations.TrailingZeroCount(w);
+                    int highY = (wy << 5) + (31 - BitOperations.LeadingZeroCount(w));
+                    int dyLow = lowY / stride;
+                    int dyHigh = highY / stride;
+                    if (dyLow < minSolidY) minSolidY = dyLow;
+                    if (dyHigh > maxSolidY) maxSolidY = dyHigh;
+                }
+            }
+        }
+        else
+        {
+            for (int rz = 0; rz < rawNz; ++rz)
+            {
+                for (int rx = 0; rx < rawNx; ++rx)
+                {
+                    for (int ry = 0; ry < rawNy; ++ry)
                     {
-                        int dy = ry / stride;
-                        if (dy < minSolidY) minSolidY = dy;
-                        if (dy > maxSolidY) maxSolidY = dy;
+                        if (vox.Get(rx, ry, rz).solid)
+                        {
+                            int dy = ry / stride;
+                            if (dy < minSolidY) minSolidY = dy;
+                            if (dy > maxSolidY) maxSolidY = dy;
+                        }
                     }
                 }
             }
@@ -331,62 +374,140 @@ public sealed class GpuJumpFlood : IDisposable
 
         int totalVoxels = nx * slabY * nx;
         int wordCount = (totalVoxels + 31) / 32;
-        var seedBits = new uint[wordCount];
-
-        for (int z = 0; z < nx; ++z)
+        uint[] seedBits = ArrayPool<uint>.Shared.Rent(wordCount);
+        try
         {
-            for (int x = 0; x < nx; ++x)
+            Array.Clear(seedBits, 0, wordCount);
+
+            if (wordAlignedCols && stride == 1)
             {
-                int baseLinear = (z * nx + x) * slabY;
-                for (int ly = 0; ly < slabY; ++ly)
+                uint[] srcWords = vox.Words;
+                int wyStart = slabMinY >> 5;
+                int wyEnd = Math.Min(wordsPerCol - 1, (slabMinY + slabY - 1) >> 5);
+
+                for (int z = 0; z < nx; ++z)
                 {
-                    int gy = slabMinY + ly;
-                    bool blockSolid = false;
-                    int rx0 = x * stride, rx1 = Math.Min(rawNx, rx0 + stride);
-                    int ry0 = gy * stride, ry1 = Math.Min(rawNy, ry0 + stride);
-                    int rz0 = z * stride, rz1 = Math.Min(rawNz, rz0 + stride);
-
-                    for (int rz = rz0; rz < rz1 && !blockSolid; ++rz)
-                        for (int rx = rx0; rx < rx1 && !blockSolid; ++rx)
-                            for (int ry = ry0; ry < ry1; ++ry)
-                                if (vox.Get(rx, ry, rz).solid)
-                                {
-                                    blockSolid = true;
-                                    break;
-                                }
-
-                    if (blockSolid)
+                    for (int x = 0; x < nx; ++x)
                     {
-                        int vIdx = baseLinear + ly;
-                        seedBits[vIdx >> 5] |= 1u << (vIdx & 31);
+                        int colWordBase = (z * rawNx + x) * wordsPerCol;
+                        int baseLinear = (z * nx + x) * slabY;
+                        for (int wy = wyStart; wy <= wyEnd; ++wy)
+                        {
+                            uint w = srcWords[colWordBase + wy];
+                            while (w != 0u)
+                            {
+                                int bit = BitOperations.TrailingZeroCount(w);
+                                w &= w - 1u;
+                                int ly = ((wy << 5) + bit) - slabMinY;
+                                if ((uint)ly < (uint)slabY)
+                                {
+                                    int vIdx = baseLinear + ly;
+                                    seedBits[vIdx >> 5] |= 1u << (vIdx & 31);
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-
-        byte[] outData = new byte[totalVoxels];
-        bool ranGpu = false;
-        if (_gpu != null && !_disposed)
-        {
-            lock (_gpu.SyncRoot)
+            else if (wordAlignedCols)
             {
-                if (!_disposed && !_gpu.IsDisposed)
+                uint[] srcWords = vox.Words;
+                int wyStart = (slabMinY * stride) >> 5;
+                int wyEnd = Math.Min(wordsPerCol - 1, ((slabMinY + slabY) * stride - 1) >> 5);
+                int shiftStride = BitOperations.Log2((uint)stride);
+
+                for (int z = 0; z < nx; ++z)
                 {
-                    RunGpu3D(seedBits, nx, slabY, dsVoxelSize, outData);
-                    ranGpu = true;
+                    int rz0 = z * stride, rz1 = rz0 + stride;
+                    for (int x = 0; x < nx; ++x)
+                    {
+                        int rx0 = x * stride, rx1 = rx0 + stride;
+                        int baseLinear = (z * nx + x) * slabY;
+                        for (int rz = rz0; rz < rz1; ++rz)
+                        {
+                            for (int rx = rx0; rx < rx1; ++rx)
+                            {
+                                int colWordBase = (rz * rawNx + rx) * wordsPerCol;
+                                for (int wy = wyStart; wy <= wyEnd; ++wy)
+                                {
+                                    uint w = srcWords[colWordBase + wy];
+                                    while (w != 0u)
+                                    {
+                                        int bit = BitOperations.TrailingZeroCount(w);
+                                        w &= w - 1u;
+                                        int gy = ((wy << 5) + bit) >> shiftStride;
+                                        int ly = gy - slabMinY;
+                                        if ((uint)ly < (uint)slabY)
+                                        {
+                                            int vIdx = baseLinear + ly;
+                                            seedBits[vIdx >> 5] |= 1u << (vIdx & 31);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if (!ranGpu)
-        {
-            ComputeTile3DCpu(seedBits, nx, slabY, dsVoxelSize, MaxDist3D, outData);
-        }
+            else
+            {
+                for (int z = 0; z < nx; ++z)
+                {
+                    for (int x = 0; x < nx; ++x)
+                    {
+                        int baseLinear = (z * nx + x) * slabY;
+                        for (int ly = 0; ly < slabY; ++ly)
+                        {
+                            int gy = slabMinY + ly;
+                            bool blockSolid = false;
+                            int rx0 = x * stride, rx1 = Math.Min(rawNx, rx0 + stride);
+                            int ry0 = gy * stride, ry1 = Math.Min(rawNy, ry0 + stride);
+                            int rz0 = z * stride, rz1 = Math.Min(rawNz, rz0 + stride);
 
-        return new TileEsdf3D(nx, slabY, slabMinY, dsVoxelSize, MaxDist3D, outData);
+                            for (int rz = rz0; rz < rz1 && !blockSolid; ++rz)
+                                for (int rx = rx0; rx < rx1 && !blockSolid; ++rx)
+                                    for (int ry = ry0; ry < ry1; ++ry)
+                                        if (vox.Get(rx, ry, rz).solid)
+                                        {
+                                            blockSolid = true;
+                                            break;
+                                        }
+
+                            if (blockSolid)
+                            {
+                                int vIdx = baseLinear + ly;
+                                seedBits[vIdx >> 5] |= 1u << (vIdx & 31);
+                            }
+                        }
+                    }
+                }
+            }
+
+            byte[] outData = new byte[totalVoxels];
+            if (forceGpu && _gpu != null && !_disposed)
+            {
+                lock (_gpu.SyncRoot)
+                {
+                    if (!_disposed && !_gpu.IsDisposed)
+                    {
+                        RunGpu3D(seedBits.AsSpan(0, wordCount), nx, slabY, dsVoxelSize, outData);
+                        return new TileEsdf3D(nx, slabY, slabMinY, dsVoxelSize, MaxDist3D, outData);
+                    }
+                }
+            }
+
+            ComputeTile3DCpu(seedBits, nx, slabY, dsVoxelSize, MaxDist3D, outData);
+            return new TileEsdf3D(nx, slabY, slabMinY, dsVoxelSize, MaxDist3D, outData);
+        }
+        finally
+        {
+            ArrayPool<uint>.Shared.Return(seedBits);
+        }
     }
 
     private void Ensure3DBuffers(int totalVoxels, int wordCount)
     {
+        Ensure3DShadersLocked();
         var gpu = _gpu!;
         if (wordCount > _seed3DWordCap)
         {
@@ -420,7 +541,7 @@ public sealed class GpuJumpFlood : IDisposable
             _packed3DScratch = new uint[(totalVoxels + 3) / 4];
     }
 
-    private void RunGpu3D(uint[] seedBits, int sizeXZ, int sizeY, float voxelSize, byte[] outData)
+    private void RunGpu3D(ReadOnlySpan<uint> seedBits, int sizeXZ, int sizeY, float voxelSize, byte[] outData)
     {
         int totalVoxels = sizeXZ * sizeY * sizeXZ;
         Ensure3DBuffers(totalVoxels, seedBits.Length);
@@ -447,7 +568,6 @@ public sealed class GpuJumpFlood : IDisposable
 
         ctx.ComputeShader.SetConstantBuffer(0, _cb3D);
 
-        // Init
         ctx.ComputeShader.Set(_csInit3D);
         ctx.ComputeShader.SetShaderResource(0, _seed3DSrv);
         ctx.ComputeShader.SetUnorderedAccessView(0, _ping3DUav);
@@ -455,7 +575,6 @@ public sealed class GpuJumpFlood : IDisposable
         ctx.ComputeShader.SetUnorderedAccessView(0, null);
         ctx.ComputeShader.SetShaderResource(0, null);
 
-        // JFA+1 passes
         int maxDim = Math.Max(sizeXZ, sizeY);
         int startStep = 1;
         while (startStep * 2 < maxDim)
@@ -467,7 +586,6 @@ public sealed class GpuJumpFlood : IDisposable
             DispatchStep3D(ctx, consts, gx, gy, gz, step, ref pingIsSrc);
         DispatchStep3D(ctx, consts, gx, gy, gz, 1, ref pingIsSrc);
 
-        // Finalize & pack 4 bytes per uint
         int packedUints = (totalVoxels + 3) / 4;
         ctx.ComputeShader.Set(_csFinal3D);
         ctx.ComputeShader.SetShaderResource(0, pingIsSrc ? _ping3DSrv : _pong3DSrv);
@@ -539,33 +657,78 @@ public sealed class GpuJumpFlood : IDisposable
     private static void ComputeTile2DCpu(uint[] seedMask, int res, float texelSize, float maxDist, byte[] outData)
     {
         const float Inf = 1e20f;
-        float[] grid = new float[res * res];
-        for (int i = 0; i < grid.Length; ++i)
-            grid[i] = seedMask[i] != 0 ? 0f : Inf;
+        int total = res * res;
+        float[] grid = ArrayPool<float>.Shared.Rent(total);
+        float[] f = ArrayPool<float>.Shared.Rent(res);
+        float[] d = ArrayPool<float>.Shared.Rent(res);
+        int[] v = ArrayPool<int>.Shared.Rent(res);
+        float[] z = ArrayPool<float>.Shared.Rent(res + 1);
 
-        float[] f = new float[res];
-        float[] d = new float[res];
-        int[] v = new int[res];
-        float[] z = new float[res + 1];
-
-        for (int row = 0; row < res; ++row)
+        try
         {
-            int off = row * res;
-            grid.AsSpan(off, res).CopyTo(f);
-            Edt1D(f, d, res, v, z);
-            d.AsSpan().CopyTo(grid.AsSpan(off, res));
-        }
-
-        for (int col = 0; col < res; ++col)
-        {
-            for (int row = 0; row < res; ++row)
-                f[row] = grid[row * res + col];
-            Edt1D(f, d, res, v, z);
             for (int row = 0; row < res; ++row)
             {
-                float dist = MathF.Sqrt(MathF.Max(0f, d[row])) * texelSize;
-                outData[row * res + col] = (byte)Math.Clamp((int)MathF.Round(dist / maxDist * 255f), 0, 255);
+                int off = row * res;
+                bool anySeed = false;
+                for (int col = 0; col < res; ++col)
+                {
+                    if (seedMask[off + col] != 0)
+                    {
+                        f[col] = 0f;
+                        anySeed = true;
+                    }
+                    else
+                    {
+                        f[col] = Inf;
+                    }
+                }
+
+                if (!anySeed)
+                {
+                    Array.Fill(grid, Inf, off, res);
+                }
+                else
+                {
+                    Edt1D(f.AsSpan(0, res), d.AsSpan(0, res), res, v.AsSpan(0, res), z.AsSpan(0, res + 1));
+                    d.AsSpan(0, res).CopyTo(grid.AsSpan(off, res));
+                }
             }
+
+            float scale = texelSize / maxDist * 255f;
+            for (int col = 0; col < res; ++col)
+            {
+                bool anyFinite = false;
+                for (int row = 0; row < res; ++row)
+                {
+                    float val = grid[row * res + col];
+                    f[row] = val;
+                    if (val < Inf)
+                        anyFinite = true;
+                }
+
+                if (!anyFinite)
+                {
+                    for (int row = 0; row < res; ++row)
+                        outData[row * res + col] = 255;
+                }
+                else
+                {
+                    Edt1D(f.AsSpan(0, res), d.AsSpan(0, res), res, v.AsSpan(0, res), z.AsSpan(0, res + 1));
+                    for (int row = 0; row < res; ++row)
+                    {
+                        float distNorm = MathF.Sqrt(MathF.Max(0f, d[row])) * scale;
+                        outData[row * res + col] = (byte)Math.Clamp((int)MathF.Round(distNorm), 0, 255);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(z);
+            ArrayPool<int>.Shared.Return(v);
+            ArrayPool<float>.Shared.Return(d);
+            ArrayPool<float>.Shared.Return(f);
+            ArrayPool<float>.Shared.Return(grid);
         }
     }
 
@@ -573,58 +736,112 @@ public sealed class GpuJumpFlood : IDisposable
     {
         const float Inf = 1e20f;
         int total = sizeXZ * sizeY * sizeXZ;
-        float[] grid = new float[total];
-        for (int i = 0; i < total; ++i)
-        {
-            bool solid = (seedBits[i >> 5] & (1u << (i & 31))) != 0;
-            grid[i] = solid ? 0f : Inf;
-        }
-
         int maxN = Math.Max(sizeXZ, sizeY);
-        float[] f = new float[maxN];
-        float[] d = new float[maxN];
-        int[] v = new int[maxN];
-        float[] z = new float[maxN + 1];
 
-        // Pass 1: Y
-        for (int lz = 0; lz < sizeXZ; ++lz)
-        {
-            for (int lx = 0; lx < sizeXZ; ++lx)
-            {
-                int off = (lz * sizeXZ + lx) * sizeY;
-                grid.AsSpan(off, sizeY).CopyTo(f);
-                Edt1D(f, d, sizeY, v, z);
-                d.AsSpan(0, sizeY).CopyTo(grid.AsSpan(off, sizeY));
-            }
-        }
+        float[] grid = ArrayPool<float>.Shared.Rent(total);
+        float[] f = ArrayPool<float>.Shared.Rent(maxN);
+        float[] d = ArrayPool<float>.Shared.Rent(maxN);
+        int[] v = ArrayPool<int>.Shared.Rent(maxN);
+        float[] z = ArrayPool<float>.Shared.Rent(maxN + 1);
 
-        // Pass 2: X
-        for (int lz = 0; lz < sizeXZ; ++lz)
+        try
         {
-            for (int ly = 0; ly < sizeY; ++ly)
+            // Pass 1: Y
+            for (int lz = 0; lz < sizeXZ; ++lz)
             {
                 for (int lx = 0; lx < sizeXZ; ++lx)
-                    f[lx] = grid[(lz * sizeXZ + lx) * sizeY + ly];
-                Edt1D(f, d, sizeXZ, v, z);
-                for (int lx = 0; lx < sizeXZ; ++lx)
-                    grid[(lz * sizeXZ + lx) * sizeY + ly] = d[lx];
-            }
-        }
-
-        // Pass 3: Z
-        for (int lx = 0; lx < sizeXZ; ++lx)
-        {
-            for (int ly = 0; ly < sizeY; ++ly)
-            {
-                for (int lz = 0; lz < sizeXZ; ++lz)
-                    f[lz] = grid[(lz * sizeXZ + lx) * sizeY + ly];
-                Edt1D(f, d, sizeXZ, v, z);
-                for (int lz = 0; lz < sizeXZ; ++lz)
                 {
-                    float dist = MathF.Sqrt(MathF.Max(0f, d[lz])) * voxelSize;
-                    outData[(lz * sizeXZ + lx) * sizeY + ly] = (byte)Math.Clamp((int)MathF.Round(dist / maxDist * 255f), 0, 255);
+                    int off = (lz * sizeXZ + lx) * sizeY;
+                    bool anySeed = false;
+                    for (int ly = 0; ly < sizeY; ++ly)
+                    {
+                        int idx = off + ly;
+                        if ((seedBits[idx >> 5] & (1u << (idx & 31))) != 0u)
+                        {
+                            f[ly] = 0f;
+                            anySeed = true;
+                        }
+                        else
+                        {
+                            f[ly] = Inf;
+                        }
+                    }
+
+                    if (!anySeed)
+                    {
+                        Array.Fill(grid, Inf, off, sizeY);
+                    }
+                    else
+                    {
+                        Edt1D(f.AsSpan(0, sizeY), d.AsSpan(0, sizeY), sizeY, v.AsSpan(0, sizeY), z.AsSpan(0, sizeY + 1));
+                        d.AsSpan(0, sizeY).CopyTo(grid.AsSpan(off, sizeY));
+                    }
                 }
             }
+
+            // Pass 2: X
+            for (int lz = 0; lz < sizeXZ; ++lz)
+            {
+                int zBase = lz * sizeXZ;
+                for (int ly = 0; ly < sizeY; ++ly)
+                {
+                    bool anyFinite = false;
+                    for (int lx = 0; lx < sizeXZ; ++lx)
+                    {
+                        float val = grid[(zBase + lx) * sizeY + ly];
+                        f[lx] = val;
+                        if (val < Inf)
+                            anyFinite = true;
+                    }
+
+                    if (anyFinite)
+                    {
+                        Edt1D(f.AsSpan(0, sizeXZ), d.AsSpan(0, sizeXZ), sizeXZ, v.AsSpan(0, sizeXZ), z.AsSpan(0, sizeXZ + 1));
+                        for (int lx = 0; lx < sizeXZ; ++lx)
+                            grid[(zBase + lx) * sizeY + ly] = d[lx];
+                    }
+                }
+            }
+
+            // Pass 3: Z
+            float scale = voxelSize / maxDist * 255f;
+            for (int lx = 0; lx < sizeXZ; ++lx)
+            {
+                for (int ly = 0; ly < sizeY; ++ly)
+                {
+                    bool anyFinite = false;
+                    for (int lz = 0; lz < sizeXZ; ++lz)
+                    {
+                        float val = grid[(lz * sizeXZ + lx) * sizeY + ly];
+                        f[lz] = val;
+                        if (val < Inf)
+                            anyFinite = true;
+                    }
+
+                    if (!anyFinite)
+                    {
+                        for (int lz = 0; lz < sizeXZ; ++lz)
+                            outData[(lz * sizeXZ + lx) * sizeY + ly] = 255;
+                    }
+                    else
+                    {
+                        Edt1D(f.AsSpan(0, sizeXZ), d.AsSpan(0, sizeXZ), sizeXZ, v.AsSpan(0, sizeXZ), z.AsSpan(0, sizeXZ + 1));
+                        for (int lz = 0; lz < sizeXZ; ++lz)
+                        {
+                            float distNorm = MathF.Sqrt(MathF.Max(0f, d[lz])) * scale;
+                            outData[(lz * sizeXZ + lx) * sizeY + ly] = (byte)Math.Clamp((int)MathF.Round(distNorm), 0, 255);
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(z);
+            ArrayPool<int>.Shared.Return(v);
+            ArrayPool<float>.Shared.Return(d);
+            ArrayPool<float>.Shared.Return(f);
+            ArrayPool<float>.Shared.Return(grid);
         }
     }
 

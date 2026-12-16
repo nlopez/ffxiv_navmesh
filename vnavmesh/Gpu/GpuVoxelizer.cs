@@ -1,12 +1,11 @@
 using DotRecast.Recast;
-using FFXIVClientStructs.FFXIV.Common.Component.BGCollision.Math;
 using Navmesh.NavVolume;
 using SharpDX.Direct3D;
 using SharpDX.Direct3D11;
 using SharpDX.DXGI;
 using SharpDX.Mathematics.Interop;
 using System;
-using System.Collections;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -14,11 +13,88 @@ using Buffer = SharpDX.Direct3D11.Buffer;
 
 namespace Navmesh.Gpu;
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct GpuMergedSpan
+{
+    public int Smin;
+    public int Smax;
+    public uint Area;
+    public uint PackedNormalAndVar;
+    public float PreciseMaxY;
+}
+
+internal sealed class GpuTileData : IDisposable
+{
+    public int Width { get; }
+    public int Height { get; }
+    public int BorderSize { get; }
+    public int MaxY { get; }
+    public Vector3 BMin { get; }
+    public Vector3 BMax { get; }
+    public float CellSize { get; }
+    public float CellHeight { get; }
+    public uint[] CellRanges { get; }
+    public GpuMergedSpan[] MergedSpans { get; }
+    public int MergedSpanCount { get; }
+    public uint[]? VoxelWords { get; set; }
+    public bool FiltersApplied { get; }
+
+    private bool _returnRanges;
+    private bool _returnSpans;
+
+    public GpuTileData(
+        int width,
+        int height,
+        int borderSize,
+        int maxY,
+        Vector3 bmin,
+        Vector3 bmax,
+        float cellSize,
+        float cellHeight,
+        uint[] cellRanges,
+        bool returnRanges,
+        GpuMergedSpan[] mergedSpans,
+        int mergedSpanCount,
+        bool returnSpans,
+        uint[]? voxelWords,
+        bool filtersApplied)
+    {
+        Width = width;
+        Height = height;
+        BorderSize = borderSize;
+        MaxY = maxY;
+        BMin = bmin;
+        BMax = bmax;
+        CellSize = cellSize;
+        CellHeight = cellHeight;
+        CellRanges = cellRanges;
+        _returnRanges = returnRanges;
+        MergedSpans = mergedSpans;
+        MergedSpanCount = mergedSpanCount;
+        _returnSpans = returnSpans;
+        VoxelWords = voxelWords;
+        FiltersApplied = filtersApplied;
+    }
+
+    public void Dispose()
+    {
+        if (_returnRanges)
+        {
+            _returnRanges = false;
+            ArrayPool<uint>.Shared.Return(CellRanges);
+        }
+        if (_returnSpans)
+        {
+            _returnSpans = false;
+            ArrayPool<GpuMergedSpan>.Shared.Return(MergedSpans);
+        }
+    }
+}
+
 /// <summary>
-/// Orthographic D3D11 GPU voxelizer + compute-shader span merger.
+/// Orthographic D3D11 GPU voxelizer + compute-shader span merger and heightfield filterer.
 /// Rasterizes BGCollision triangles into a per-pixel linked list (PPLL) at sub-millisecond speed,
-/// merges spans on the GPU, populates RcHeightfield + Voxelizer, and preserves surface normals
-/// and exact top heights in GpuSurfaceField.
+/// merges and filters spans on the GPU, and exports flat span arrays + surface semantics.
 /// </summary>
 public sealed class GpuVoxelizer : IDisposable
 {
@@ -50,6 +126,10 @@ public sealed class GpuVoxelizer : IDisposable
         public uint VoxNumY;
         public uint VoxNumZ;
         public uint FillInteriors;
+        public uint FilterFlags;
+        public uint WalkableHeight;
+        public uint Pad0;
+        public uint Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -82,18 +162,9 @@ public sealed class GpuVoxelizer : IDisposable
         public uint PreciseYBits;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct GpuMergedSpan
-    {
-        public int Smin;
-        public int Smax;
-        public uint Area;
-        public uint PackedNormalAndVar;
-        public float PreciseMaxY;
-    }
-
-    private readonly record struct PartEntry(int FirstVertex, int FirstIndex, int IndexCount, int PrimFlagsOffset);
-    private sealed record MeshBatch(SceneExtractor.Mesh Mesh, List<PartEntry> Parts);
+    private sealed record MeshBatch(SceneExtractor.Mesh Mesh, int FirstVertex, int FirstIndex, int IndexCount, int PrimFlagsOffset);
+    private sealed record TileDrawEntry(int BatchIndex, int FirstInst, int InstCount);
+    private sealed record TileBucket(List<TileDrawEntry> Draws, InstanceData[] Instances);
 
     private readonly GpuComputeDevice _gpu;
     private readonly int _width;
@@ -102,6 +173,9 @@ public sealed class GpuVoxelizer : IDisposable
     private readonly int _voxNumY;
     private readonly int _voxNumZ;
     private readonly bool _hasVolume;
+    private readonly int _numTilesX;
+    private readonly int _numTilesZ;
+    private readonly TileBucket?[]? _tileBuckets;
 
     private readonly List<MeshBatch> _batches = new();
     private readonly Buffer _vertexBuffer;
@@ -116,6 +190,7 @@ public sealed class GpuVoxelizer : IDisposable
     private readonly GeometryShader _gs;
     private readonly PixelShader _ps;
     private readonly ComputeShader _csMerge;
+    private readonly ComputeShader _csFilterLedges;
     private readonly InputLayout _inputLayout;
     private readonly RasterizerState _rasterState;
     private readonly DepthStencilState _depthState;
@@ -137,10 +212,12 @@ public sealed class GpuVoxelizer : IDisposable
     private int _nodeCapacity;
 
     private readonly Buffer _counterBuffer;
+    private readonly ShaderResourceView _counterSrv;
     private readonly UnorderedAccessView _counterUav;
     private readonly Buffer _counterStaging;
 
     private readonly Buffer _cellRangeBuffer;
+    private readonly ShaderResourceView _cellRangeSrv;
     private readonly UnorderedAccessView _cellRangeUav;
     private readonly Buffer _cellRangeStaging;
 
@@ -156,9 +233,6 @@ public sealed class GpuVoxelizer : IDisposable
 
     // CPU-side scratch reused under _gpu.SyncRoot
     private InstanceData[] _instanceScratch = new InstanceData[1024];
-    private readonly uint[] _cellRangeScratch;
-    private GpuMergedSpan[] _mergedSpanScratch = new GpuMergedSpan[262144];
-    private int[]? _voxelWordsScratch;
     private volatile bool _disposed;
 
     public GpuVoxelizer(
@@ -169,8 +243,15 @@ public sealed class GpuVoxelizer : IDisposable
         int voxNumX,
         int voxNumY,
         int voxNumZ,
-        bool hasVolume)
-        : this(gpu, scene.Meshes, tileWidthCells, tileHeightCells, voxNumX, voxNumY, voxNumZ, hasVolume)
+        bool hasVolume,
+        Vector3? gridBoundsMin = null,
+        float tileWidthWorld = 0f,
+        float tileHeightWorld = 0f,
+        int numTilesX = 0,
+        int numTilesZ = 0,
+        float borderSizeWorld = 0f)
+        : this(gpu, scene.Meshes, tileWidthCells, tileHeightCells, voxNumX, voxNumY, voxNumZ, hasVolume,
+            gridBoundsMin, tileWidthWorld, tileHeightWorld, numTilesX, numTilesZ, borderSizeWorld)
     {
     }
 
@@ -182,7 +263,13 @@ public sealed class GpuVoxelizer : IDisposable
         int voxNumX,
         int voxNumY,
         int voxNumZ,
-        bool hasVolume)
+        bool hasVolume,
+        Vector3? gridBoundsMin = null,
+        float tileWidthWorld = 0f,
+        float tileHeightWorld = 0f,
+        int numTilesX = 0,
+        int numTilesZ = 0,
+        float borderSizeWorld = 0f)
     {
         _gpu = gpu;
         _width = tileWidthCells;
@@ -191,6 +278,8 @@ public sealed class GpuVoxelizer : IDisposable
         _voxNumY = voxNumY;
         _voxNumZ = voxNumZ;
         _hasVolume = hasVolume;
+        _numTilesX = numTilesX;
+        _numTilesZ = numTilesZ;
 
         var allVerts = new List<Vector3>(65536);
         var allIndices = new List<uint>(131072);
@@ -201,30 +290,105 @@ public sealed class GpuVoxelizer : IDisposable
             if (mesh.Instances.Count == 0 || mesh.Parts.Count == 0)
                 continue;
 
-            var parts = new List<PartEntry>(mesh.Parts.Count);
+            int meshFirstVert = allVerts.Count;
+            int meshFirstIdx = allIndices.Count;
+            int meshPrimFlagsOffset = allPrimFlags.Count;
+
             foreach (var part in mesh.Parts)
             {
                 if (part.Vertices.Count == 0 || part.Primitives.Count == 0)
                     continue;
 
-                int firstVert = allVerts.Count;
+                uint localVertOffset = (uint)(allVerts.Count - meshFirstVert);
                 allVerts.AddRange(part.Vertices);
 
-                int firstIdx = allIndices.Count;
-                int primFlagsOffset = allPrimFlags.Count;
                 foreach (var p in part.Primitives)
                 {
-                    allIndices.Add((uint)p.V1);
-                    allIndices.Add((uint)p.V2);
-                    allIndices.Add((uint)p.V3);
+                    allIndices.Add((uint)p.V1 + localVertOffset);
+                    allIndices.Add((uint)p.V2 + localVertOffset);
+                    allIndices.Add((uint)p.V3 + localVertOffset);
                     allPrimFlags.Add((uint)p.Flags);
                 }
-
-                parts.Add(new PartEntry(firstVert, firstIdx, part.Primitives.Count * 3, primFlagsOffset));
             }
 
-            if (parts.Count > 0)
-                _batches.Add(new MeshBatch(mesh, parts));
+            int meshIdxCount = allIndices.Count - meshFirstIdx;
+            if (meshIdxCount > 0)
+                _batches.Add(new MeshBatch(mesh, meshFirstVert, meshFirstIdx, meshIdxCount, meshPrimFlagsOffset));
+        }
+
+        if (gridBoundsMin is { } bminGrid && numTilesX > 0 && numTilesZ > 0 && tileWidthWorld > 0f && tileHeightWorld > 0f)
+        {
+            int totalTiles = numTilesX * numTilesZ;
+            var perTileBatchLists = new List<TileDrawEntry>[totalTiles];
+            var perTileInstLists = new List<InstanceData>[totalTiles];
+
+            for (int bIdx = 0; bIdx < _batches.Count; ++bIdx)
+            {
+                var insts = _batches[bIdx].Mesh.Instances;
+                for (int i = 0; i < insts.Count; ++i)
+                {
+                    var inst = insts[i];
+                    var wbMin = inst.WorldBounds.Min;
+                    var wbMax = inst.WorldBounds.Max;
+
+                    int tx0 = Math.Max(0, (int)MathF.Floor((wbMin.X - borderSizeWorld - bminGrid.X) / tileWidthWorld));
+                    int tx1 = Math.Min(numTilesX - 1, (int)MathF.Floor((wbMax.X + borderSizeWorld - bminGrid.X) / tileWidthWorld));
+                    int tz0 = Math.Max(0, (int)MathF.Floor((wbMin.Z - borderSizeWorld - bminGrid.Z) / tileHeightWorld));
+                    int tz1 = Math.Min(numTilesZ - 1, (int)MathF.Floor((wbMax.Z + borderSizeWorld - bminGrid.Z) / tileHeightWorld));
+                    if (tx0 > tx1 || tz0 > tz1)
+                        continue;
+
+                    var w = inst.WorldTransform;
+                    var instData = new InstanceData
+                    {
+                        WorldColX = new(w.M11, w.M21, w.M31, w.M41),
+                        WorldColY = new(w.M12, w.M22, w.M32, w.M42),
+                        WorldColZ = new(w.M13, w.M23, w.M33, w.M43),
+                        ForceSetFlags = (uint)inst.ForceSetPrimFlags,
+                        ForceClearFlags = (uint)inst.ForceClearPrimFlags,
+                    };
+
+                    for (int tz = tz0; tz <= tz1; ++tz)
+                    {
+                        float tileMinZ = bminGrid.Z + tz * tileHeightWorld - borderSizeWorld;
+                        float tileMaxZ = tileMinZ + tileHeightWorld + 2f * borderSizeWorld;
+                        if (wbMax.Z <= tileMinZ || wbMin.Z >= tileMaxZ)
+                            continue;
+
+                        for (int tx = tx0; tx <= tx1; ++tx)
+                        {
+                            float tileMinX = bminGrid.X + tx * tileWidthWorld - borderSizeWorld;
+                            float tileMaxX = tileMinX + tileWidthWorld + 2f * borderSizeWorld;
+                            if (wbMax.X <= tileMinX || wbMin.X >= tileMaxX)
+                                continue;
+
+                            int tIdx = tz * numTilesX + tx;
+                            var instList = perTileInstLists[tIdx] ??= new List<InstanceData>(32);
+                            var drawList = perTileBatchLists[tIdx] ??= new List<TileDrawEntry>(16);
+
+                            int instOffset = instList.Count;
+                            instList.Add(instData);
+
+                            if (drawList.Count > 0 && drawList[^1].BatchIndex == bIdx)
+                            {
+                                var last = drawList[^1];
+                                drawList[^1] = last with { InstCount = last.InstCount + 1 };
+                            }
+                            else
+                            {
+                                drawList.Add(new TileDrawEntry(bIdx, instOffset, 1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            _tileBuckets = new TileBucket?[totalTiles];
+            for (int t = 0; t < totalTiles; ++t)
+            {
+                if (perTileInstLists[t] is { Count: > 0 } instList && perTileBatchLists[t] is { Count: > 0 } drawList)
+                    _tileBuckets[t] = new TileBucket(drawList, instList.ToArray());
+            }
         }
 
         if (allVerts.Count == 0)
@@ -269,6 +433,7 @@ public sealed class GpuVoxelizer : IDisposable
         _gs = gpu.CompileGeometryShader(RasterShaderSource, "gs");
         _ps = gpu.CompilePixelShader(RasterShaderSource, "ps");
         _csMerge = gpu.CompileComputeShader(MergeShaderSource, "cs");
+        _csFilterLedges = gpu.CompileComputeShader(FilterLedgesShaderSource, "csFilterLedges");
 
         _inputLayout = new InputLayout(gpu.Device, vsBytes,
         [
@@ -311,17 +476,16 @@ public sealed class GpuVoxelizer : IDisposable
         _dummyRtv = new RenderTargetView(gpu.Device, _dummyTex);
 
         int numCells = _width * _height;
-        _cellRangeScratch = new uint[numCells];
 
         _headBuffer = gpu.CreateTypedUIntBuffer(numCells, out _headSrv, out _headUav);
 
         _nodeCapacity = InitialNodeCapacity;
         _nodeBuffer = gpu.CreateRWStructuredBuffer<GpuFragmentNode>(_nodeCapacity, out _nodeSrv, out _nodeUav);
 
-        _counterBuffer = gpu.CreateTypedUIntBuffer(4, out _, out _counterUav);
+        _counterBuffer = gpu.CreateTypedUIntBuffer(4, out _counterSrv, out _counterUav);
         _counterStaging = gpu.CreateStagingBuffer(4 * sizeof(uint));
 
-        _cellRangeBuffer = gpu.CreateTypedUIntBuffer(numCells, out _, out _cellRangeUav);
+        _cellRangeBuffer = gpu.CreateTypedUIntBuffer(numCells, out _cellRangeSrv, out _cellRangeUav);
         _cellRangeStaging = gpu.CreateStagingBuffer(numCells * sizeof(uint));
 
         _mergedCapacity = InitialMergedCapacity;
@@ -334,7 +498,6 @@ public sealed class GpuVoxelizer : IDisposable
             _voxelWordCount = (totalVoxels + 31) / 32;
             _voxelBitsBuffer = gpu.CreateTypedUIntBuffer(_voxelWordCount, out _, out _voxelBitsUav);
             _voxelBitsStaging = gpu.CreateStagingBuffer(_voxelWordCount * sizeof(uint));
-            _voxelWordsScratch = new int[_voxelWordCount];
         }
     }
 
@@ -373,67 +536,185 @@ public sealed class GpuVoxelizer : IDisposable
         out GpuSurfaceField? surfaceField)
     {
         surfaceField = null;
+        var bmin = shf.bmin.RecastToSystem();
+        var bmax = shf.bmax.RecastToSystem();
+        var filtering = fillInteriors ? NavmeshSettings.Filter.Interiors : NavmeshSettings.Filter.None;
+
+        if (!RasterizeTileRaw(-1, -1, bmin, bmax, shf.cs, shf.ch, shf.borderSize, walkableNormalThreshold,
+            walkableClimbVoxels, minSpanGap, filtering, vox != null, out var data) || data == null)
+        {
+            return false;
+        }
+
+        using (data)
+        {
+            PopulateHeightfield(shf, data);
+            if (vox != null && data.VoxelWords != null)
+                vox.Words = data.VoxelWords;
+            surfaceField = BuildSurfaceField(data);
+            return true;
+        }
+    }
+
+    internal bool RasterizeTileRaw(
+        int tileX,
+        int tileZ,
+        Vector3 bmin,
+        Vector3 bmax,
+        float cellSize,
+        float cellHeight,
+        int borderSize,
+        float walkableNormalThreshold,
+        int walkableClimbVoxels,
+        int walkableHeightVoxels,
+        NavmeshSettings.Filter filtering,
+        bool buildVolume,
+        out GpuTileData? tileData)
+    {
+        tileData = null;
         if (_disposed)
             return false;
+
+        int maxY = (int)((bmax.Y - bmin.Y) / cellHeight);
+        bool fillInteriors = filtering.HasFlag(NavmeshSettings.Filter.Interiors);
 
         lock (_gpu.SyncRoot)
         {
             if (_disposed || _gpu.IsDisposed)
                 return false;
-            return RasterizeTileLocked(shf, walkableNormalThreshold, walkableClimbVoxels, minSpanGap, fillInteriors, vox, out surfaceField);
+
+            return RasterizeTileLocked(
+                tileX, tileZ, bmin, bmax, cellSize, cellHeight, maxY, borderSize,
+                walkableNormalThreshold, walkableClimbVoxels, walkableHeightVoxels,
+                filtering, fillInteriors, buildVolume, out tileData);
         }
     }
 
+    internal static void PopulateHeightfield(RcHeightfield shf, GpuTileData data)
+    {
+        int numCells = data.Width * data.Height;
+        for (int cellIdx = 0; cellIdx < numCells; ++cellIdx)
+        {
+            uint packed = data.CellRanges[cellIdx];
+            int count = (int)(packed & 0xFFu);
+            if (count == 0)
+                continue;
+
+            int offset = (int)(packed >> 8);
+            uint prevSpan = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                ref readonly var ms = ref data.MergedSpans[offset + i];
+                uint spanIdx = shf.spanPool.Alloc();
+                shf.Span(spanIdx) = new RcSpan
+                {
+                    smin = ms.Smin,
+                    smax = ms.Smax,
+                    area = (int)ms.Area,
+                    next = 0,
+                };
+
+                if (prevSpan == 0)
+                    shf.spans[cellIdx] = spanIdx;
+                else
+                    shf.Span(prevSpan).next = spanIdx;
+                prevSpan = spanIdx;
+            }
+        }
+    }
+
+    internal static GpuSurfaceField BuildSurfaceField(GpuTileData data)
+    {
+        int numCells = data.Width * data.Height;
+        var cellRangesCopy = new uint[numCells];
+        Array.Copy(data.CellRanges, cellRangesCopy, numCells);
+
+        int totalMerged = data.MergedSpanCount;
+        var semantics = totalMerged > 0
+            ? new GpuSurfaceField.SpanSemantics[totalMerged]
+            : [];
+
+        for (int i = 0; i < totalMerged; ++i)
+            semantics[i] = UnpackSemantics(in data.MergedSpans[i]);
+
+        return new GpuSurfaceField(data.Width, data.Height, data.CellSize, data.CellHeight, data.BMin.Y, cellRangesCopy, semantics);
+    }
+
     private unsafe bool RasterizeTileLocked(
-        RcHeightfield shf,
+        int tileX,
+        int tileZ,
+        Vector3 bmin,
+        Vector3 bmax,
+        float cellSize,
+        float cellHeight,
+        int maxY,
+        int borderSize,
         float walkableNormalThreshold,
         int walkableClimbVoxels,
-        int minSpanGap,
+        int walkableHeightVoxels,
+        NavmeshSettings.Filter filtering,
         bool fillInteriors,
-        Voxelizer? vox,
-        out GpuSurfaceField? surfaceField)
+        bool buildVolume,
+        out GpuTileData? tileData)
     {
-        surfaceField = null;
+        tileData = null;
 
-        var bmin = shf.bmin.RecastToSystem();
-        var bmax = shf.bmax.RecastToSystem();
-        int maxY = (int)((bmax.Y - bmin.Y) / shf.ch);
-
-        // Gather overlapping instances per batch
-        var visibleBatches = new List<(MeshBatch Batch, int FirstInst, int InstCount)>();
+        List<TileDrawEntry>? visibleDraws = null;
+        InstanceData[]? uploadSrcArray = null;
         int totalVisibleInsts = 0;
 
-        foreach (var batch in _batches)
+        if (_tileBuckets != null && (uint)tileX < (uint)_numTilesX && (uint)tileZ < (uint)_numTilesZ)
         {
-            int firstInst = totalVisibleInsts;
-            foreach (var inst in batch.Mesh.Instances)
+            var bucket = _tileBuckets[tileZ * _numTilesX + tileX];
+            if (bucket != null)
             {
-                if (inst.WorldBounds.Max.X <= bmin.X || inst.WorldBounds.Max.Z <= bmin.Z ||
-                    inst.WorldBounds.Min.X >= bmax.X || inst.WorldBounds.Min.Z >= bmax.Z)
-                    continue;
-
-                if (totalVisibleInsts >= _instanceScratch.Length)
-                    Array.Resize(ref _instanceScratch, _instanceScratch.Length * 2);
-
-                var w = inst.WorldTransform;
-                _instanceScratch[totalVisibleInsts++] = new InstanceData
-                {
-                    WorldColX = new(w.M11, w.M21, w.M31, w.M41),
-                    WorldColY = new(w.M12, w.M22, w.M32, w.M42),
-                    WorldColZ = new(w.M13, w.M23, w.M33, w.M43),
-                    ForceSetFlags = (uint)inst.ForceSetPrimFlags,
-                    ForceClearFlags = (uint)inst.ForceClearPrimFlags,
-                };
+                visibleDraws = bucket.Draws;
+                uploadSrcArray = bucket.Instances;
+                totalVisibleInsts = bucket.Instances.Length;
             }
+        }
+        else
+        {
+            visibleDraws = new List<TileDrawEntry>(64);
+            for (int bIdx = 0; bIdx < _batches.Count; ++bIdx)
+            {
+                var batch = _batches[bIdx];
+                int firstInst = totalVisibleInsts;
+                foreach (var inst in batch.Mesh.Instances)
+                {
+                    if (inst.WorldBounds.Max.X <= bmin.X || inst.WorldBounds.Max.Z <= bmin.Z ||
+                        inst.WorldBounds.Min.X >= bmax.X || inst.WorldBounds.Min.Z >= bmax.Z)
+                        continue;
 
-            int instCount = totalVisibleInsts - firstInst;
-            if (instCount > 0)
-                visibleBatches.Add((batch, firstInst, instCount));
+                    if (totalVisibleInsts >= _instanceScratch.Length)
+                        Array.Resize(ref _instanceScratch, _instanceScratch.Length * 2);
+
+                    var w = inst.WorldTransform;
+                    _instanceScratch[totalVisibleInsts++] = new InstanceData
+                    {
+                        WorldColX = new(w.M11, w.M21, w.M31, w.M41),
+                        WorldColY = new(w.M12, w.M22, w.M32, w.M42),
+                        WorldColZ = new(w.M13, w.M23, w.M33, w.M43),
+                        ForceSetFlags = (uint)inst.ForceSetPrimFlags,
+                        ForceClearFlags = (uint)inst.ForceClearPrimFlags,
+                    };
+                }
+
+                int instCount = totalVisibleInsts - firstInst;
+                if (instCount > 0)
+                    visibleDraws.Add(new TileDrawEntry(bIdx, firstInst, instCount));
+            }
+            uploadSrcArray = _instanceScratch;
         }
 
-        if (totalVisibleInsts == 0)
+        int numCells = _width * _height;
+        if (totalVisibleInsts == 0 || visibleDraws == null || uploadSrcArray == null)
         {
-            surfaceField = new GpuSurfaceField(_width, _height, shf.cs, shf.ch, bmin.Y, new uint[_width * _height], []);
+            var emptyRanges = ArrayPool<uint>.Shared.Rent(numCells);
+            Array.Clear(emptyRanges, 0, numCells);
+            tileData = new GpuTileData(
+                _width, _height, borderSize, maxY, bmin, bmax, cellSize, cellHeight,
+                emptyRanges, true, [], 0, false, null, true);
             return true;
         }
 
@@ -447,7 +728,7 @@ public sealed class GpuVoxelizer : IDisposable
         var mapBox = _gpu.Context.MapSubresource(_instanceBuffer, 0, MapMode.WriteDiscard, SharpDX.Direct3D11.MapFlags.None);
         try
         {
-            fixed (InstanceData* src = _instanceScratch)
+            fixed (InstanceData* src = uploadSrcArray)
                 System.Buffer.MemoryCopy(src, (void*)mapBox.DataPointer, _instanceCapacity * sizeof(InstanceData), totalVisibleInsts * sizeof(InstanceData));
         }
         finally
@@ -455,6 +736,10 @@ public sealed class GpuVoxelizer : IDisposable
             _gpu.Context.UnmapSubresource(_instanceBuffer, 0);
         }
 
+        bool needVolume = _hasVolume && buildVolume && _voxelBitsUav != null && _voxelBitsBuffer != null && _voxelBitsStaging != null;
+        uint filterBits = (uint)(filtering & (NavmeshSettings.Filter.LowHangingObstacles | NavmeshSettings.Filter.LedgeSpans | NavmeshSettings.Filter.WalkableLowHeightSpans));
+
+        Span<uint> counters = stackalloc uint[4];
         for (int attempt = 0; attempt < 2; ++attempt)
         {
             var ctx = _gpu.Context;
@@ -463,18 +748,18 @@ public sealed class GpuVoxelizer : IDisposable
             _gpu.UpdateConstantBuffer(_cbTile, new TileConstants
             {
                 BMin = bmin,
-                CellSize = shf.cs,
+                CellSize = cellSize,
                 BMax = bmax,
-                CellHeight = shf.ch,
-                InvCellSize = 1.0f / shf.cs,
-                InvCellHeight = 1.0f / shf.ch,
+                CellHeight = cellHeight,
+                InvCellSize = 1.0f / cellSize,
+                InvCellHeight = 1.0f / cellHeight,
                 WalkableNormalY = walkableNormalThreshold,
-                HasVolume = (uint)(_hasVolume && vox != null ? 1 : 0),
+                HasVolume = needVolume ? 1u : 0u,
                 Width = (uint)_width,
                 Height = (uint)_height,
                 MaxY = (uint)maxY,
-                BorderSize = (uint)shf.borderSize,
-                MinSpanGap = (uint)minSpanGap,
+                BorderSize = (uint)borderSize,
+                MinSpanGap = (uint)walkableHeightVoxels,
                 WalkableClimb = (uint)walkableClimbVoxels,
                 MaxNodes = (uint)_nodeCapacity,
                 MaxMergedSpans = (uint)_mergedCapacity,
@@ -482,12 +767,17 @@ public sealed class GpuVoxelizer : IDisposable
                 VoxNumY = (uint)_voxNumY,
                 VoxNumZ = (uint)_voxNumZ,
                 FillInteriors = fillInteriors ? 1u : 0u,
+                FilterFlags = filterBits,
+                WalkableHeight = (uint)walkableHeightVoxels,
             });
 
             ctx.ClearUnorderedAccessView(_headUav, new RawInt4(-1, -1, -1, -1));
             ctx.ClearUnorderedAccessView(_counterUav, new RawInt4(0, 0, 0, 0));
+            ctx.ClearUnorderedAccessView(_cellRangeUav, new RawInt4(0, 0, 0, 0));
+            if (needVolume)
+                ctx.ClearUnorderedAccessView(_voxelBitsUav!, new RawInt4(0, 0, 0, 0));
 
-            // 1. Orthographic PPLL Rasterization Pass
+            // 1. Orthographic PPLL Rasterization Pass (1 draw call per visible mesh)
             ctx.InputAssembler.PrimitiveTopology = PrimitiveTopology.TriangleList;
             ctx.InputAssembler.InputLayout = _inputLayout;
             ctx.InputAssembler.SetVertexBuffers(0,
@@ -515,134 +805,153 @@ public sealed class GpuVoxelizer : IDisposable
             ctx.OutputMerger.SetTargets((DepthStencilView?)null, _dummyRtv, 1, [_headUav, _nodeUav, _counterUav]);
 
             uint batchOrdinal = 1u;
-            foreach (var (batch, firstInst, instCount) in visibleBatches)
+            foreach (var draw in visibleDraws)
             {
-                foreach (var part in batch.Parts)
+                var batch = _batches[draw.BatchIndex];
+                _gpu.UpdateConstantBuffer(_cbDraw, new DrawConstants
                 {
-                    _gpu.UpdateConstantBuffer(_cbDraw, new DrawConstants
-                    {
-                        PrimFlagsOffset = (uint)part.PrimFlagsOffset,
-                        MeshBatchTag = batchOrdinal,
-                    });
-                    ctx.DrawIndexedInstanced(part.IndexCount, instCount, part.FirstIndex, part.FirstVertex, firstInst);
-                }
-                batchOrdinal++;
+                    PrimFlagsOffset = (uint)batch.PrimFlagsOffset,
+                    MeshBatchTag = batchOrdinal++,
+                });
+                ctx.DrawIndexedInstanced(batch.IndexCount, draw.InstCount, batch.FirstIndex, batch.FirstVertex, draw.FirstInst);
             }
 
             ctx.OutputMerger.ResetTargets();
             ctx.GeometryShader.Set(null);
             ctx.PixelShader.Set(null);
 
-            Span<uint> counters = stackalloc uint[4];
-            _gpu.Readback(_counterBuffer, _counterStaging, counters);
-            if ((counters[1] & 1u) != 0)
-            {
-                if (attempt == 0 && _nodeCapacity < MaxNodeCapacity)
-                {
-                    int newCap = Math.Min(MaxNodeCapacity, Math.Max(_nodeCapacity * 2, (int)counters[0] + 1024));
-                    _nodeSrv.Dispose();
-                    _nodeUav.Dispose();
-                    _nodeBuffer.Dispose();
-                    _nodeCapacity = newCap;
-                    _nodeBuffer = _gpu.CreateRWStructuredBuffer<GpuFragmentNode>(_nodeCapacity, out _nodeSrv, out _nodeUav);
-                    continue;
-                }
-                return false;
-            }
-
-            // 2. GPU Compute Span Merge + Volume Bit-Packing
-            ctx.ClearUnorderedAccessView(_counterUav, new RawInt4(0, 0, 0, 0));
-            ctx.ClearUnorderedAccessView(_cellRangeUav, new RawInt4(0, 0, 0, 0));
-            if (_hasVolume && vox != null && _voxelBitsUav != null)
-                ctx.ClearUnorderedAccessView(_voxelBitsUav, new RawInt4(0, 0, 0, 0));
-
+            // 2. GPU Compute Span Merge + LowHanging/WalkableLowHeight Filters + Volume Bit-Packing
             ctx.ComputeShader.Set(_csMerge);
             ctx.ComputeShader.SetConstantBuffer(0, _cbTile);
-            ctx.ComputeShader.SetShaderResource(0, _headSrv);
-            ctx.ComputeShader.SetShaderResource(1, _nodeSrv);
+            ctx.ComputeShader.SetShaderResources(0, [_headSrv, _nodeSrv]);
             ctx.ComputeShader.SetUnorderedAccessViews(0, [_cellRangeUav, _mergedSpanUav, _counterUav, _voxelBitsUav]);
 
-            ctx.Dispatch((_width + 7) / 8, (_height + 7) / 8, 1);
+            int groupsX = (_width + 7) / 8;
+            int groupsY = (_height + 7) / 8;
+            ctx.Dispatch(groupsX, groupsY, 1);
 
             ctx.ComputeShader.SetUnorderedAccessViews(0, [null, null, null, null]);
             ctx.ComputeShader.SetShaderResources(0, [null, null]);
 
-            _gpu.Readback(_counterBuffer, _counterStaging, counters);
-            if ((counters[1] & 2u) != 0)
+            // 3. Optional GPU Ledge Span Filter Pass
+            if ((filterBits & 2u) != 0u)
+            {
+                ctx.ComputeShader.Set(_csFilterLedges);
+                ctx.ComputeShader.SetConstantBuffer(0, _cbTile);
+                ctx.ComputeShader.SetShaderResources(0, [_cellRangeSrv, _counterSrv]);
+                ctx.ComputeShader.SetUnorderedAccessView(0, _mergedSpanUav);
+                ctx.Dispatch(groupsX, groupsY, 1);
+                ctx.ComputeShader.SetUnorderedAccessView(0, null);
+                ctx.ComputeShader.SetShaderResources(0, [null, null]);
+            }
+
+            // Enqueue copies before mapping counter so GPU finishes pipeline in one sync
+            ctx.CopySubresourceRegion(_counterBuffer, 0, new ResourceRegion(0, 0, 0, 4 * sizeof(uint), 1, 1), _counterStaging, 0);
+            ctx.CopySubresourceRegion(_cellRangeBuffer, 0, new ResourceRegion(0, 0, 0, numCells * sizeof(uint), 1, 1), _cellRangeStaging, 0);
+            if (needVolume)
+                ctx.CopySubresourceRegion(_voxelBitsBuffer!, 0, new ResourceRegion(0, 0, 0, _voxelWordCount * sizeof(uint), 1, 1), _voxelBitsStaging!, 0);
+
+            counters.Clear();
+            var counterBox = ctx.MapSubresource(_counterStaging, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+            try
+            {
+                fixed (uint* dstPtr = counters)
+                    System.Buffer.MemoryCopy((void*)counterBox.DataPointer, dstPtr, 4 * sizeof(uint), 4 * sizeof(uint));
+            }
+            finally
+            {
+                ctx.UnmapSubresource(_counterStaging, 0);
+            }
+
+            uint errFlags = counters[1];
+            if ((errFlags & 2u) != 0u)
             {
                 // A column exceeded MAX_COL_FRAGS; safely fall back to CPU rasterizer
                 return false;
             }
-            if ((counters[1] & 1u) != 0)
+
+            if ((errFlags & (1u | 4u)) != 0u)
             {
-                if (attempt == 0 && _mergedCapacity < MaxMergedCapacity)
+                if (attempt == 0)
                 {
-                    int newCap = Math.Min(MaxMergedCapacity, Math.Max(_mergedCapacity * 2, (int)counters[0] + 1024));
-                    _mergedSpanUav.Dispose();
-                    _mergedSpanBuffer.Dispose();
-                    _mergedSpanStaging.Dispose();
-                    _mergedCapacity = newCap;
-                    _mergedSpanBuffer = _gpu.CreateRWStructuredBuffer<GpuMergedSpan>(_mergedCapacity, out _, out _mergedSpanUav);
-                    _mergedSpanStaging = _gpu.CreateStagingBuffer(_mergedCapacity * sizeof(GpuMergedSpan));
-                    continue;
+                    bool resized = false;
+                    if ((errFlags & 1u) != 0u && _nodeCapacity < MaxNodeCapacity)
+                    {
+                        int newCap = Math.Min(MaxNodeCapacity, Math.Max(_nodeCapacity * 2, (int)counters[0] + 1024));
+                        _nodeSrv.Dispose();
+                        _nodeUav.Dispose();
+                        _nodeBuffer.Dispose();
+                        _nodeCapacity = newCap;
+                        _nodeBuffer = _gpu.CreateRWStructuredBuffer<GpuFragmentNode>(_nodeCapacity, out _nodeSrv, out _nodeUav);
+                        resized = true;
+                    }
+                    if ((errFlags & 4u) != 0u && _mergedCapacity < MaxMergedCapacity)
+                    {
+                        int newCap = Math.Min(MaxMergedCapacity, Math.Max(_mergedCapacity * 2, (int)counters[2] + 1024));
+                        _mergedSpanUav.Dispose();
+                        _mergedSpanBuffer.Dispose();
+                        _mergedSpanStaging.Dispose();
+                        _mergedCapacity = newCap;
+                        _mergedSpanBuffer = _gpu.CreateRWStructuredBuffer<GpuMergedSpan>(_mergedCapacity, out _, out _mergedSpanUav);
+                        _mergedSpanStaging = _gpu.CreateStagingBuffer(_mergedCapacity * sizeof(GpuMergedSpan));
+                        resized = true;
+                    }
+                    if (resized)
+                        continue;
                 }
                 return false;
             }
 
-            int totalMerged = (int)counters[0];
-            _gpu.Readback(_cellRangeBuffer, _cellRangeStaging, _cellRangeScratch.AsSpan());
+            int totalMerged = (int)counters[2];
 
-            if (totalMerged > _mergedSpanScratch.Length)
-                _mergedSpanScratch = new GpuMergedSpan[Math.Max(_mergedSpanScratch.Length * 2, totalMerged)];
+            var cellRanges = ArrayPool<uint>.Shared.Rent(numCells);
+            var mergedSpans = totalMerged > 0 ? ArrayPool<GpuMergedSpan>.Shared.Rent(totalMerged) : [];
+            uint[]? voxelWords = needVolume ? new uint[_voxelWordCount] : null;
 
-            if (totalMerged > 0)
-                _gpu.Readback(_mergedSpanBuffer, _mergedSpanStaging, _mergedSpanScratch.AsSpan(0, totalMerged));
-
-            if (_hasVolume && vox != null && _voxelBitsBuffer != null && _voxelBitsStaging != null && _voxelWordsScratch != null)
+            try
             {
-                _gpu.Readback(_voxelBitsBuffer, _voxelBitsStaging, _voxelWordsScratch.AsSpan());
-                vox.Contents = new BitArray(_voxelWordsScratch);
-            }
-
-            // 3. Populate RcHeightfield + GpuSurfaceField
-            var semantics = new GpuSurfaceField.SpanSemantics[totalMerged];
-            int numCells = _width * _height;
-            for (int cellIdx = 0; cellIdx < numCells; ++cellIdx)
-            {
-                uint packed = _cellRangeScratch[cellIdx];
-                int count = (int)(packed & 0xFFu);
-                if (count == 0)
-                    continue;
-
-                int offset = (int)(packed >> 8);
-                uint prevSpan = 0;
-                for (int i = 0; i < count; ++i)
+                var rangeBox = ctx.MapSubresource(_cellRangeStaging, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+                try
                 {
-                    int idx = offset + i;
-                    ref readonly var ms = ref _mergedSpanScratch[idx];
-                    uint spanIdx = shf.spanPool.Alloc();
-                    shf.Span(spanIdx) = new RcSpan
-                    {
-                        smin = ms.Smin,
-                        smax = ms.Smax,
-                        area = (int)ms.Area,
-                        next = 0,
-                    };
-
-                    if (prevSpan == 0)
-                        shf.spans[cellIdx] = spanIdx;
-                    else
-                        shf.Span(prevSpan).next = spanIdx;
-                    prevSpan = spanIdx;
-
-                    semantics[idx] = UnpackSemantics(ms);
+                    fixed (uint* dstPtr = cellRanges)
+                        System.Buffer.MemoryCopy((void*)rangeBox.DataPointer, dstPtr, numCells * sizeof(uint), numCells * sizeof(uint));
                 }
-            }
+                finally
+                {
+                    ctx.UnmapSubresource(_cellRangeStaging, 0);
+                }
 
-            var cellRangesCopy = new uint[numCells];
-            Array.Copy(_cellRangeScratch, cellRangesCopy, numCells);
-            surfaceField = new GpuSurfaceField(_width, _height, shf.cs, shf.ch, bmin.Y, cellRangesCopy, semantics);
-            return true;
+                if (totalMerged > 0)
+                {
+                    _gpu.Readback(_mergedSpanBuffer, _mergedSpanStaging, mergedSpans.AsSpan(0, totalMerged));
+                }
+
+                if (needVolume && voxelWords != null)
+                {
+                    var voxBox = ctx.MapSubresource(_voxelBitsStaging!, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+                    try
+                    {
+                        fixed (uint* dstPtr = voxelWords)
+                            System.Buffer.MemoryCopy((void*)voxBox.DataPointer, dstPtr, _voxelWordCount * sizeof(uint), _voxelWordCount * sizeof(uint));
+                    }
+                    finally
+                    {
+                        ctx.UnmapSubresource(_voxelBitsStaging!, 0);
+                    }
+                }
+
+                tileData = new GpuTileData(
+                    _width, _height, borderSize, maxY, bmin, bmax, cellSize, cellHeight,
+                    cellRanges, true, mergedSpans, totalMerged, totalMerged > 0, voxelWords, true);
+                return true;
+            }
+            catch
+            {
+                ArrayPool<uint>.Shared.Return(cellRanges);
+                if (totalMerged > 0)
+                    ArrayPool<GpuMergedSpan>.Shared.Return(mergedSpans);
+                throw;
+            }
         }
 
         return false;
@@ -677,9 +986,11 @@ public sealed class GpuVoxelizer : IDisposable
             _mergedSpanBuffer.Dispose();
             _cellRangeStaging.Dispose();
             _cellRangeUav.Dispose();
+            _cellRangeSrv.Dispose();
             _cellRangeBuffer.Dispose();
             _counterStaging.Dispose();
             _counterUav.Dispose();
+            _counterSrv.Dispose();
             _counterBuffer.Dispose();
             _nodeUav.Dispose();
             _nodeSrv.Dispose();
@@ -695,6 +1006,7 @@ public sealed class GpuVoxelizer : IDisposable
             _depthState.Dispose();
             _rasterState.Dispose();
             _inputLayout.Dispose();
+            _csFilterLedges.Dispose();
             _csMerge.Dispose();
             _ps.Dispose();
             _gs.Dispose();
@@ -730,14 +1042,18 @@ public sealed class GpuVoxelizer : IDisposable
             uint cVoxNumY;
             uint cVoxNumZ;
             uint cFillInteriors;
+            uint cFilterFlags;
+            uint cWalkableHeight;
+            uint cPad0;
+            uint cPad1;
         };
 
         cbuffer DrawConstants : register(b1)
         {
             uint cPrimFlagsOffset;
             uint cMeshBatchTag;
-            uint cPad1;
-            uint cPad2;
+            uint cDrawPad1;
+            uint cDrawPad2;
         };
 
         StructuredBuffer<uint> gPrimFlags : register(t0);
@@ -941,8 +1257,6 @@ public sealed class GpuVoxelizer : IDisposable
         RWStructuredBuffer<GpuFragmentNode> gNodes : register(u2);
         RWBuffer<uint> gCounter : register(u3);
 
-        // Exact 3D Sutherland-Hodgman polygon clipper against cell XZ bounds [cx0, cx1] x [cz0, cz1].
-        // Eliminates infinite-plane corner extrapolation and vertical-triangle full-AABB Y-extrusion.
         bool ClipTriangleToCell3D(
             float3 v0, float3 v1, float3 v2,
             float cx0, float cx1, float cz0, float cz1,
@@ -964,7 +1278,6 @@ public sealed class GpuVoxelizer : IDisposable
             a[0] = v0; a[1] = v1; a[2] = v2;
             uint na = 3u;
 
-            // Plane 1: x >= minX
             uint nb = 0u;
             float3 prev = a[na - 1u];
             float prevD = prev.x - minX;
@@ -980,7 +1293,6 @@ public sealed class GpuVoxelizer : IDisposable
             }
             if (nb == 0u) return false;
 
-            // Plane 2: x <= maxX
             na = 0u;
             prev = b[nb - 1u];
             prevD = maxX - prev.x;
@@ -996,7 +1308,6 @@ public sealed class GpuVoxelizer : IDisposable
             }
             if (na == 0u) return false;
 
-            // Plane 3: z >= minZ
             nb = 0u;
             prev = a[na - 1u];
             prevD = prev.z - minZ;
@@ -1012,7 +1323,6 @@ public sealed class GpuVoxelizer : IDisposable
             }
             if (nb == 0u) return false;
 
-            // Plane 4: z <= maxZ
             na = 0u;
             prev = b[nb - 1u];
             prevD = maxZ - prev.z;
@@ -1091,7 +1401,6 @@ public sealed class GpuVoxelizer : IDisposable
             node.next = prev;
             node.packedY = ((uint)y0 & 0xFFFFu) | (((uint)y1 & 0xFFFFu) << 16);
             node.packedMeta = (input.packedFlags & 0xFFu) | (nxQ << 8) | (nyQ << 16) | (nzQ << 24);
-            // Store 8-bit non-zero mesh-instance tag in bottom 8 mantissa bits of preciseY (retaining 15-bit mantissa precision)
             node.preciseYBits = (asuint(preciseY) & 0xFFFFFF00u) | (input.instTag & 0xFFu);
             gNodes[idx] = node;
         }
@@ -1120,6 +1429,10 @@ public sealed class GpuVoxelizer : IDisposable
             uint cVoxNumY;
             uint cVoxNumZ;
             uint cFillInteriors;
+            uint cFilterFlags;
+            uint cWalkableHeight;
+            uint cPad0;
+            uint cPad1;
         };
 
         struct GpuFragmentNode
@@ -1148,6 +1461,7 @@ public sealed class GpuVoxelizer : IDisposable
         RWBuffer<uint> gVoxelBits : register(u3);
 
         #define MAX_COL_FRAGS 64
+        #define RC_SPAN_MAX_HEIGHT 1048575
 
         float3 UnpackNormal(uint meta)
         {
@@ -1198,6 +1512,9 @@ public sealed class GpuVoxelizer : IDisposable
             if (DTid.x >= cWidth || DTid.y >= cHeight)
                 return;
 
+            if ((gCounter[1] & 1u) != 0u)
+                return;
+
             uint cellIdx = DTid.y * cWidth + DTid.x;
             uint ptr = gHeadBuffer[cellIdx];
             if (ptr == 0xFFFFFFFFu)
@@ -1227,7 +1544,6 @@ public sealed class GpuVoxelizer : IDisposable
             if (count == 0)
                 return;
 
-            // Insertion sort ascending by (y0, y1)
             for (uint i = 1; i < count; ++i)
             {
                 uint ky = fragY[i];
@@ -1254,7 +1570,6 @@ public sealed class GpuVoxelizer : IDisposable
                 fragPreciseBits[j + 1] = kp;
             }
 
-            // Per-instance Filter.Interiors: pair downward-facing solid bottom shell with matching-instance upward top shell
             if (cFillInteriors != 0u)
             {
                 uint openTag[4] = { 0u, 0u, 0u, 0u };
@@ -1308,7 +1623,6 @@ public sealed class GpuVoxelizer : IDisposable
                     }
                 }
 
-                // Re-sort after interior y0 extensions so merged span walk remains strictly monotonic in y0
                 for (uint ri = 1u; ri < count; ++ri)
                 {
                     uint ky = fragY[ri];
@@ -1428,11 +1742,40 @@ public sealed class GpuVoxelizer : IDisposable
                 mergedCount++;
             }
 
+            // Filter.LowHangingObstacles (bit 0)
+            if ((cFilterFlags & 1u) != 0u)
+            {
+                bool prevWalkable = false;
+                uint prevArea = 0u;
+                int prevSmax = 0;
+                for (uint m = 0u; m < mergedCount; ++m)
+                {
+                    bool walkable = merged[m].area != 0u;
+                    if (!walkable && prevWalkable && (merged[m].smax - prevSmax) <= (int)cWalkableClimb)
+                        merged[m].area = prevArea;
+                    prevWalkable = walkable;
+                    prevArea = merged[m].area;
+                    prevSmax = merged[m].smax;
+                }
+            }
+
+            // Filter.WalkableLowHeightSpans (bit 2)
+            if ((cFilterFlags & 4u) != 0u)
+            {
+                for (uint m = 0u; m < mergedCount; ++m)
+                {
+                    int floorY = merged[m].smax;
+                    int ceiling = (m + 1u < mergedCount) ? merged[m + 1u].smin : RC_SPAN_MAX_HEIGHT;
+                    if ((ceiling - floorY) < (int)cWalkableHeight)
+                        merged[m].area = 0u;
+                }
+            }
+
             uint baseOffset;
-            InterlockedAdd(gCounter[0], mergedCount, baseOffset);
+            InterlockedAdd(gCounter[2], mergedCount, baseOffset);
             if (baseOffset + mergedCount > cMaxMergedSpans)
             {
-                InterlockedOr(gCounter[1], 1u);
+                InterlockedOr(gCounter[1], 4u);
                 return;
             }
 
@@ -1440,6 +1783,140 @@ public sealed class GpuVoxelizer : IDisposable
                 gMergedSpans[baseOffset + m] = merged[m];
 
             gCellRange[cellIdx] = (baseOffset << 8) | (mergedCount & 0xFFu);
+        }
+        """;
+
+    private const string FilterLedgesShaderSource = """
+        cbuffer TileConstants : register(b0)
+        {
+            float3 cBMin;
+            float cCellSize;
+            float3 cBMax;
+            float cCellHeight;
+            float cInvCellSize;
+            float cInvCellHeight;
+            float cWalkableNormalY;
+            uint cHasVolume;
+            uint cWidth;
+            uint cHeight;
+            uint cMaxY;
+            uint cBorderSize;
+            uint cMinSpanGap;
+            uint cWalkableClimb;
+            uint cMaxNodes;
+            uint cMaxMergedSpans;
+            uint cVoxNumX;
+            uint cVoxNumY;
+            uint cVoxNumZ;
+            uint cFillInteriors;
+            uint cFilterFlags;
+            uint cWalkableHeight;
+            uint cPad0;
+            uint cPad1;
+        };
+
+        struct GpuMergedSpan
+        {
+            int smin;
+            int smax;
+            uint area;
+            uint packedNormalAndVar;
+            float preciseMaxY;
+        };
+
+        Buffer<uint> gCellRange : register(t0);
+        Buffer<uint> gCounterIn : register(t1);
+        RWStructuredBuffer<GpuMergedSpan> gMergedSpans : register(u0);
+
+        #define RC_SPAN_MAX_HEIGHT 1048575
+
+        static const int kDx[4] = { -1, 0, 1, 0 };
+        static const int kDz[4] = { 0, 1, 0, -1 };
+
+        [numthreads(8, 8, 1)]
+        void csFilterLedges(uint3 DTid : SV_DispatchThreadID)
+        {
+            if (DTid.x >= cWidth || DTid.y >= cHeight)
+                return;
+
+            if ((gCounterIn[1] & 7u) != 0u)
+                return;
+
+            uint packed = gCellRange[DTid.y * cWidth + DTid.x];
+            uint count = packed & 0xFFu;
+            if (count == 0u)
+                return;
+
+            uint offset = packed >> 8;
+            int climb = (int)cWalkableClimb;
+            int wHeight = (int)cWalkableHeight;
+
+            for (uint m = 0u; m < count; ++m)
+            {
+                uint spanIdx = offset + m;
+                GpuMergedSpan sp = gMergedSpans[spanIdx];
+                if (sp.area == 0u)
+                    continue;
+
+                int floorY = sp.smax;
+                int ceiling = (m + 1u < count) ? gMergedSpans[spanIdx + 1u].smin : RC_SPAN_MAX_HEIGHT;
+
+                int lowestNeighborFloorDifference = RC_SPAN_MAX_HEIGHT;
+                int lowestTraversableNeighborFloor = sp.smax;
+                int highestTraversableNeighborFloor = sp.smax;
+
+                [unroll]
+                for (int dir = 0; dir < 4; ++dir)
+                {
+                    int nx = (int)DTid.x + kDx[dir];
+                    int nz = (int)DTid.y + kDz[dir];
+                    if (nx < 0 || nz < 0 || nx >= (int)cWidth || nz >= (int)cHeight)
+                    {
+                        lowestNeighborFloorDifference = -climb - 1;
+                        break;
+                    }
+
+                    uint nPacked = gCellRange[(uint)nz * cWidth + (uint)nx];
+                    uint nCount = nPacked & 0xFFu;
+                    uint nOffset = nPacked >> 8;
+
+                    int neighborCeiling = (nCount > 0u) ? gMergedSpans[nOffset].smin : RC_SPAN_MAX_HEIGHT;
+                    if (min(ceiling, neighborCeiling) - floorY >= wHeight)
+                    {
+                        lowestNeighborFloorDifference = -climb - 1;
+                        break;
+                    }
+
+                    for (uint nm = 0u; nm < nCount; ++nm)
+                    {
+                        uint nIdx = nOffset + nm;
+                        GpuMergedSpan nsp = gMergedSpans[nIdx];
+                        int neighborFloor = nsp.smax;
+                        int nCeil = (nm + 1u < nCount) ? gMergedSpans[nIdx + 1u].smin : RC_SPAN_MAX_HEIGHT;
+
+                        if (min(ceiling, nCeil) - max(floorY, neighborFloor) < wHeight)
+                            continue;
+
+                        int diff = neighborFloor - floorY;
+                        lowestNeighborFloorDifference = min(lowestNeighborFloorDifference, diff);
+
+                        if (abs(diff) <= climb)
+                        {
+                            lowestTraversableNeighborFloor = min(lowestTraversableNeighborFloor, neighborFloor);
+                            highestTraversableNeighborFloor = max(highestTraversableNeighborFloor, neighborFloor);
+                        }
+                        else if (diff < -climb)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (lowestNeighborFloorDifference < -climb || (highestTraversableNeighborFloor - lowestTraversableNeighborFloor) > climb)
+                {
+                    gMergedSpans[spanIdx].area = 0u;
+                }
+            }
         }
         """;
 }

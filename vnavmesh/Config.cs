@@ -9,7 +9,7 @@ namespace Navmesh;
 
 public class Config
 {
-    private const int _version = 2;
+    private const int _version = 3;
 
     public bool AutoLoadNavmesh = true;
     public bool EnableDTR = true;
@@ -24,7 +24,9 @@ public class Config
     public int StuckTimeoutMs = 500;
     public bool RetryOnStuck = true;
     public float RandomnessMultiplier = 1f;
-    public int BuildMaxCores = 1;
+    public int BuildMaxCores = 0;
+    public bool UseSharedMeshCache = true;
+    public string SharedCacheDirectory = "";
 
     public bool EnableOrganicMovement = true;
     public bool EnableSimplexPheromone = true;
@@ -212,6 +214,16 @@ public class Config
         if (ImGui.SliderInt("Max cores used during mesh build", ref BuildMaxCores, -8, realMaxCores))
             NotifyModified();
         ImGuiComponents.HelpMarker("0 = use all available; positive number = use that many cores; negative number = leave that many cores idle");
+
+        if (ImGui.Checkbox("Share navmesh cache across characters on this machine", ref UseSharedMeshCache))
+            NotifyModified();
+        using (ImRaii.Disabled(!UseSharedMeshCache))
+        {
+            ImGui.SetNextItemWidth(300);
+            if (ImGui.InputText("Shared cache directory (blank = default)", ref SharedCacheDirectory, 260))
+                NotifyModified();
+            ImGuiComponents.HelpMarker($"Default: {SharedMeshCache.DefaultSharedCacheDirectory}");
+        }
 
         if (StopOnStuck)
         {
@@ -457,6 +469,11 @@ public class Config
                 payload["GpuCellSize"] = 0.25f;
             if ((float?)payload["GpuCellHeight"] is float ch && MathF.Abs(ch - 0.10f) < 1e-3f)
                 payload["GpuCellHeight"] = 0.125f;
+        }
+        if (version < 3)
+        {
+            if ((int?)payload["BuildMaxCores"] is int cores && cores == 1)
+                payload["BuildMaxCores"] = 0;
         }
         return payload;
     }

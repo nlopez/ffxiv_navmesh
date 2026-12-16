@@ -1,6 +1,8 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Numerics;
+using System.Threading.Tasks;
 
 namespace Navmesh.Gpu;
 
@@ -298,102 +300,193 @@ public sealed class EsdfField
 
         int bandX = Math.Min(res, (int)MathF.Ceiling(GpuJumpFlood.MaxDist2D * invTexelX) + 2);
         int bandZ = Math.Min(res, (int)MathF.Ceiling(GpuJumpFlood.MaxDist2D * invTexelZ) + 2);
-        int maxStrip = 2 * Math.Max(bandX, bandZ);
 
-        Span<float> f = stackalloc float[maxStrip];
-        Span<float> d = stackalloc float[maxStrip];
-        Span<int> v = stackalloc int[maxStrip];
-        Span<float> z = stackalloc float[maxStrip + 1];
+        float[] lutX = BuildUnitSqLut(GpuJumpFlood.MaxDist2D, invTexelX);
+        float[] lutZ = BuildUnitSqLut(GpuJumpFlood.MaxDist2D, invTexelZ);
 
-        // Pass 1: X-seams (sweep left-to-right then right-to-left)
-        for (int dir = 0; dir < 2; ++dir)
+        // Pass 1: X-seams (rows tz are independent)
+        if (NumTilesX > 1)
         {
-            for (int step = 0; step < NumTilesX - 1; ++step)
+            int len = 2 * bandX;
+            int leftStart = res - bandX;
+            float outScaleX = texelX / GpuJumpFlood.MaxDist2D * 255f;
+
+            Parallel.For(0, NumTilesZ, tz =>
             {
-                int seamTileX = dir == 0 ? step : (NumTilesX - 2 - step);
-                int gx0 = (seamTileX + 1) * res - bandX;
-                int len = 2 * bandX;
-
-                for (int tz = 0; tz < NumTilesZ; ++tz)
+                float[] fArr = ArrayPool<float>.Shared.Rent(len);
+                float[] dArr = ArrayPool<float>.Shared.Rent(len);
+                int[] vArr = ArrayPool<int>.Shared.Rent(len);
+                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                try
                 {
-                    var leftTile = Tiles2D[tz * NumTilesX + seamTileX];
-                    var rightTile = Tiles2D[tz * NumTilesX + seamTileX + 1];
-                    if (leftTile == null && rightTile == null)
-                        continue;
+                    Span<float> f = fArr.AsSpan(0, len);
+                    Span<float> d = dArr.AsSpan(0, len);
+                    Span<int> v = vArr.AsSpan(0, len);
+                    Span<float> z = zArr.AsSpan(0, len + 1);
 
-                    for (int lz = 0; lz < res; ++lz)
+                    for (int dir = 0; dir < 2; ++dir)
                     {
-                        int gz = tz * res + lz;
-                        for (int q = 0; q < len; ++q)
+                        for (int step = 0; step < NumTilesX - 1; ++step)
                         {
-                            // Unbuilt/null neighbor tiles are unwalkable (distance = 0 boundary)
-                            float distW = TryRead2DTexel(gx0 + q, gz, res, out float w) ? w : 0f;
-                            float u = distW * invTexelX;
-                            f[q] = u * u;
-                        }
-
-                        GpuJumpFlood.Edt1D(f[..len], d[..len], len, v[..len], z[..(len + 1)]);
-
-                        for (int q = 0; q < len; ++q)
-                        {
-                            int gx = gx0 + q;
-                            var targetTile = Tiles2D[tz * NumTilesX + (gx / res)];
-                            if (targetTile == null)
+                            int seamTileX = dir == 0 ? step : (NumTilesX - 2 - step);
+                            var leftTile = Tiles2D[tz * NumTilesX + seamTileX];
+                            var rightTile = Tiles2D[tz * NumTilesX + seamTileX + 1];
+                            if (leftTile == null && rightTile == null)
                                 continue;
-                            float newDist = MathF.Sqrt(MathF.Max(0f, d[q])) * texelX;
-                            byte qByte = (byte)Math.Clamp((int)MathF.Round(newDist / targetTile.MaxDist * 255f), 0, 255);
-                            int cellIdx = lz * res + (gx % res);
-                            if (qByte < targetTile.Data[cellIdx])
-                                targetTile.Data[cellIdx] = qByte;
+
+                            byte[]? leftData = leftTile?.Data;
+                            byte[]? rightData = rightTile?.Data;
+
+                            for (int lz = 0; lz < res; ++lz)
+                            {
+                                int rowOff = lz * res;
+                                if (leftData != null)
+                                {
+                                    for (int q = 0; q < bandX; ++q)
+                                        f[q] = lutX[leftData[rowOff + leftStart + q]];
+                                }
+                                else
+                                {
+                                    f.Slice(0, bandX).Clear();
+                                }
+
+                                if (rightData != null)
+                                {
+                                    for (int q = 0; q < bandX; ++q)
+                                        f[bandX + q] = lutX[rightData[rowOff + q]];
+                                }
+                                else
+                                {
+                                    f.Slice(bandX, bandX).Clear();
+                                }
+
+                                GpuJumpFlood.Edt1D(f, d, len, v, z);
+
+                                if (leftData != null)
+                                {
+                                    for (int q = 0; q < bandX; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScaleX), 0, 255);
+                                        int cellIdx = rowOff + leftStart + q;
+                                        if (qByte < leftData[cellIdx])
+                                            leftData[cellIdx] = qByte;
+                                    }
+                                }
+
+                                if (rightData != null)
+                                {
+                                    for (int q = 0; q < bandX; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[bandX + q])) * outScaleX), 0, 255);
+                                        int cellIdx = rowOff + q;
+                                        if (qByte < rightData[cellIdx])
+                                            rightData[cellIdx] = qByte;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(zArr);
+                    ArrayPool<int>.Shared.Return(vArr);
+                    ArrayPool<float>.Shared.Return(dArr);
+                    ArrayPool<float>.Shared.Return(fArr);
+                }
+            });
         }
 
-        // Pass 2: Z-seams (sweep top-to-bottom then bottom-to-top)
-        for (int dir = 0; dir < 2; ++dir)
+        // Pass 2: Z-seams (columns tx are independent)
+        if (NumTilesZ > 1)
         {
-            for (int step = 0; step < NumTilesZ - 1; ++step)
+            int len = 2 * bandZ;
+            int topStart = res - bandZ;
+            float outScaleZ = texelZ / GpuJumpFlood.MaxDist2D * 255f;
+
+            Parallel.For(0, NumTilesX, tx =>
             {
-                int seamTileZ = dir == 0 ? step : (NumTilesZ - 2 - step);
-                int gz0 = (seamTileZ + 1) * res - bandZ;
-                int len = 2 * bandZ;
-
-                for (int tx = 0; tx < NumTilesX; ++tx)
+                float[] fArr = ArrayPool<float>.Shared.Rent(len);
+                float[] dArr = ArrayPool<float>.Shared.Rent(len);
+                int[] vArr = ArrayPool<int>.Shared.Rent(len);
+                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                try
                 {
-                    var topTile = Tiles2D[seamTileZ * NumTilesX + tx];
-                    var botTile = Tiles2D[(seamTileZ + 1) * NumTilesX + tx];
-                    if (topTile == null && botTile == null)
-                        continue;
+                    Span<float> f = fArr.AsSpan(0, len);
+                    Span<float> d = dArr.AsSpan(0, len);
+                    Span<int> v = vArr.AsSpan(0, len);
+                    Span<float> z = zArr.AsSpan(0, len + 1);
 
-                    for (int lx = 0; lx < res; ++lx)
+                    for (int dir = 0; dir < 2; ++dir)
                     {
-                        int gx = tx * res + lx;
-                        for (int q = 0; q < len; ++q)
+                        for (int step = 0; step < NumTilesZ - 1; ++step)
                         {
-                            float distW = TryRead2DTexel(gx, gz0 + q, res, out float w) ? w : 0f;
-                            float u = distW * invTexelZ;
-                            f[q] = u * u;
-                        }
-
-                        GpuJumpFlood.Edt1D(f[..len], d[..len], len, v[..len], z[..(len + 1)]);
-
-                        for (int q = 0; q < len; ++q)
-                        {
-                            int gz = gz0 + q;
-                            var targetTile = Tiles2D[(gz / res) * NumTilesX + tx];
-                            if (targetTile == null)
+                            int seamTileZ = dir == 0 ? step : (NumTilesZ - 2 - step);
+                            var topTile = Tiles2D[seamTileZ * NumTilesX + tx];
+                            var botTile = Tiles2D[(seamTileZ + 1) * NumTilesX + tx];
+                            if (topTile == null && botTile == null)
                                 continue;
-                            float newDist = MathF.Sqrt(MathF.Max(0f, d[q])) * texelZ;
-                            byte qByte = (byte)Math.Clamp((int)MathF.Round(newDist / targetTile.MaxDist * 255f), 0, 255);
-                            int cellIdx = (gz % res) * res + lx;
-                            if (qByte < targetTile.Data[cellIdx])
-                                targetTile.Data[cellIdx] = qByte;
+
+                            byte[]? topData = topTile?.Data;
+                            byte[]? botData = botTile?.Data;
+
+                            for (int lx = 0; lx < res; ++lx)
+                            {
+                                if (topData != null)
+                                {
+                                    for (int q = 0; q < bandZ; ++q)
+                                        f[q] = lutZ[topData[(topStart + q) * res + lx]];
+                                }
+                                else
+                                {
+                                    f.Slice(0, bandZ).Clear();
+                                }
+
+                                if (botData != null)
+                                {
+                                    for (int q = 0; q < bandZ; ++q)
+                                        f[bandZ + q] = lutZ[botData[q * res + lx]];
+                                }
+                                else
+                                {
+                                    f.Slice(bandZ, bandZ).Clear();
+                                }
+
+                                GpuJumpFlood.Edt1D(f, d, len, v, z);
+
+                                if (topData != null)
+                                {
+                                    for (int q = 0; q < bandZ; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScaleZ), 0, 255);
+                                        int cellIdx = (topStart + q) * res + lx;
+                                        if (qByte < topData[cellIdx])
+                                            topData[cellIdx] = qByte;
+                                    }
+                                }
+
+                                if (botData != null)
+                                {
+                                    for (int q = 0; q < bandZ; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[bandZ + q])) * outScaleZ), 0, 255);
+                                        int cellIdx = q * res + lx;
+                                        if (qByte < botData[cellIdx])
+                                            botData[cellIdx] = qByte;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(zArr);
+                    ArrayPool<int>.Shared.Return(vArr);
+                    ArrayPool<float>.Shared.Return(dArr);
+                    ArrayPool<float>.Shared.Return(fArr);
+                }
+            });
         }
     }
 
@@ -407,114 +500,301 @@ public sealed class EsdfField
         float invVs = 1f / vs;
         int band = Math.Min(res, (int)MathF.Ceiling(GpuJumpFlood.MaxDist3D * invVs) + 2);
         int len = 2 * band;
+        float maxDistUnit = GpuJumpFlood.MaxDist3D * invVs;
+        float maxDistUnitSq = maxDistUnit * maxDistUnit;
+        float outScale = vs / GpuJumpFlood.MaxDist3D * 255f;
+        float[] lut = BuildUnitSqLut(GpuJumpFlood.MaxDist3D, invVs);
 
-        Span<float> f = stackalloc float[len];
-        Span<float> d = stackalloc float[len];
-        Span<int> v = stackalloc int[len];
-        Span<float> z = stackalloc float[len + 1];
-
-        // Pass 1: X-seams across overlapping vertical slabs
-        for (int seamTileX = 0; seamTileX < NumTilesX - 1; ++seamTileX)
+        // Pass 1: X-seams (rows tz are independent)
+        if (NumTilesX > 1)
         {
-            int vx0 = (seamTileX + 1) * res - band;
-            for (int tz = 0; tz < NumTilesZ; ++tz)
+            int leftStart = res - band;
+            Parallel.For(0, NumTilesZ, tz =>
             {
-                var tA = Tiles3D[tz * NumTilesX + seamTileX];
-                var tB = Tiles3D[tz * NumTilesX + seamTileX + 1];
-                if (tA == null && tB == null)
-                    continue;
-
-                int minY = Math.Min(tA?.SlabMinVoxelY ?? int.MaxValue, tB?.SlabMinVoxelY ?? int.MaxValue);
-                int maxY = Math.Max(
-                    tA != null ? tA.SlabMinVoxelY + tA.SizeY : int.MinValue,
-                    tB != null ? tB.SlabMinVoxelY + tB.SizeY : int.MinValue);
-
-                for (int lz = 0; lz < res; ++lz)
+                float[] fArr = ArrayPool<float>.Shared.Rent(len);
+                float[] dArr = ArrayPool<float>.Shared.Rent(len);
+                int[] vArr = ArrayPool<int>.Shared.Rent(len);
+                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                try
                 {
-                    int vz = tz * res + lz;
-                    for (int vy = minY; vy < maxY; ++vy)
+                    Span<float> f = fArr.AsSpan(0, len);
+                    Span<float> d = dArr.AsSpan(0, len);
+                    Span<int> v = vArr.AsSpan(0, len);
+                    Span<float> z = zArr.AsSpan(0, len + 1);
+
+                    for (int seamTileX = 0; seamTileX < NumTilesX - 1; ++seamTileX)
                     {
-                        for (int q = 0; q < len; ++q)
+                        var tA = Tiles3D[tz * NumTilesX + seamTileX];
+                        var tB = Tiles3D[tz * NumTilesX + seamTileX + 1];
+                        if (tA == null && tB == null)
+                            continue;
+
+                        int minY = Math.Min(tA?.SlabMinVoxelY ?? int.MaxValue, tB?.SlabMinVoxelY ?? int.MaxValue);
+                        int maxY = Math.Max(
+                            tA != null ? tA.SlabMinVoxelY + tA.SizeY : int.MinValue,
+                            tB != null ? tB.SlabMinVoxelY + tB.SizeY : int.MinValue);
+
+                        byte[]? dataA = tA?.Data;
+                        int slabMinA = tA?.SlabMinVoxelY ?? 0;
+                        int sizeYA = tA?.SizeY ?? 0;
+
+                        byte[]? dataB = tB?.Data;
+                        int slabMinB = tB?.SlabMinVoxelY ?? 0;
+                        int sizeYB = tB?.SizeY ?? 0;
+
+                        for (int lz = 0; lz < res; ++lz)
                         {
-                            // Empty/null 3D neighbor tile has no solid geometry -> MaxDist3D
-                            float distW = TryRead3DVoxel(vx0 + q, vy, vz, res, vs, out float w) ? w : GpuJumpFlood.MaxDist3D;
-                            float u = distW * invVs;
-                            f[q] = u * u;
-                        }
+                            int lzBase = lz * res;
+                            for (int vy = minY; vy < maxY; ++vy)
+                            {
+                                int lyA = vy - slabMinA;
+                                if (dataA == null)
+                                {
+                                    f.Slice(0, band).Fill(maxDistUnitSq);
+                                }
+                                else if ((uint)lyA < (uint)sizeYA)
+                                {
+                                    int idxBase = (lzBase + leftStart) * sizeYA + lyA;
+                                    for (int q = 0; q < band; ++q)
+                                        f[q] = lut[dataA[idxBase + q * sizeYA]];
+                                }
+                                else if (lyA < 0)
+                                {
+                                    int idxBase = (lzBase + leftStart) * sizeYA;
+                                    for (int q = 0; q < band; ++q)
+                                        f[q] = lut[dataA[idxBase + q * sizeYA]];
+                                }
+                                else
+                                {
+                                    int extra = lyA - (sizeYA - 1);
+                                    int idxBase = (lzBase + leftStart) * sizeYA + (sizeYA - 1);
+                                    float distScaleA = tA!.MaxDist / 255f * invVs;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        float u = dataA[idxBase + q * sizeYA] * distScaleA + extra;
+                                        f[q] = u * u;
+                                    }
+                                }
 
-                        GpuJumpFlood.Edt1D(f, d, len, v, z);
+                                int lyB = vy - slabMinB;
+                                if (dataB == null)
+                                {
+                                    f.Slice(band, band).Fill(maxDistUnitSq);
+                                }
+                                else if ((uint)lyB < (uint)sizeYB)
+                                {
+                                    int idxBase = lzBase * sizeYB + lyB;
+                                    for (int q = 0; q < band; ++q)
+                                        f[band + q] = lut[dataB[idxBase + q * sizeYB]];
+                                }
+                                else if (lyB < 0)
+                                {
+                                    int idxBase = lzBase * sizeYB;
+                                    for (int q = 0; q < band; ++q)
+                                        f[band + q] = lut[dataB[idxBase + q * sizeYB]];
+                                }
+                                else
+                                {
+                                    int extra = lyB - (sizeYB - 1);
+                                    int idxBase = lzBase * sizeYB + (sizeYB - 1);
+                                    float distScaleB = tB!.MaxDist / 255f * invVs;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        float u = dataB[idxBase + q * sizeYB] * distScaleB + extra;
+                                        f[band + q] = u * u;
+                                    }
+                                }
 
-                        for (int q = 0; q < len; ++q)
-                        {
-                            int vx = vx0 + q;
-                            var target = Tiles3D[tz * NumTilesX + (vx / res)];
-                            if (target == null)
-                                continue;
-                            int ly = vy - target.SlabMinVoxelY;
-                            if ((uint)ly >= (uint)target.SizeY)
-                                continue;
+                                GpuJumpFlood.Edt1D(f, d, len, v, z);
 
-                            float newDist = MathF.Sqrt(MathF.Max(0f, d[q])) * vs;
-                            byte qByte = (byte)Math.Clamp((int)MathF.Round(newDist / target.MaxDist * 255f), 0, 255);
-                            int vIdx = (lz * res + (vx % res)) * target.SizeY + ly;
-                            if (qByte < target.Data[vIdx])
-                                target.Data[vIdx] = qByte;
+                                if (dataA != null && (uint)lyA < (uint)sizeYA)
+                                {
+                                    int idxBase = (lzBase + leftStart) * sizeYA + lyA;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScale), 0, 255);
+                                        int vIdx = idxBase + q * sizeYA;
+                                        if (qByte < dataA[vIdx])
+                                            dataA[vIdx] = qByte;
+                                    }
+                                }
+
+                                if (dataB != null && (uint)lyB < (uint)sizeYB)
+                                {
+                                    int idxBase = lzBase * sizeYB + lyB;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[band + q])) * outScale), 0, 255);
+                                        int vIdx = idxBase + q * sizeYB;
+                                        if (qByte < dataB[vIdx])
+                                            dataB[vIdx] = qByte;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(zArr);
+                    ArrayPool<int>.Shared.Return(vArr);
+                    ArrayPool<float>.Shared.Return(dArr);
+                    ArrayPool<float>.Shared.Return(fArr);
+                }
+            });
         }
 
-        // Pass 2: Z-seams across overlapping vertical slabs
-        for (int seamTileZ = 0; seamTileZ < NumTilesZ - 1; ++seamTileZ)
+        // Pass 2: Z-seams (columns tx are independent)
+        if (NumTilesZ > 1)
         {
-            int vz0 = (seamTileZ + 1) * res - band;
-            for (int tx = 0; tx < NumTilesX; ++tx)
+            int topStart = res - band;
+            Parallel.For(0, NumTilesX, tx =>
             {
-                var tA = Tiles3D[seamTileZ * NumTilesX + tx];
-                var tB = Tiles3D[(seamTileZ + 1) * NumTilesX + tx];
-                if (tA == null && tB == null)
-                    continue;
-
-                int minY = Math.Min(tA?.SlabMinVoxelY ?? int.MaxValue, tB?.SlabMinVoxelY ?? int.MaxValue);
-                int maxY = Math.Max(
-                    tA != null ? tA.SlabMinVoxelY + tA.SizeY : int.MinValue,
-                    tB != null ? tB.SlabMinVoxelY + tB.SizeY : int.MinValue);
-
-                for (int lx = 0; lx < res; ++lx)
+                float[] fArr = ArrayPool<float>.Shared.Rent(len);
+                float[] dArr = ArrayPool<float>.Shared.Rent(len);
+                int[] vArr = ArrayPool<int>.Shared.Rent(len);
+                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                try
                 {
-                    int vx = tx * res + lx;
-                    for (int vy = minY; vy < maxY; ++vy)
+                    Span<float> f = fArr.AsSpan(0, len);
+                    Span<float> d = dArr.AsSpan(0, len);
+                    Span<int> v = vArr.AsSpan(0, len);
+                    Span<float> z = zArr.AsSpan(0, len + 1);
+
+                    for (int seamTileZ = 0; seamTileZ < NumTilesZ - 1; ++seamTileZ)
                     {
-                        for (int q = 0; q < len; ++q)
+                        var tA = Tiles3D[seamTileZ * NumTilesX + tx];
+                        var tB = Tiles3D[(seamTileZ + 1) * NumTilesX + tx];
+                        if (tA == null && tB == null)
+                            continue;
+
+                        int minY = Math.Min(tA?.SlabMinVoxelY ?? int.MaxValue, tB?.SlabMinVoxelY ?? int.MaxValue);
+                        int maxY = Math.Max(
+                            tA != null ? tA.SlabMinVoxelY + tA.SizeY : int.MinValue,
+                            tB != null ? tB.SlabMinVoxelY + tB.SizeY : int.MinValue);
+
+                        byte[]? dataA = tA?.Data;
+                        int slabMinA = tA?.SlabMinVoxelY ?? 0;
+                        int sizeYA = tA?.SizeY ?? 0;
+
+                        byte[]? dataB = tB?.Data;
+                        int slabMinB = tB?.SlabMinVoxelY ?? 0;
+                        int sizeYB = tB?.SizeY ?? 0;
+
+                        for (int lx = 0; lx < res; ++lx)
                         {
-                            float distW = TryRead3DVoxel(vx, vy, vz0 + q, res, vs, out float w) ? w : GpuJumpFlood.MaxDist3D;
-                            float u = distW * invVs;
-                            f[q] = u * u;
-                        }
+                            for (int vy = minY; vy < maxY; ++vy)
+                            {
+                                int lyA = vy - slabMinA;
+                                int strideA = res * sizeYA;
+                                if (dataA == null)
+                                {
+                                    f.Slice(0, band).Fill(maxDistUnitSq);
+                                }
+                                else if ((uint)lyA < (uint)sizeYA)
+                                {
+                                    int idxBase = (topStart * res + lx) * sizeYA + lyA;
+                                    for (int q = 0; q < band; ++q)
+                                        f[q] = lut[dataA[idxBase + q * strideA]];
+                                }
+                                else if (lyA < 0)
+                                {
+                                    int idxBase = (topStart * res + lx) * sizeYA;
+                                    for (int q = 0; q < band; ++q)
+                                        f[q] = lut[dataA[idxBase + q * strideA]];
+                                }
+                                else
+                                {
+                                    int extra = lyA - (sizeYA - 1);
+                                    int idxBase = (topStart * res + lx) * sizeYA + (sizeYA - 1);
+                                    float distScaleA = tA!.MaxDist / 255f * invVs;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        float u = dataA[idxBase + q * strideA] * distScaleA + extra;
+                                        f[q] = u * u;
+                                    }
+                                }
 
-                        GpuJumpFlood.Edt1D(f, d, len, v, z);
+                                int lyB = vy - slabMinB;
+                                int strideB = res * sizeYB;
+                                if (dataB == null)
+                                {
+                                    f.Slice(band, band).Fill(maxDistUnitSq);
+                                }
+                                else if ((uint)lyB < (uint)sizeYB)
+                                {
+                                    int idxBase = lx * sizeYB + lyB;
+                                    for (int q = 0; q < band; ++q)
+                                        f[band + q] = lut[dataB[idxBase + q * strideB]];
+                                }
+                                else if (lyB < 0)
+                                {
+                                    int idxBase = lx * sizeYB;
+                                    for (int q = 0; q < band; ++q)
+                                        f[band + q] = lut[dataB[idxBase + q * strideB]];
+                                }
+                                else
+                                {
+                                    int extra = lyB - (sizeYB - 1);
+                                    int idxBase = lx * sizeYB + (sizeYB - 1);
+                                    float distScaleB = tB!.MaxDist / 255f * invVs;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        float u = dataB[idxBase + q * strideB] * distScaleB + extra;
+                                        f[band + q] = u * u;
+                                    }
+                                }
 
-                        for (int q = 0; q < len; ++q)
-                        {
-                            int vz = vz0 + q;
-                            var target = Tiles3D[(vz / res) * NumTilesX + tx];
-                            if (target == null)
-                                continue;
-                            int ly = vy - target.SlabMinVoxelY;
-                            if ((uint)ly >= (uint)target.SizeY)
-                                continue;
+                                GpuJumpFlood.Edt1D(f, d, len, v, z);
 
-                            float newDist = MathF.Sqrt(MathF.Max(0f, d[q])) * vs;
-                            byte qByte = (byte)Math.Clamp((int)MathF.Round(newDist / target.MaxDist * 255f), 0, 255);
-                            int vIdx = ((vz % res) * res + lx) * target.SizeY + ly;
-                            if (qByte < target.Data[vIdx])
-                                target.Data[vIdx] = qByte;
+                                if (dataA != null && (uint)lyA < (uint)sizeYA)
+                                {
+                                    int idxBase = (topStart * res + lx) * sizeYA + lyA;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScale), 0, 255);
+                                        int vIdx = idxBase + q * strideA;
+                                        if (qByte < dataA[vIdx])
+                                            dataA[vIdx] = qByte;
+                                    }
+                                }
+
+                                if (dataB != null && (uint)lyB < (uint)sizeYB)
+                                {
+                                    int idxBase = lx * sizeYB + lyB;
+                                    for (int q = 0; q < band; ++q)
+                                    {
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[band + q])) * outScale), 0, 255);
+                                        int vIdx = idxBase + q * strideB;
+                                        if (qByte < dataB[vIdx])
+                                            dataB[vIdx] = qByte;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(zArr);
+                    ArrayPool<int>.Shared.Return(vArr);
+                    ArrayPool<float>.Shared.Return(dArr);
+                    ArrayPool<float>.Shared.Return(fArr);
+                }
+            });
         }
+    }
+
+    private static float[] BuildUnitSqLut(float maxDist, float invUnit)
+    {
+        var lut = new float[256];
+        float scale = maxDist / 255f * invUnit;
+        for (int i = 0; i < 256; ++i)
+        {
+            float u = i * scale;
+            lut[i] = u * u;
+        }
+        return lut;
     }
 
     public void Serialize(BinaryWriter writer)

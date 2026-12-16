@@ -3,6 +3,7 @@ using SharpDX.Direct3D;
 using SharpDX.Direct3D11;
 using SharpDX.DXGI;
 using System;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Buffer = SharpDX.Direct3D11.Buffer;
@@ -24,11 +25,38 @@ public sealed class GpuComputeDevice : IDisposable
     private volatile bool _disposed;
     public bool IsDisposed => _disposed;
 
+    private static readonly ConcurrentDictionary<(string Source, string Entry, string Profile), byte[]> _shaderCache = new();
+    private static readonly object _sharedLock = new();
+    private static GpuComputeDevice? _sharedInstance;
+
     private GpuComputeDevice(Device device, bool isWarp)
     {
         Device = device;
         Context = device.ImmediateContext;
         IsWarp = isWarp;
+    }
+
+    public static GpuComputeDevice? GetOrCreateShared(bool allowWarpFallback = true)
+    {
+        lock (_sharedLock)
+        {
+            if (_sharedInstance != null && !_sharedInstance._disposed)
+                return _sharedInstance;
+
+            _sharedInstance = TryCreate(allowWarpFallback);
+            return _sharedInstance;
+        }
+    }
+
+    public static void ShutdownShared()
+    {
+        GpuComputeDevice? toDispose;
+        lock (_sharedLock)
+        {
+            toDispose = _sharedInstance;
+            _sharedInstance = null;
+        }
+        toDispose?.Dispose();
     }
 
     public static GpuComputeDevice? TryCreate(bool allowWarpFallback = true)
@@ -64,27 +92,26 @@ public sealed class GpuComputeDevice : IDisposable
 
     public (VertexShader Shader, byte[] Bytecode) CompileVertexShader(string source, string entryPoint = "vs")
     {
-        using var res = CompileShader(source, entryPoint, "vs_5_0");
-        byte[] bytes = res.Bytecode.Data;
+        byte[] bytes = GetOrCompileBytecode(source, entryPoint, "vs_5_0");
         return (new VertexShader(Device, bytes), bytes);
     }
 
     public GeometryShader CompileGeometryShader(string source, string entryPoint = "gs")
-    {
-        using var res = CompileShader(source, entryPoint, "gs_5_0");
-        return new GeometryShader(Device, res.Bytecode.Data);
-    }
+        => new(Device, GetOrCompileBytecode(source, entryPoint, "gs_5_0"));
 
     public PixelShader CompilePixelShader(string source, string entryPoint = "ps")
-    {
-        using var res = CompileShader(source, entryPoint, "ps_5_0");
-        return new PixelShader(Device, res.Bytecode.Data);
-    }
+        => new(Device, GetOrCompileBytecode(source, entryPoint, "ps_5_0"));
 
     public ComputeShader CompileComputeShader(string source, string entryPoint = "cs")
+        => new(Device, GetOrCompileBytecode(source, entryPoint, "cs_5_0"));
+
+    private static byte[] GetOrCompileBytecode(string source, string entryPoint, string profile)
     {
-        using var res = CompileShader(source, entryPoint, "cs_5_0");
-        return new ComputeShader(Device, res.Bytecode.Data);
+        return _shaderCache.GetOrAdd((source, entryPoint, profile), static key =>
+        {
+            using var res = CompileShader(key.Source, key.Entry, key.Profile);
+            return res.Bytecode.Data;
+        });
     }
 
     private static CompilationResult CompileShader(string source, string entryPoint, string profile)

@@ -102,6 +102,7 @@ public sealed class Plugin : IDalamudPlugin
         Service.Config.ActiveManager = null;
         _followPath.Dispose();
         _navmeshManager.Dispose();
+        Gpu.GpuComputeDevice.ShutdownShared();
     }
 
     public static void DuoLog(Exception ex)

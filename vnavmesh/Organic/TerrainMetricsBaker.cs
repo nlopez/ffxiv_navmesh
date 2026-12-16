@@ -1,6 +1,7 @@
 using DotRecast.Recast;
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.Numerics;
 
 namespace Navmesh.Organic;
@@ -266,6 +267,9 @@ public static class TerrainMetricsBaker
             }
 
             float curbSlopeLimit = chf.cs * 1.15f;
+            var curbFrontier = new List<(int x, int z, int i, float curb)>(64);
+            var nextFrontier = new List<(int x, int z, int i, float curb)>(128);
+
             for (int z = 0; z < h; ++z)
             {
                 for (int x = 0; x < w; ++x)
@@ -330,38 +334,39 @@ public static class TerrainMetricsBaker
                         float avgNormalDiff = connCount > 0 ? sumNormalDiff / connCount : 0f;
                         spanRoughness[i] = 0.75f * avgNormalDiff + 0.65f * spanIntraVar[i];
                         spanCurbHeight[i] = maxCurb;
+                        if (maxCurb > 0f)
+                            curbFrontier.Add((x, z, i, maxCurb));
                     }
                 }
             }
 
-            // Propagate detected curb height 2 cells onto adjacent walkable spans so eroded/interior samples capture it reliably
-            for (int pass = 0; pass < 2; ++pass)
+            // Propagate detected curb height 2 cells onto adjacent walkable spans over active frontier only
+            for (int pass = 0; pass < 2 && curbFrontier.Count > 0; ++pass)
             {
-                for (int z = 0; z < h; ++z)
+                nextFrontier.Clear();
+                for (int k = 0; k < curbFrontier.Count; ++k)
                 {
-                    for (int x = 0; x < w; ++x)
+                    var (x, z, i, c) = curbFrontier[k];
+                    if (c < spanCurbHeight[i])
+                        c = spanCurbHeight[i];
+                    ref RcCompactSpan s = ref chf.spans[i];
+                    for (int dir = 0; dir < 4; ++dir)
                     {
-                        ref RcCompactCell cell = ref chf.cells[x + z * w];
-                        for (int i = cell.index, ni = cell.index + cell.count; i < ni; ++i)
+                        int con = RcCommons.GetCon(ref s, dir);
+                        if (con == RcConstants.RC_NOT_CONNECTED)
+                            continue;
+                        int ax = x + RcCommons.GetDirOffsetX(dir);
+                        int az = z + RcCommons.GetDirOffsetY(dir);
+                        int ai = chf.cells[ax + az * w].index + con;
+                        if (c > spanCurbHeight[ai])
                         {
-                            float c = spanCurbHeight[i];
-                            if (c <= 0f)
-                                continue;
-                            ref RcCompactSpan s = ref chf.spans[i];
-                            for (int dir = 0; dir < 4; ++dir)
-                            {
-                                int con = RcCommons.GetCon(ref s, dir);
-                                if (con == RcConstants.RC_NOT_CONNECTED)
-                                    continue;
-                                int ax = x + RcCommons.GetDirOffsetX(dir);
-                                int az = z + RcCommons.GetDirOffsetY(dir);
-                                int ai = chf.cells[ax + az * w].index + con;
-                                if (c > spanCurbHeight[ai])
-                                    spanCurbHeight[ai] = c;
-                            }
+                            spanCurbHeight[ai] = c;
+                            if (pass == 0)
+                                nextFrontier.Add((ax, az, ai, c));
                         }
                     }
                 }
+                (curbFrontier, nextFrontier) = (nextFrontier, curbFrontier);
             }
         }
         finally

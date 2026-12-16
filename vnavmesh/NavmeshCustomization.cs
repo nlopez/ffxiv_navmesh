@@ -231,6 +231,63 @@ public static class CreateParamsExtensions
 		config.offMeshConUserID[^1] = userID;
 	}
 
+	public static void AddOffMeshConnections(this DtNavMeshCreateParams config, ReadOnlySpan<(Vector3 A, Vector3 B, float Radius, bool Bidirectional, int UserId)> connections)
+	{
+		if (connections.IsEmpty)
+			return;
+
+		bool insideTile(Vector3 p) => p.X >= config.bmin.X && p.Y >= config.bmin.Y && p.Z >= config.bmin.Z && p.X <= config.bmax.X && p.Y <= config.bmax.Y && p.Z <= config.bmax.Z;
+
+		int validCount = 0;
+		for (int i = 0; i < connections.Length; ++i)
+		{
+			var aInside = insideTile(connections[i].A);
+			var bInside = insideTile(connections[i].B);
+			if (aInside != bInside)
+			{
+				Service.Log.Error("This off-mesh connection would span two tiles, but Recast doesn't support these. Please adjust the endpoints or customize the mesh tile size so that both points are inside one tile.");
+				Service.Log.Error($"Bounding box of matched tile: {config.bmin} <=> {config.bmax}");
+				throw new ArgumentException("Invalid inter-tile off-mesh connection");
+			}
+			if (aInside)
+				validCount++;
+		}
+
+		if (validCount == 0)
+			return;
+
+		int baseIdx = config.offMeshConCount;
+		Extend(ref config.offMeshConVerts, validCount * 6);
+		Extend(ref config.offMeshConDir, validCount);
+		Extend(ref config.offMeshConFlags, validCount);
+		Extend(ref config.offMeshConRad, validCount);
+		Extend(ref config.offMeshConAreas, validCount);
+		Extend(ref config.offMeshConUserID, validCount);
+
+		int k = baseIdx;
+		for (int i = 0; i < connections.Length; ++i)
+		{
+			var c = connections[i];
+			if (!insideTile(c.A))
+				continue;
+
+			int vBase = k * 6;
+			config.offMeshConVerts![vBase + 0] = c.A.X;
+			config.offMeshConVerts![vBase + 1] = c.A.Y;
+			config.offMeshConVerts![vBase + 2] = c.A.Z;
+			config.offMeshConVerts![vBase + 3] = c.B.X;
+			config.offMeshConVerts![vBase + 4] = c.B.Y;
+			config.offMeshConVerts![vBase + 5] = c.B.Z;
+			config.offMeshConDir![k] = c.Bidirectional ? DtNavMesh.DT_OFFMESH_CON_BIDIR : 0;
+			config.offMeshConFlags![k] = 1;
+			config.offMeshConRad![k] = c.Radius;
+			config.offMeshConAreas![k] = RcConstants.RC_WALKABLE_AREA;
+			config.offMeshConUserID![k] = c.UserId;
+			k++;
+		}
+		config.offMeshConCount = baseIdx + validCount;
+	}
+
 	private static void Extend<T>([NotNull] ref T[]? arr, int add)
 	{
 		arr ??= [];
