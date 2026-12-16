@@ -9,22 +9,25 @@ using System.Numerics;
 namespace Navmesh;
 
 // full set of data needed for navigation in the zone
-public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume)
+public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume, Gpu.EsdfField? Esdf = null)
 {
 	public static readonly uint Magic = 0x444D564E; // 'NVMD'
-	public static readonly uint Version = 26;
+	public static readonly uint Version = 27;
 	public const int FLAG_UNREACHABLE = 0x10;
+	public const int CURB_SHIFT = 5;
+	public const int CURB_MASK = 0x00E0;
 	public const int FLAG_HAS_TERRAIN_METRICS = 0x8000;
 	public const int CLEARANCE_SHIFT = 8;
 	public const int CLEARANCE_MASK = 0x0F00;
 	public const int ROUGHNESS_SHIFT = 12;
 	public const int ROUGHNESS_MASK = 0x7000;
 
-	public static int EncodeTerrainMetrics(int baseFlags, float clearance01, float roughness01)
+	public static int EncodeTerrainMetrics(int baseFlags, float clearance01, float roughness01, float curbHeight = 0f)
 	{
 		var clearQ = Math.Clamp((int)MathF.Round(clearance01 * 15f), 0, 15);
 		var roughQ = Math.Clamp((int)MathF.Round(roughness01 * 7f), 0, 7);
-		return (baseFlags & 0x00FF) | FLAG_HAS_TERRAIN_METRICS | (clearQ << CLEARANCE_SHIFT) | (roughQ << ROUGHNESS_SHIFT);
+		var curbQ = Math.Clamp((int)MathF.Round(curbHeight / 0.20f, MidpointRounding.AwayFromZero), 0, 7);
+		return (baseFlags & 0x001F) | FLAG_HAS_TERRAIN_METRICS | (curbQ << CURB_SHIFT) | (clearQ << CLEARANCE_SHIFT) | (roughQ << ROUGHNESS_SHIFT);
 	}
 
 	public static bool TryGetTerrainMetrics(int polyFlags, out float clearance01, out float roughness01)
@@ -37,6 +40,18 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		}
 		clearance01 = ((polyFlags & CLEARANCE_MASK) >> CLEARANCE_SHIFT) / 15f;
 		roughness01 = ((polyFlags & ROUGHNESS_MASK) >> ROUGHNESS_SHIFT) / 7f;
+		return true;
+	}
+
+	public static bool TryGetCurbHeight(int polyFlags, out float curbHeight)
+	{
+		int q = (polyFlags & CURB_MASK) >> CURB_SHIFT;
+		if (q == 0)
+		{
+			curbHeight = 0f;
+			return false;
+		}
+		curbHeight = q * 0.20f;
 		return true;
 	}
 	public readonly List<(Vector3 Start, Vector3 End)> Links = []; // not serialized! actual links are added directly to the DtNavMesh, this field exists for visualization purposes
@@ -69,7 +84,8 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		using var compressedReader = new BinaryReader(new BrotliStream(reader.BaseStream, CompressionMode.Decompress, true));
 		var mesh = DeserializeMesh(compressedReader);
 		var volume = DeserializeVolume(compressedReader);
-		return new(customizationVersion, mesh, volume);
+		var esdf = compressedReader.ReadBoolean() ? Gpu.EsdfField.Deserialize(compressedReader) : null;
+		return new(customizationVersion, mesh, volume, esdf);
 	}
 
 	public void Serialize(BinaryWriter writer)
@@ -81,6 +97,8 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		using var compressedWriter = new BinaryWriter(new BrotliStream(writer.BaseStream, CompressionLevel.Optimal, true));
 		SerializeMesh(compressedWriter, Mesh);
 		SerializeVolume(compressedWriter, Volume);
+		compressedWriter.Write(Esdf != null);
+		Esdf?.Serialize(compressedWriter);
 	}
 
 	private static DtNavMesh DeserializeMesh(BinaryReader reader)

@@ -37,6 +37,10 @@ public class Voxelizer
 
     public void AddSpan(int x, int z, int y0, int y1)
     {
+        y0 = Math.Max(0, y0);
+        y1 = Math.Min(NumY - 1, y1);
+        if (y0 > y1)
+            return;
         var idx = VoxelToIndex(x, y0, z);
         for (int y = y0; y <= y1; ++y, idx += NumW)
             Contents[idx] = true;

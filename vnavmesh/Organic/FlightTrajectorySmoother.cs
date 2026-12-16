@@ -15,7 +15,8 @@ public static class FlightTrajectorySmoother
         List<Vector3> rawPoints,
         in OrganicConfigSnapshot cfg,
         Vector3? avoidCenter = null,
-        float avoidRadius = 0f)
+        float avoidRadius = 0f,
+        Gpu.EsdfField? esdf = null)
     {
         if (rawPoints.Count <= 1 || !cfg.EnableFlightSmoothing)
             return rawPoints;
@@ -39,6 +40,18 @@ public static class FlightTrajectorySmoother
                 TryInsertCruiseArc(volume, pts, cfg.FlightCruiseClearance, avoidCenter, avoidRadius);
         }
 
+        if (pts.Count == 2 && cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
+        {
+            var mid = 0.5f * (pts[0] + pts[1]);
+            if (esdf.Sample3D(mid, out float midD, out _) && midD < cfg.EsdfFlightRepulsionRadius
+                && IsEmpty(volume, mid)
+                && HasClearLine(volume, pts[0], mid, avoidCenter, avoidRadius)
+                && HasClearLine(volume, mid, pts[1], avoidCenter, avoidRadius))
+            {
+                pts.Insert(1, mid);
+            }
+        }
+
         if (pts.Count < 3)
             return pts;
 
@@ -49,6 +62,8 @@ public static class FlightTrajectorySmoother
         {
             ApplyBankedTurnPass(volume, work, avoidCenter, avoidRadius);
             ApplyPitchFlarePass(volume, work, avoidCenter, avoidRadius);
+            if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
+                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, avoidCenter, avoidRadius);
         }
 
         // Light collinear cleanup preserving curves and flare points
@@ -69,7 +84,15 @@ public static class FlightTrajectorySmoother
                 float t = Math.Clamp(Vector3.Dot(cur - prev, ac) / lenSq, 0f, 1f);
                 var proj = prev + t * ac;
                 if (Vector3.DistanceSquared(cur, proj) < 0.15f * 0.15f && HasClearLine(volume, prev, next, avoidCenter, avoidRadius))
-                    continue;
+                {
+                    bool preserveEsdf = cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D
+                        && esdf.Sample3D(cur, out float curD, out _)
+                        && curD < cfg.EsdfFlightRepulsionRadius
+                        && esdf.Sample3D(proj, out float projD, out _)
+                        && curD - projD > 0.25f;
+                    if (!preserveEsdf)
+                        continue;
+                }
             }
 
             cleaned.Add(cur);
@@ -199,6 +222,38 @@ public static class FlightTrajectorySmoother
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
                 TryMovePoint(volume, pts, i, desired, avoidCenter, avoidRadius);
             }
+        }
+    }
+
+    private static void ApplyEsdfRepulsionPass(
+        VoxelMap volume,
+        Gpu.EsdfField esdf,
+        List<Vector3> pts,
+        in OrganicConfigSnapshot cfg,
+        Vector3? avoidCenter,
+        float avoidRadius)
+    {
+        var startPos = pts[0];
+        var endPos = pts[^1];
+        float radius = cfg.EsdfFlightRepulsionRadius;
+        float weight = cfg.EsdfFlightRepulsionWeight;
+        if (radius <= 0.1f || weight <= 0f)
+            return;
+
+        for (int i = 1; i < pts.Count - 1; ++i)
+        {
+            var cur = pts[i];
+            float distToEnd = MathF.Min(Vector3.Distance(cur, startPos), Vector3.Distance(cur, endPos));
+            float endFade = Math.Clamp((distToEnd - 2.5f) / 5.0f, 0f, 1f);
+            if (endFade <= 0f)
+                continue;
+
+            if (!esdf.Sample3D(cur, out float dist, out var grad) || dist >= radius || grad == Vector3.Zero)
+                continue;
+
+            float u = 1f - dist / radius;
+            float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
+            TryMovePoint(volume, pts, i, cur + grad * pushMag, avoidCenter, avoidRadius);
         }
     }
 

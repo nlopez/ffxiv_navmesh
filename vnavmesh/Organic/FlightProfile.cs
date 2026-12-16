@@ -16,6 +16,7 @@ public sealed class FlightProfile
     private readonly OrganicConfigSnapshot _cfg;
     private readonly RotatedSimplexField _simplex;
     private readonly PheromoneSnapshot _pheromone;
+    private readonly Gpu.EsdfField? _esdf;
     private readonly Dictionary<long, float> _clearanceCache = new();
 
     public bool UseAnisotropicLimits => _cfg.EnableAnisotropicFlight && _totalFlightXZ >= 18f;
@@ -26,7 +27,8 @@ public sealed class FlightProfile
         Vector3 goalPos,
         in OrganicConfigSnapshot cfg,
         in RotatedSimplexField simplex,
-        in PheromoneSnapshot pheromone)
+        in PheromoneSnapshot pheromone,
+        Gpu.EsdfField? esdf = null)
     {
         _volume = volume;
         _startPos = startPos;
@@ -35,6 +37,7 @@ public sealed class FlightProfile
         _cfg = cfg;
         _simplex = simplex;
         _pheromone = pheromone;
+        _esdf = esdf;
     }
 
     public float EvaluateEdgeCost(Vector3 fromPos, Vector3 toPos, float baseDistance)
@@ -98,6 +101,17 @@ public sealed class FlightProfile
         {
             float dy = MathF.Abs(toPos.Y - fromPos.Y);
             return baseDistance * mult + 0.2f * dy;
+        }
+
+        if (_cfg.EnableEsdfWallRepulsion && _esdf != null && _esdf.Has3D && _cfg.EsdfFlightRepulsionRadius > 0.1f && _cfg.EsdfFlightRepulsionWeight > 0f)
+        {
+            if (_esdf.Sample3D(mid, out float dist3D, out _) && dist3D < _cfg.EsdfFlightRepulsionRadius)
+            {
+                float distFromEnds = MathF.Min(FlatDist(mid, _startPos), FlatDist(mid, _goalPos));
+                float endFade = Math.Clamp((distFromEnds - 2.5f) / 5.0f, 0f, 1f);
+                float u = 1f - dist3D / _cfg.EsdfFlightRepulsionRadius;
+                mult += endFade * 0.65f * _cfg.EsdfFlightRepulsionWeight * u * u;
+            }
         }
 
         return baseDistance * mult;

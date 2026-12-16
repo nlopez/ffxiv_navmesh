@@ -56,6 +56,22 @@ public class Config
     public float FlightCeilingPenaltyWeight = 0.25f;
     public bool EnableFlightSmoothing = true;
 
+    public bool EnableGpuVoxelization = true;
+    public float GpuCellSize = 0.10f;
+    public float GpuCellHeight = 0.10f;
+    public bool EnableAnticipatoryCurbJump = true;
+
+    public bool EnableEsdfWallRepulsion = true;
+    public float EsdfGroundRepulsionRadius = 3.5f;
+    public float EsdfGroundRepulsionWeight = 1.8f;
+    public float EsdfFlightRepulsionRadius = 8.0f;
+    public float EsdfFlightRepulsionWeight = 2.2f;
+
+    public bool EnableDynamicEntityAvoidance = true;
+    public float DynamicEntityPersonalSpace = 0.85f;
+    public float DynamicEntityAvoidanceWeight = 1.6f;
+    public float DynamicEntityMaxDeflection = 2.5f;
+
     public Organic.OrganicConfigSnapshot CreateOrganicSnapshot() => new(
         EnableOrganicMovement,
         Math.Clamp(RandomnessMultiplier, 0f, 1f),
@@ -86,7 +102,20 @@ public class Config
         FlightCruiseClearance,
         FlightGroundPenaltyWeight,
         FlightCeilingPenaltyWeight,
-        EnableFlightSmoothing);
+        EnableFlightSmoothing,
+        EnableGpuVoxelization,
+        GpuCellSize,
+        GpuCellHeight,
+        EnableAnticipatoryCurbJump,
+        EnableEsdfWallRepulsion,
+        EsdfGroundRepulsionRadius,
+        EsdfGroundRepulsionWeight,
+        EsdfFlightRepulsionRadius,
+        EsdfFlightRepulsionWeight,
+        EnableDynamicEntityAvoidance,
+        DynamicEntityPersonalSpace,
+        DynamicEntityAvoidanceWeight,
+        DynamicEntityMaxDeflection);
 
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
@@ -256,6 +285,55 @@ public class Config
                 }
                 if (ImGui.Checkbox("Banked arc & flare flight smoothing", ref EnableFlightSmoothing))
                     NotifyModified();
+
+                ImGui.Separator();
+                ImGui.TextUnformatted("GPU Rasterization & Spatial Fields (Rebuild via /vnav rebuild)");
+                if (ImGui.Checkbox("High-res orthographic GPU voxelization", ref EnableGpuVoxelization))
+                    NotifyModified();
+                using (ImRaii.Disabled(!EnableGpuVoxelization))
+                {
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("GPU cell size XZ (yalms)", ref GpuCellSize, 0.08f, 0.25f, "%.2f"))
+                        NotifyModified();
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("GPU cell height Y (yalms)", ref GpuCellHeight, 0.05f, 0.25f, "%.2f"))
+                        NotifyModified();
+                }
+                if (ImGui.Checkbox("Anticipatory running jump over curbs", ref EnableAnticipatoryCurbJump))
+                    NotifyModified();
+
+                if (ImGui.Checkbox("GPU JFA ESDF continuous wall repulsion", ref EnableEsdfWallRepulsion))
+                    NotifyModified();
+                using (ImRaii.Disabled(!EnableEsdfWallRepulsion))
+                {
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("ESDF ground repulsion radius (yalms)", ref EsdfGroundRepulsionRadius, 1.0f, 8.0f, "%.1f"))
+                        NotifyModified();
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("ESDF ground repulsion weight", ref EsdfGroundRepulsionWeight, 0f, 5.0f, "%.2f"))
+                        NotifyModified();
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("ESDF flight repulsion radius (yalms)", ref EsdfFlightRepulsionRadius, 2.0f, 16.0f, "%.1f"))
+                        NotifyModified();
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("ESDF flight repulsion weight", ref EsdfFlightRepulsionWeight, 0f, 6.0f, "%.2f"))
+                        NotifyModified();
+                }
+
+                if (ImGui.Checkbox("Real-time dynamic entity crowd avoidance", ref EnableDynamicEntityAvoidance))
+                    NotifyModified();
+                using (ImRaii.Disabled(!EnableDynamicEntityAvoidance))
+                {
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("Personal space padding (yalms)", ref DynamicEntityPersonalSpace, 0.2f, 2.5f, "%.2f"))
+                        NotifyModified();
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("Crowd avoidance weight", ref DynamicEntityAvoidanceWeight, 0f, 4.0f, "%.2f"))
+                        NotifyModified();
+                    ImGui.SetNextItemWidth(200);
+                    if (ImGui.SliderFloat("Max lateral deflection (yalms)", ref DynamicEntityMaxDeflection, 0.5f, 5.0f, "%.2f"))
+                        NotifyModified();
+                }
             }
         }
     }

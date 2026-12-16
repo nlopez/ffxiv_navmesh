@@ -1,3 +1,4 @@
+using DotRecast.Detour;
 using Navmesh.Movement;
 using System;
 using System.Collections.Generic;
@@ -13,7 +14,8 @@ public readonly record struct SteeringOutput(
     float CameraDesiredAltitudeRad,
     float CameraSpeedHRad,
     float CameraSpeedVRad,
-    float LookaheadDistance);
+    float LookaheadDistance,
+    bool ShouldJump = false);
 
 public sealed class OrganicSteering
 {
@@ -23,6 +25,8 @@ public sealed class OrganicSteering
     private const float MaxYawAccel = 18.0f;
     private const float ChordPeriod = 0.11f;
 
+    private static readonly float[] CandidateLateralOffsets = [-2.4f, -1.6f, -0.9f, 0f, 0.9f, 1.6f, 2.4f];
+
     private Vector3? _prevPos;
     private float _speedEma = 6.0f;
     private bool _hasYaw;
@@ -30,6 +34,9 @@ public sealed class OrganicSteering
     private float _yawRate;
     private bool _inSaccade;
     private float _chordTimer;
+    private Vector2 _avoidOffsetEma;
+    private float _avoidSideBias;
+    private float _jumpCooldown;
 
     public void Reset()
     {
@@ -40,6 +47,9 @@ public sealed class OrganicSteering
         _yawRate = 0f;
         _inSaccade = false;
         _chordTimer = 0f;
+        _avoidOffsetEma = Vector2.Zero;
+        _avoidSideBias = 0f;
+        _jumpCooldown = 0f;
     }
 
     public SteeringOutput Update(
@@ -51,9 +61,14 @@ public sealed class OrganicSteering
         IReadOnlyList<Waypoint> waypoints,
         float dt,
         float defaultCameraAltRad,
-        in OrganicConfigSnapshot cfg)
+        in OrganicConfigSnapshot cfg,
+        Gpu.DynamicEntityCostField? dynamicCostField = null,
+        Gpu.EsdfField? esdf = null,
+        DtNavMeshQuery? navQuery = null,
+        IDtQueryFilter? navFilter = null)
     {
         dt = Math.Clamp(dt, 1f / 240f, 0.1f);
+        _jumpCooldown = MathF.Max(0f, _jumpCooldown - dt);
 
         if (_prevPos.HasValue)
         {
@@ -69,6 +84,40 @@ public sealed class OrganicSteering
         float lookahead = Math.Clamp(_speedEma * 0.42f * turnAtten, 1.4f, 6.5f);
 
         var (steeringTarget, distToForcedOrEnd) = SamplePathTarget(playerPos, waypoints, lookahead, applyChordSafety: true);
+
+        Vector2 fwdXZ = new(steeringTarget.X - playerPos.X, steeringTarget.Z - playerPos.Z);
+        float fwdLen = fwdXZ.Length();
+        fwdXZ = fwdLen > 1e-4f ? fwdXZ / fwdLen : new Vector2(MathF.Sin(playerRotationRad), MathF.Cos(playerRotationRad));
+
+        if (!isFlying && cfg.EnableDynamicEntityAvoidance && dynamicCostField != null && dynamicCostField.HasEntities && waypoints.Count > 0)
+        {
+            steeringTarget = ApplyDynamicEntityAvoidance(
+                playerPos,
+                steeringTarget,
+                fwdXZ,
+                lookahead,
+                distToForcedOrEnd,
+                FlatDist(playerPos, waypoints[^1].Position),
+                dt,
+                cfg,
+                dynamicCostField,
+                esdf,
+                navQuery,
+                navFilter);
+        }
+        else
+        {
+            _avoidOffsetEma = Vector2.Lerp(_avoidOffsetEma, Vector2.Zero, Math.Clamp(dt * 8f, 0f, 1f));
+            _avoidSideBias *= MathF.Exp(-dt * 2f);
+        }
+
+        bool shouldJump = false;
+        if (!isFlying && cfg.EnableAnticipatoryCurbJump && _jumpCooldown <= 0f && _speedEma >= 4.0f && distToForcedOrEnd > 0.8f && waypoints.Count > 0)
+        {
+            shouldJump = ShouldTriggerAnticipatoryJump(playerPos, fwdXZ, waypoints, navQuery, navFilter);
+            if (shouldJump)
+                _jumpCooldown = 1.2f;
+        }
 
         float targetYaw = MathF.Atan2(steeringTarget.X - playerPos.X, steeringTarget.Z - playerPos.Z);
         if (!_hasYaw || distToForcedOrEnd < 1.2f)
@@ -173,7 +222,177 @@ public sealed class OrganicSteering
             camDesiredAlt,
             camSpeedH,
             180f * DegToRad,
-            lookahead);
+            lookahead,
+            shouldJump);
+    }
+
+    private Vector3 ApplyDynamicEntityAvoidance(
+        Vector3 playerPos,
+        Vector3 steeringTarget,
+        Vector2 fwdXZ,
+        float lookahead,
+        float distToForcedOrEnd,
+        float distToFinal,
+        float dt,
+        in OrganicConfigSnapshot cfg,
+        Gpu.DynamicEntityCostField costField,
+        Gpu.EsdfField? esdf,
+        DtNavMeshQuery? navQuery,
+        IDtQueryFilter? navFilter)
+    {
+        float avoidFade = Math.Clamp((MathF.Min(distToForcedOrEnd, distToFinal) - 1.5f) / 3.0f, 0f, 1f);
+        var rightXZ = new Vector2(-fwdXZ.Y, fwdXZ.X);
+
+        float maxProbeCost = 0f;
+        Span<float> probeFracs = [0.35f, 0.70f, 1.0f];
+        for (int i = 0; i < probeFracs.Length; ++i)
+        {
+            float d = lookahead * probeFracs[i];
+            var p = new Vector3(playerPos.X + fwdXZ.X * d, playerPos.Y, playerPos.Z + fwdXZ.Y * d);
+            if (costField.Sample(p, out float c, out _) && c > maxProbeCost)
+                maxProbeCost = c;
+        }
+
+        bool hasPlayerCost = costField.Sample(playerPos, out float playerCost, out var playerGradXZ);
+        if (hasPlayerCost && playerCost > maxProbeCost)
+            maxProbeCost = playerCost;
+
+        Vector2 desiredAvoid = Vector2.Zero;
+        if (maxProbeCost > 0.08f && avoidFade > 0f)
+        {
+            float maxDeflect = MathF.Max(0.25f, cfg.DynamicEntityMaxDeflection);
+            float scale = maxDeflect / 2.4f;
+            float bestOff = 0f;
+            float bestScore = float.MaxValue;
+
+            for (int cIdx = 0; cIdx < CandidateLateralOffsets.Length; ++cIdx)
+            {
+                float off = CandidateLateralOffsets[cIdx] * scale;
+                float integratedCost = 0f;
+                for (int pIdx = 0; pIdx < probeFracs.Length; ++pIdx)
+                {
+                    float d = lookahead * probeFracs[pIdx];
+                    float shift = off * probeFracs[pIdx];
+                    var probe = new Vector3(
+                        playerPos.X + fwdXZ.X * d + rightXZ.X * shift,
+                        playerPos.Y,
+                        playerPos.Z + fwdXZ.Y * d + rightXZ.Y * shift);
+                    if (costField.Sample(probe, out float c, out _))
+                        integratedCost += c;
+                }
+
+                float score = integratedCost * cfg.DynamicEntityAvoidanceWeight
+                    + 0.12f * MathF.Abs(off)
+                    - 0.15f * MathF.Sign(off) * _avoidSideBias;
+
+                var candTarget = new Vector3(
+                    steeringTarget.X + rightXZ.X * off,
+                    steeringTarget.Y,
+                    steeringTarget.Z + rightXZ.Y * off);
+
+                if (esdf != null && esdf.Has2D && esdf.Sample2D(candTarget, out float wallD, out _) && wallD < 0.55f)
+                    score += (0.55f - wallD) * 20f;
+
+                if (navQuery != null && navFilter != null)
+                {
+                    navQuery.FindNearestPoly(candTarget.SystemToRecast(), new(0.45f, 1.5f, 0.45f), navFilter, out var polyRef, out _, out var isOverPoly);
+                    if (polyRef == 0 || !isOverPoly)
+                        score += 25f;
+                }
+
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestOff = off;
+                }
+            }
+
+            _avoidSideBias = Math.Clamp(_avoidSideBias * 0.85f + MathF.Sign(bestOff) * 0.35f, -1f, 1f);
+            desiredAvoid = rightXZ * bestOff;
+
+            if (hasPlayerCost && playerCost > 0.25f && playerGradXZ != Vector2.Zero)
+            {
+                float gradLen = playerGradXZ.Length();
+                if (gradLen > 1e-4f)
+                {
+                    var gradPush = -(playerGradXZ / gradLen) * MathF.Min(0.8f, playerCost * 0.45f);
+                    desiredAvoid += gradPush;
+                }
+            }
+
+            float len = desiredAvoid.Length();
+            if (len > maxDeflect)
+                desiredAvoid *= maxDeflect / len;
+            desiredAvoid *= avoidFade;
+        }
+        else
+        {
+            _avoidSideBias *= MathF.Exp(-dt * 2f);
+        }
+
+        _avoidOffsetEma = Vector2.Lerp(_avoidOffsetEma, desiredAvoid, Math.Clamp(dt * 7f, 0f, 1f));
+        var deflected = new Vector3(
+            steeringTarget.X + _avoidOffsetEma.X,
+            steeringTarget.Y,
+            steeringTarget.Z + _avoidOffsetEma.Y);
+
+        if (navQuery != null && navFilter != null && _avoidOffsetEma.LengthSquared() > 1e-4f)
+        {
+            if (navQuery.FindNearestPoly(deflected.SystemToRecast(), new(1.0f, 2.0f, 1.0f), navFilter, out var nearestRef, out var nearestPt, out var isOver).Succeeded() && nearestRef != 0)
+            {
+                if (!isOver)
+                    deflected = nearestPt.RecastToSystem();
+            }
+        }
+
+        return deflected;
+    }
+
+    private bool ShouldTriggerAnticipatoryJump(
+        Vector3 playerPos,
+        Vector2 fwdXZ,
+        IReadOnlyList<Waypoint> waypoints,
+        DtNavMeshQuery? navQuery,
+        IDtQueryFilter? navFilter)
+    {
+        float lead = Math.Clamp(_speedEma * 0.25f, 0.8f, 1.8f);
+        float maxCheckDist = lead + 0.6f;
+
+        var prev = playerPos;
+        float accum = 0f;
+        for (int i = 0; i < waypoints.Count && accum <= maxCheckDist; ++i)
+        {
+            var cur = waypoints[i].Position;
+            float flatRun = FlatDist(prev, cur);
+            float dy = cur.Y - prev.Y;
+
+            if (dy is >= 0.35f and <= 1.15f && flatRun <= 1.8f)
+            {
+                float distToStep = FlatDist(playerPos, i == 0 ? cur : prev);
+                if (distToStep is >= 0.35f and <= 1.9f)
+                    return true;
+            }
+
+            accum += flatRun;
+            prev = cur;
+        }
+
+        if (navQuery != null && navFilter != null)
+        {
+            var probePos = new Vector3(playerPos.X + fwdXZ.X * lead, playerPos.Y, playerPos.Z + fwdXZ.Y * lead);
+            if (navQuery.FindNearestPoly(probePos.SystemToRecast(), new(0.6f, 2.0f, 0.6f), navFilter, out var aheadRef, out var aheadPt, out _).Succeeded() && aheadRef != 0)
+            {
+                if (navQuery.GetAttachedNavMesh().GetPolyFlags(aheadRef, out var aheadFlags).Succeeded()
+                    && Navmesh.TryGetCurbHeight(aheadFlags, out float curbH)
+                    && curbH >= 0.35f
+                    && aheadPt.Y - playerPos.Y >= 0.25f)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static (Vector3 Target, float DistToForcedOrEnd) SamplePathTarget(

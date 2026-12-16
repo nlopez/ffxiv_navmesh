@@ -339,7 +339,7 @@ public sealed class NavmeshManager : IDisposable
 		cancel.ThrowIfCancellationRequested();
 
 		// cache doesn't exist or can't be used for whatever reason - build navmesh from scratch
-		var builder = new NavmeshBuilder(scene, customization);
+		using var builder = new NavmeshBuilder(scene, customization);
 		var deltaProgress = 0.99f / (builder.NumTilesX * builder.NumTilesZ);
 		builder.BuildTiles(() =>
 		{

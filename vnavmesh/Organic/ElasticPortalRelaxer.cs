@@ -106,7 +106,8 @@ public static class ElasticPortalRelaxer
         in OrganicConfigSnapshot cfg,
         Random rng,
         Vector3? avoidCenter = null,
-        float avoidRadius = 0f)
+        float avoidRadius = 0f,
+        Gpu.EsdfField? esdf = null)
     {
         if (corridor.Count == 0)
             return null;
@@ -152,7 +153,7 @@ public static class ElasticPortalRelaxer
                 var anchor = 0.5f * (left + right);
                 if (portalLefts.Count > 0)
                 {
-                    RelaxAndAppendSegment(segStart, anchor, portalLefts, portalRights, cfg, rng, avoidCenter, avoidRadius, result);
+                    RelaxAndAppendSegment(segStart, anchor, portalLefts, portalRights, cfg, rng, avoidCenter, avoidRadius, esdf, result);
                     portalLefts.Clear();
                     portalRights.Clear();
                 }
@@ -169,7 +170,7 @@ public static class ElasticPortalRelaxer
 
         if (portalLefts.Count > 0)
         {
-            RelaxAndAppendSegment(segStart, clampedEnd, portalLefts, portalRights, cfg, rng, avoidCenter, avoidRadius, result);
+            RelaxAndAppendSegment(segStart, clampedEnd, portalLefts, portalRights, cfg, rng, avoidCenter, avoidRadius, esdf, result);
         }
 
         if (Vector3.DistanceSquared(result[^1].Position, endPos) > 1e-4f)
@@ -187,6 +188,7 @@ public static class ElasticPortalRelaxer
         Random rng,
         Vector3? avoidCenter,
         float avoidRadius,
+        Gpu.EsdfField? esdf,
         List<Waypoint> output)
     {
         int m = portalLefts.Count;
@@ -260,10 +262,10 @@ public static class ElasticPortalRelaxer
             for (int iter = 0; iter < GaussSeidelIterations; ++iter)
             {
                 for (int k = 1; k <= m; ++k)
-                    RelaxPortalIndex(k, m, wLen, wCurv, lArr, dArr, pArr, tArr, tMinArr, tMaxArr, muArr, driftWArr);
+                    RelaxPortalIndex(k, m, wLen, wCurv, cfg, esdf, lArr, dArr, pArr, tArr, tMinArr, tMaxArr, muArr, driftWArr);
 
                 for (int k = m; k >= 1; --k)
-                    RelaxPortalIndex(k, m, wLen, wCurv, lArr, dArr, pArr, tArr, tMinArr, tMaxArr, muArr, driftWArr);
+                    RelaxPortalIndex(k, m, wLen, wCurv, cfg, esdf, lArr, dArr, pArr, tArr, tMinArr, tMaxArr, muArr, driftWArr);
             }
 
             // Emit relaxed polyline, preserving arcs and skipping only duplicates / strictly collinear intermediates
@@ -284,7 +286,15 @@ public static class ElasticPortalRelaxer
                 var next = (i + 1 < segmentPts.Count) ? segmentPts[i + 1] : segEnd;
 
                 if (IsNearlyCollinear(prev, cur, next, 0.02f))
-                    continue;
+                {
+                    bool preserveEsdfArc = cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has2D
+                        && esdf.Sample2D(cur, out float curWallDist, out _)
+                        && curWallDist < cfg.EsdfGroundRepulsionRadius
+                        && esdf.Sample2D(0.5f * (prev + next), out float midWallDist, out _)
+                        && curWallDist - midWallDist > 0.12f;
+                    if (!preserveEsdfArc)
+                        continue;
+                }
 
                 AppendWaypointDedup(output, new Waypoint(cur, Navmesh.AreaId.Default));
             }
@@ -307,6 +317,8 @@ public static class ElasticPortalRelaxer
         int m,
         float wLen,
         float wCurv,
+        in OrganicConfigSnapshot cfg,
+        Gpu.EsdfField? esdf,
         Vector3[] lArr,
         Vector3[] dArr,
         Vector3[] pArr,
@@ -345,6 +357,19 @@ public static class ElasticPortalRelaxer
             a += wCurv * dSq;
             var targetNext = 2f * pArr[k + 1] - pArr[k + 2];
             b += wCurv * Vector3.Dot(targetNext - l, d);
+        }
+
+        if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has2D && cfg.EsdfGroundRepulsionRadius > 0.1f && cfg.EsdfGroundRepulsionWeight > 0f)
+        {
+            if (esdf.Sample2D(pArr[k], out float wallDist, out var gradXZ) && wallDist < cfg.EsdfGroundRepulsionRadius && gradXZ != Vector2.Zero)
+            {
+                float u = 1f - wallDist / cfg.EsdfGroundRepulsionRadius;
+                float repelMag = cfg.EsdfGroundRepulsionWeight * u * u;
+                var targetRepelled = pArr[k] + new Vector3(gradXZ.X, 0f, gradXZ.Y) * repelMag;
+                const float wEsdf = 1.6f;
+                a += wEsdf * dSq;
+                b += wEsdf * Vector3.Dot(targetRepelled - l, d);
+            }
         }
 
         float tNew = a > 1e-8f ? Math.Clamp(b / a, tMinArr[k], tMaxArr[k]) : muArr[k];

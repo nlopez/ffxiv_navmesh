@@ -1,0 +1,384 @@
+using System;
+using System.IO;
+using System.Numerics;
+
+namespace Navmesh.Gpu;
+
+public sealed class TileEsdf2D
+{
+    public int Resolution { get; }
+    public float MaxDist { get; }
+    public byte[] Data { get; }
+
+    public TileEsdf2D(int resolution, float maxDist, byte[] data)
+    {
+        Resolution = resolution;
+        MaxDist = maxDist;
+        Data = data;
+    }
+
+    public float SampleTexel(int x, int z) => (Data[z * Resolution + x] / 255.0f) * MaxDist;
+}
+
+public sealed class TileEsdf3D
+{
+    public int SizeXZ { get; }
+    public int SizeY { get; }
+    public int SlabMinVoxelY { get; }
+    public float VoxelSize { get; }
+    public float MaxDist { get; }
+    public byte[] Data { get; }
+
+    public TileEsdf3D(int sizeXZ, int sizeY, int slabMinVoxelY, float voxelSize, float maxDist, byte[] data)
+    {
+        SizeXZ = sizeXZ;
+        SizeY = sizeY;
+        SlabMinVoxelY = slabMinVoxelY;
+        VoxelSize = voxelSize;
+        MaxDist = maxDist;
+        Data = data;
+    }
+
+    public float SampleVoxel(int lx, int ly, int lz)
+        => (Data[(lz * SizeXZ + lx) * SizeY + ly] / 255.0f) * MaxDist;
+}
+
+/// <summary>
+/// Per-zone quantized 2D (walkable boundary) and 3D (flight volume) Euclidean Signed Distance Field
+/// with seamless cross-tile bilinear/trilinear distance and gradient queries.
+/// </summary>
+public sealed class EsdfField
+{
+    public Vector3 BoundsMin { get; }
+    public Vector3 BoundsMax { get; }
+    public int NumTilesX { get; }
+    public int NumTilesZ { get; }
+    public float TileWidthWorld { get; }
+    public float TileHeightWorld { get; }
+
+    public TileEsdf2D?[] Tiles2D { get; }
+    public TileEsdf3D?[]? Tiles3D { get; }
+
+    private volatile bool _has2D;
+    private volatile bool _has3D;
+    private int _res2D;
+    private int _size3DXZ;
+    private float _voxelSize3D;
+
+    public bool Has2D => _has2D;
+    public bool Has3D => _has3D;
+
+    public EsdfField(Vector3 boundsMin, Vector3 boundsMax, int numTilesX, int numTilesZ, bool support3D)
+    {
+        BoundsMin = boundsMin;
+        BoundsMax = boundsMax;
+        NumTilesX = numTilesX;
+        NumTilesZ = numTilesZ;
+        TileWidthWorld = (boundsMax.X - boundsMin.X) / numTilesX;
+        TileHeightWorld = (boundsMax.Z - boundsMin.Z) / numTilesZ;
+        Tiles2D = new TileEsdf2D?[numTilesX * numTilesZ];
+        Tiles3D = support3D ? new TileEsdf3D?[numTilesX * numTilesZ] : null;
+    }
+
+    public void SetTile2D(int tx, int tz, TileEsdf2D? tile)
+    {
+        Tiles2D[tz * NumTilesX + tx] = tile;
+        if (tile != null)
+        {
+            _res2D = tile.Resolution;
+            _has2D = true;
+        }
+    }
+
+    public void SetTile3D(int tx, int tz, TileEsdf3D? tile)
+    {
+        if (Tiles3D == null)
+            return;
+        Tiles3D[tz * NumTilesX + tx] = tile;
+        if (tile != null)
+        {
+            _size3DXZ = tile.SizeXZ;
+            _voxelSize3D = tile.VoxelSize;
+            _has3D = true;
+        }
+    }
+
+    public bool Sample2D(Vector3 pos, out float distWorld, out Vector2 gradXZ)
+    {
+        distWorld = 0f;
+        gradXZ = Vector2.Zero;
+        if (!_has2D || _res2D <= 0)
+            return false;
+
+        int res = _res2D;
+        float texelX = TileWidthWorld / res;
+        float texelZ = TileHeightWorld / res;
+        float gx = (pos.X - BoundsMin.X) / texelX - 0.5f;
+        float gz = (pos.Z - BoundsMin.Z) / texelZ - 0.5f;
+
+        if (!Sample2DBilinear(gx, gz, res, out distWorld))
+            return false;
+
+        float dPlusX = Sample2DBilinear(gx + 1f, gz, res, out float px) ? px : distWorld;
+        float dMinusX = Sample2DBilinear(gx - 1f, gz, res, out float mx) ? mx : distWorld;
+        float dPlusZ = Sample2DBilinear(gx, gz + 1f, res, out float pz) ? pz : distWorld;
+        float dMinusZ = Sample2DBilinear(gx, gz - 1f, res, out float mz) ? mz : distWorld;
+
+        var g = new Vector2((dPlusX - dMinusX) / (2f * texelX), (dPlusZ - dMinusZ) / (2f * texelZ));
+        float len = g.Length();
+        gradXZ = len > 1e-4f ? g / len : Vector2.Zero;
+        return true;
+    }
+
+    private bool Sample2DBilinear(float gx, float gz, int res, out float dist)
+    {
+        dist = 0f;
+        int x0 = (int)MathF.Floor(gx);
+        int z0 = (int)MathF.Floor(gz);
+        float fx = gx - x0;
+        float fz = gz - z0;
+
+        int cx = (int)MathF.Round(gx);
+        int cz = (int)MathF.Round(gz);
+        if (!TryRead2DTexel(cx, cz, res, out float center))
+            return false;
+
+        float d00 = TryRead2DTexel(x0, z0, res, out float v00) ? v00 : center;
+        float d10 = TryRead2DTexel(x0 + 1, z0, res, out float v10) ? v10 : center;
+        float d01 = TryRead2DTexel(x0, z0 + 1, res, out float v01) ? v01 : center;
+        float d11 = TryRead2DTexel(x0 + 1, z0 + 1, res, out float v11) ? v11 : center;
+
+        float a = d00 + (d10 - d00) * fx;
+        float b = d01 + (d11 - d01) * fx;
+        dist = a + (b - a) * fz;
+        return true;
+    }
+
+    private bool TryRead2DTexel(int tx, int tz, int res, out float dist)
+    {
+        dist = 0f;
+        int maxGlobalX = NumTilesX * res;
+        int maxGlobalZ = NumTilesZ * res;
+        if ((uint)tx >= (uint)maxGlobalX || (uint)tz >= (uint)maxGlobalZ)
+            return false;
+
+        int tileX = tx / res;
+        int tileZ = tz / res;
+        var tile = Tiles2D[tileZ * NumTilesX + tileX];
+        if (tile == null)
+            return false;
+
+        dist = tile.SampleTexel(tx - tileX * res, tz - tileZ * res);
+        return true;
+    }
+
+    public bool Sample3D(Vector3 pos, out float distWorld, out Vector3 gradXYZ)
+    {
+        distWorld = 0f;
+        gradXYZ = Vector3.Zero;
+        if (!_has3D || Tiles3D == null || _size3DXZ <= 0 || _voxelSize3D <= 0f)
+            return false;
+
+        int sizeXZ = _size3DXZ;
+        float vs = _voxelSize3D;
+        float gx = (pos.X - BoundsMin.X) / vs - 0.5f;
+        float gy = (pos.Y - BoundsMin.Y) / vs - 0.5f;
+        float gz = (pos.Z - BoundsMin.Z) / vs - 0.5f;
+
+        if (!Sample3DTrilinear(gx, gy, gz, sizeXZ, vs, out distWorld))
+            return false;
+
+        float dpx = Sample3DTrilinear(gx + 1f, gy, gz, sizeXZ, vs, out float px) ? px : distWorld;
+        float dmx = Sample3DTrilinear(gx - 1f, gy, gz, sizeXZ, vs, out float mx) ? mx : distWorld;
+        float dpy = Sample3DTrilinear(gx, gy + 1f, gz, sizeXZ, vs, out float py) ? py : distWorld;
+        float dmy = Sample3DTrilinear(gx, gy - 1f, gz, sizeXZ, vs, out float my) ? my : distWorld;
+        float dpz = Sample3DTrilinear(gx, gy, gz + 1f, sizeXZ, vs, out float pz) ? pz : distWorld;
+        float dmz = Sample3DTrilinear(gx, gy, gz - 1f, sizeXZ, vs, out float mz) ? mz : distWorld;
+
+        float inv2Vs = 1f / (2f * vs);
+        var g = new Vector3((dpx - dmx) * inv2Vs, (dpy - dmy) * inv2Vs, (dpz - dmz) * inv2Vs);
+        float len = g.Length();
+        gradXYZ = len > 1e-4f ? g / len : Vector3.Zero;
+        return true;
+    }
+
+    private bool Sample3DTrilinear(float gx, float gy, float gz, int sizeXZ, float voxelSize, out float dist)
+    {
+        dist = 0f;
+        int x0 = (int)MathF.Floor(gx);
+        int y0 = (int)MathF.Floor(gy);
+        int z0 = (int)MathF.Floor(gz);
+        float fx = gx - x0;
+        float fy = gy - y0;
+        float fz = gz - z0;
+
+        int cx = (int)MathF.Round(gx);
+        int cy = (int)MathF.Round(gy);
+        int cz = (int)MathF.Round(gz);
+        if (!TryRead3DVoxel(cx, cy, cz, sizeXZ, voxelSize, out float center))
+            return false;
+
+        float c000 = TryRead3DVoxel(x0, y0, z0, sizeXZ, voxelSize, out float v000) ? v000 : center;
+        float c100 = TryRead3DVoxel(x0 + 1, y0, z0, sizeXZ, voxelSize, out float v100) ? v100 : center;
+        float c010 = TryRead3DVoxel(x0, y0 + 1, z0, sizeXZ, voxelSize, out float v010) ? v010 : center;
+        float c110 = TryRead3DVoxel(x0 + 1, y0 + 1, z0, sizeXZ, voxelSize, out float v110) ? v110 : center;
+        float c001 = TryRead3DVoxel(x0, y0, z0 + 1, sizeXZ, voxelSize, out float v001) ? v001 : center;
+        float c101 = TryRead3DVoxel(x0 + 1, y0, z0 + 1, sizeXZ, voxelSize, out float v101) ? v101 : center;
+        float c011 = TryRead3DVoxel(x0, y0 + 1, z0 + 1, sizeXZ, voxelSize, out float v011) ? v011 : center;
+        float c111 = TryRead3DVoxel(x0 + 1, y0 + 1, z0 + 1, sizeXZ, voxelSize, out float v111) ? v111 : center;
+
+        float x00 = c000 + (c100 - c000) * fx;
+        float x10 = c010 + (c110 - c010) * fx;
+        float x01 = c001 + (c101 - c001) * fx;
+        float x11 = c011 + (c111 - c011) * fx;
+
+        float y00 = x00 + (x10 - x00) * fy;
+        float y11 = x01 + (x11 - x01) * fy;
+        dist = y00 + (y11 - y00) * fz;
+        return true;
+    }
+
+    private bool TryRead3DVoxel(int vx, int vy, int vz, int sizeXZ, float voxelSize, out float dist)
+    {
+        dist = 0f;
+        if (Tiles3D == null)
+            return false;
+
+        int maxGlobalXZ = NumTilesX * sizeXZ;
+        int maxGlobalZZ = NumTilesZ * sizeXZ;
+        if ((uint)vx >= (uint)maxGlobalXZ || (uint)vz >= (uint)maxGlobalZZ)
+            return false;
+
+        int tileX = vx / sizeXZ;
+        int tileZ = vz / sizeXZ;
+        var tile = Tiles3D[tileZ * NumTilesX + tileX];
+        if (tile == null)
+            return false;
+
+        int lx = vx - tileX * sizeXZ;
+        int lz = vz - tileZ * sizeXZ;
+        int ly = vy - tile.SlabMinVoxelY;
+
+        if (ly < 0)
+        {
+            dist = tile.SampleVoxel(lx, 0, lz);
+            return true;
+        }
+        if (ly >= tile.SizeY)
+        {
+            float top = tile.SampleVoxel(lx, tile.SizeY - 1, lz);
+            dist = top + (ly - (tile.SizeY - 1)) * voxelSize;
+            return true;
+        }
+
+        dist = tile.SampleVoxel(lx, ly, lz);
+        return true;
+    }
+
+    public void Serialize(BinaryWriter writer)
+    {
+        WriteVec3(writer, BoundsMin);
+        WriteVec3(writer, BoundsMax);
+        writer.Write(NumTilesX);
+        writer.Write(NumTilesZ);
+        writer.Write(TileWidthWorld);
+        writer.Write(TileHeightWorld);
+
+        int count2D = 0;
+        for (int i = 0; i < Tiles2D.Length; ++i)
+            if (Tiles2D[i] != null)
+                count2D++;
+        writer.Write(count2D);
+        for (int i = 0; i < Tiles2D.Length; ++i)
+        {
+            var t = Tiles2D[i];
+            if (t == null)
+                continue;
+            writer.Write(i);
+            writer.Write(t.Resolution);
+            writer.Write(t.MaxDist);
+            writer.Write(t.Data.Length);
+            writer.Write(t.Data);
+        }
+
+        writer.Write(Tiles3D != null);
+        if (Tiles3D != null)
+        {
+            int count3D = 0;
+            for (int i = 0; i < Tiles3D.Length; ++i)
+                if (Tiles3D[i] != null)
+                    count3D++;
+            writer.Write(count3D);
+            for (int i = 0; i < Tiles3D.Length; ++i)
+            {
+                var t = Tiles3D[i];
+                if (t == null)
+                    continue;
+                writer.Write(i);
+                writer.Write(t.SizeXZ);
+                writer.Write(t.SizeY);
+                writer.Write(t.SlabMinVoxelY);
+                writer.Write(t.VoxelSize);
+                writer.Write(t.MaxDist);
+                writer.Write(t.Data.Length);
+                writer.Write(t.Data);
+            }
+        }
+    }
+
+    public static EsdfField Deserialize(BinaryReader reader)
+    {
+        var bmin = ReadVec3(reader);
+        var bmax = ReadVec3(reader);
+        int nx = reader.ReadInt32();
+        int nz = reader.ReadInt32();
+        _ = reader.ReadSingle();
+        _ = reader.ReadSingle();
+
+        int count2D = reader.ReadInt32();
+        var temp2D = new (int idx, TileEsdf2D tile)[count2D];
+        for (int i = 0; i < count2D; ++i)
+        {
+            int idx = reader.ReadInt32();
+            int res = reader.ReadInt32();
+            float maxDist = reader.ReadSingle();
+            int len = reader.ReadInt32();
+            var data = reader.ReadBytes(len);
+            temp2D[i] = (idx, new TileEsdf2D(res, maxDist, data));
+        }
+
+        bool has3D = reader.ReadBoolean();
+        var field = new EsdfField(bmin, bmax, nx, nz, has3D);
+        foreach (var (idx, tile) in temp2D)
+            field.SetTile2D(idx % nx, idx / nx, tile);
+
+        if (has3D)
+        {
+            int count3D = reader.ReadInt32();
+            for (int i = 0; i < count3D; ++i)
+            {
+                int idx = reader.ReadInt32();
+                int sizeXZ = reader.ReadInt32();
+                int sizeY = reader.ReadInt32();
+                int slabMinY = reader.ReadInt32();
+                float voxelSize = reader.ReadSingle();
+                float maxDist = reader.ReadSingle();
+                int len = reader.ReadInt32();
+                var data = reader.ReadBytes(len);
+                field.SetTile3D(idx % nx, idx / nx, new TileEsdf3D(sizeXZ, sizeY, slabMinY, voxelSize, maxDist, data));
+            }
+        }
+
+        return field;
+    }
+
+    private static void WriteVec3(BinaryWriter w, Vector3 v)
+    {
+        w.Write(v.X);
+        w.Write(v.Y);
+        w.Write(v.Z);
+    }
+
+    private static Vector3 ReadVec3(BinaryReader r)
+        => new(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+}

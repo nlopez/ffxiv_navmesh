@@ -1,6 +1,7 @@
 ﻿using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using DotRecast.Detour;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using System;
 using System.Collections.Generic;
@@ -26,6 +27,9 @@ public class FollowPath : IDisposable
 	private OverrideCamera _camera = new();
 	private OverrideMovement _movement = new();
 	private readonly Organic.OrganicSteering _steering = new();
+	private readonly Gpu.DynamicEntityCostField _dynamicCostField = new();
+	private DtNavMeshQuery? _steeringNavQuery;
+	private readonly IDtQueryFilter _steeringNavFilter = new NavmeshQuery.FloodFillAwareFilter();
 	private DateTime _nextJump;
 
 	private Vector3? posPreviousFrame;
@@ -54,6 +58,7 @@ public class FollowPath : IDisposable
 		UpdateSharedState(false);
 		_dalamud.RelinquishData(_sharedPathTag);
 		_manager.OnNavmeshChanged -= OnNavmeshChanged;
+		_dynamicCostField.Dispose();
 		_camera.Dispose();
 		_movement.Dispose();
 	}
@@ -176,6 +181,9 @@ public class FollowPath : IDisposable
 			{
 				float? camDirH = _movement.TryGetCameraDirH(out var dirH) ? dirH : null;
 				float dt = (float)fwk.UpdateDelta.TotalSeconds;
+				if (IgnoreDeltaY && cfg.EnableDynamicEntityAvoidance)
+					_dynamicCostField.UpdateFromObjectTable(player, Waypoints[^1].Position, dt, cfg);
+
 				var steer = _steering.Update(
 					player.Position,
 					player.Rotation,
@@ -185,7 +193,11 @@ public class FollowPath : IDisposable
 					Waypoints,
 					dt,
 					Service.Config.AlignCameraHeight.Degrees().Rad,
-					cfg);
+					cfg,
+					IgnoreDeltaY && cfg.EnableDynamicEntityAvoidance ? _dynamicCostField : null,
+					_manager.Navmesh?.Esdf,
+					_steeringNavQuery,
+					_steeringNavFilter);
 
 				_movement.DesiredPosition = steer.SteeringTarget;
 				if (IgnoreDeltaY)
@@ -193,6 +205,8 @@ public class FollowPath : IDisposable
 					_movement.UseCustomWalkVector = true;
 					_movement.CustomLeft = steer.WalkLeft;
 					_movement.CustomForward = steer.WalkForward;
+					if (steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving))
+						ExecuteJump();
 				}
 				else
 				{
@@ -284,6 +298,7 @@ public class FollowPath : IDisposable
 		_millisecondsWithNoSignificantMovement = 0;
 		_movement.UseCustomWalkVector = false;
 		_steering.Reset();
+		_dynamicCostField.Reset();
 		_lastPheromonePos = null;
 		Waypoints.Clear();
 	}
@@ -315,6 +330,8 @@ public class FollowPath : IDisposable
 		UpdateSharedState(false);
 		_movement.UseCustomWalkVector = false;
 		_steering.Reset();
+		_dynamicCostField.Reset();
+		_steeringNavQuery = navmesh != null ? new DtNavMeshQuery(navmesh.Mesh) : null;
 		_lastPheromonePos = null;
 		Waypoints.Clear();
 	}

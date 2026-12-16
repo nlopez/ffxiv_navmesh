@@ -108,9 +108,13 @@ public class NavmeshRasterizer
     private int _minSpanGap;
     private int _walkableClimbThreshold; // if two spans have maximums within this number of voxels, their area is 'merged' (higher is selected)
     private float _walkableNormalThreshold; // triangle is considered 'walkable' if it's world-space normal's Y coordinate is >= this
+    private bool _voxUseShift;
     private int _voxShiftX;
     private int _voxShiftY;
     private int _voxShiftZ;
+    private float _voxScaleX;
+    private float _voxScaleY;
+    private float _voxScaleZ;
 
     public NavmeshRasterizer(RcHeightfield heightfield, float walkableNormalThreshold, int walkableMaxClimb, int minGap, bool fillInteriors, Voxelizer? voxelizer, RcContext telemetry)
     {
@@ -126,14 +130,26 @@ public class NavmeshRasterizer
         _walkableNormalThreshold = walkableNormalThreshold;
         if (voxelizer != null)
         {
-            var dx = (heightfield.width - 2 * heightfield.borderSize) / voxelizer.NumX;
+            int innerW = heightfield.width - 2 * heightfield.borderSize;
+            int innerH = heightfield.height - 2 * heightfield.borderSize;
+            var dx = innerW / voxelizer.NumX;
             var dy = _maxY / voxelizer.NumY;
-            var dz = (heightfield.height - 2 * heightfield.borderSize) / voxelizer.NumZ;
-            if (!BitOperations.IsPow2(dx) || !BitOperations.IsPow2(dy) || !BitOperations.IsPow2(dz))
-                throw new Exception($"Cell size mismatch: {dx}x{dy}x{dz}");
-            _voxShiftX = BitOperations.Log2((uint)dx);
-            _voxShiftY = BitOperations.Log2((uint)dy);
-            _voxShiftZ = BitOperations.Log2((uint)dz);
+            var dz = innerH / voxelizer.NumZ;
+            if (dx * voxelizer.NumX == innerW && dy * voxelizer.NumY == _maxY && dz * voxelizer.NumZ == innerH &&
+                BitOperations.IsPow2(dx) && BitOperations.IsPow2(dy) && BitOperations.IsPow2(dz))
+            {
+                _voxUseShift = true;
+                _voxShiftX = BitOperations.Log2((uint)dx);
+                _voxShiftY = BitOperations.Log2((uint)dy);
+                _voxShiftZ = BitOperations.Log2((uint)dz);
+            }
+            else
+            {
+                _voxUseShift = false;
+                _voxScaleX = (float)voxelizer.NumX / Math.Max(1, innerW);
+                _voxScaleY = (float)voxelizer.NumY / Math.Max(1, _maxY);
+                _voxScaleZ = (float)voxelizer.NumZ / Math.Max(1, innerH);
+            }
         }
     }
 
@@ -367,12 +383,28 @@ public class NavmeshRasterizer
             z -= _heightfield.borderSize;
             if (x >= 0 && z >= 0)
             {
-                x >>= _voxShiftX;
-                z >>= _voxShiftZ;
-                if (x < _voxelizer.NumX && z < _voxelizer.NumZ)
+                int vx, vz, vy0, vy1;
+                if (_voxUseShift)
                 {
+                    vx = x >> _voxShiftX;
+                    vz = z >> _voxShiftZ;
+                    vy0 = (yOrig.y0 - _minSpanGap) >> _voxShiftY;
+                    vy1 = yOrig.y1 >> _voxShiftY;
+                }
+                else
+                {
+                    vx = (int)MathF.Floor(x * _voxScaleX);
+                    vz = (int)MathF.Floor(z * _voxScaleZ);
+                    vy0 = (int)MathF.Floor((yOrig.y0 - _minSpanGap) * _voxScaleY);
+                    vy1 = (int)MathF.Floor(yOrig.y1 * _voxScaleY);
+                }
+
+                if ((uint)vx < (uint)_voxelizer.NumX && (uint)vz < (uint)_voxelizer.NumZ)
+                {
+                    vy0 = Math.Clamp(vy0, 0, _voxelizer.NumY - 1);
+                    vy1 = Math.Clamp(vy1, vy0, _voxelizer.NumY - 1);
                     // block pixels beneath the span for a distance roughly equal to agent height, otherwise volume pathfind will try to move the player through doorframes etc
-                    _voxelizer.AddSpan(x, z, (yOrig.y0 - _minSpanGap) >> _voxShiftY, yOrig.y1 >> _voxShiftY);
+                    _voxelizer.AddSpan(vx, vz, vy0, vy1);
                 }
             }
         }

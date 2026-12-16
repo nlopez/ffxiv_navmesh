@@ -128,6 +128,7 @@ public class NavmeshQuery
 
 	public DtNavMeshQuery MeshQuery;
 	public VoxelPathfind? VolumeQuery;
+	public readonly Gpu.EsdfField? Esdf;
 	public readonly Organic.PheromoneGrid Pheromones = new();
 	private readonly IDtQueryFilter _filter = new DtQueryDefaultFilter();
 	private readonly IDtQueryFilter _pathFilter = new TeleportAwareFilter();
@@ -139,6 +140,7 @@ public class NavmeshQuery
 	public NavmeshQuery(Navmesh navmesh)
 	{
 		MeshQuery = new(navmesh.Mesh/*, s => Service.Log.Debug(s)*/);
+		Esdf = navmesh.Esdf;
 		if (navmesh.Volume != null)
 			VolumeQuery = new(navmesh.Volume);
 	}
@@ -204,7 +206,7 @@ public class NavmeshQuery
 		{
 			List<Waypoint>? relaxed = null;
 			if (cfg.EnableOrganicMovement && cfg.EnableElasticRelaxation)
-				relaxed = Organic.ElasticPortalRelaxer.RelaxPath(MeshQuery, from, targetPos, _lastPath, cfg, rng, avoidCenter, avoidRadius);
+				relaxed = Organic.ElasticPortalRelaxer.RelaxPath(MeshQuery, from, targetPos, _lastPath, cfg, rng, avoidCenter, avoidRadius, Esdf);
 
 			if (relaxed != null)
 			{
@@ -275,7 +277,7 @@ public class NavmeshQuery
 		{
 			var simplex = Organic.RotatedSimplexField.CreateRandom(rng, cfg.SimplexWavelength);
 			var phero = Pheromones.CreateSnapshot(cfg.PheromoneDecaySeconds);
-			flightProfile = new Organic.FlightProfile(VolumeQuery.Volume, from, targetPos, cfg, simplex, phero);
+			flightProfile = new Organic.FlightProfile(VolumeQuery.Volume, from, targetPos, cfg, simplex, phero, Esdf);
 		}
 
 		var timer = Timer.Create();
@@ -291,7 +293,7 @@ public class NavmeshQuery
 		pts.Add(targetPos);
 
 		if (cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing)
-			pts = Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, pts, cfg, avoidCenter, avoidRadius);
+			pts = Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, pts, cfg, avoidCenter, avoidRadius, Esdf);
 
 		if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f)
 			Pheromones.DepositPath(pts, spacing: 6.0f, amount: 0.55f, decaySeconds: cfg.PheromoneDecaySeconds);

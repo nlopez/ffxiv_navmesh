@@ -30,4 +30,17 @@ public readonly record struct OrganicConfigSnapshot(
     float FlightCruiseClearance,
     float FlightGroundPenaltyWeight,
     float FlightCeilingPenaltyWeight,
-    bool EnableFlightSmoothing);
+    bool EnableFlightSmoothing,
+    bool EnableGpuVoxelization,
+    float GpuCellSize,
+    float GpuCellHeight,
+    bool EnableAnticipatoryCurbJump,
+    bool EnableEsdfWallRepulsion,
+    float EsdfGroundRepulsionRadius,
+    float EsdfGroundRepulsionWeight,
+    float EsdfFlightRepulsionRadius,
+    float EsdfFlightRepulsionWeight,
+    bool EnableDynamicEntityAvoidance,
+    float DynamicEntityPersonalSpace,
+    float DynamicEntityAvoidanceWeight,
+    float DynamicEntityMaxDeflection);
