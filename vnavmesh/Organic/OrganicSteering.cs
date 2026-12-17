@@ -111,7 +111,7 @@ public sealed class OrganicSteering
                 float distToFinalXZ = FlatDist(playerPos, waypoints[^1].Position);
                 if (distToFinalXZ < 18f && playerPos.Y > waypoints[^1].Position.Y + 0.5f)
                 {
-                    lookahead = MathF.Min(lookahead, MathF.Max(2.5f, distToFinalXZ * 0.55f));
+                    lookahead = MathF.Min(lookahead, MathF.Max(1.8f, distToFinalXZ * 0.45f));
                     maxChordSagitta = MathF.Min(maxChordSagitta, Math.Clamp(distToFinalXZ * 0.08f, 0.35f, 1.5f));
                 }
             }

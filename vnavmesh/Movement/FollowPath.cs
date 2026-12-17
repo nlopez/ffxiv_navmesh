@@ -646,7 +646,7 @@ public class FollowPath : IDisposable
 				flags |= PathTelemetryRecorder.LandingFlagBits.StallNudge;
 			return flags;
 		}
-		else if (horizDist <= 6.0f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, out var earlyFloorPt))
+		else if (horizDist <= 2.2f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, out var earlyFloorPt))
 		{
 			while (Waypoints.Count > 1)
 				Waypoints.RemoveAt(0);
