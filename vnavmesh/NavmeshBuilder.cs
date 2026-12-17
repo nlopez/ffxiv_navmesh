@@ -629,6 +629,13 @@ public class NavmeshBuilder : IDisposable
                     bl.BuildConnections(cfg, JumpLinkType.EDGE_JUMP, Settings.AgentRadius, offMeshConns);
                 }
 
+                for (int i = offMeshConns.Count - 1; i >= 0; --i)
+                {
+                    var (a, b, _, _, _) = offMeshConns[i];
+                    if (!InsideTileBounds(navmeshConfig, a) || !InsideTileBounds(navmeshConfig, b))
+                        offMeshConns.RemoveAt(i);
+                }
+
                 if (offMeshConns.Count > 0)
                     navmeshConfig.AddOffMeshConnections(CollectionsMarshal.AsSpan(offMeshConns));
             }
@@ -645,6 +652,10 @@ public class NavmeshBuilder : IDisposable
             gpuData?.Dispose();
         }
     }
+
+    private static bool InsideTileBounds(DtNavMeshCreateParams config, Vector3 p)
+        => p.X >= config.bmin.X && p.Y >= config.bmin.Y && p.Z >= config.bmin.Z
+        && p.X <= config.bmax.X && p.Y <= config.bmax.Y && p.Z <= config.bmax.Z;
 
     private void ApplyHeightfieldFilters(RcHeightfield shf)
     {

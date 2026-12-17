@@ -246,6 +246,10 @@ internal sealed class FastJumpLinkBuilder : IDisposable
         float chfCh = hasChf ? _chf!.ch : 0f;
         float ySlack = hasChf ? 3f * chfCh : 0f;
 
+        float tileMinX = _pmesh.bmin.X, tileMaxX = _pmesh.bmax.X;
+        float tileMinY = _pmesh.bmin.Y, tileMaxY = _pmesh.bmax.Y;
+        float tileMinZ = _pmesh.bmin.Z, tileMaxZ = _pmesh.bmax.Z;
+
         bool useFastSolidTraj = _tileData?.SolidMinMax != null;
         bool isClimbDown = type.Bit == JumpLinkType.EDGE_CLIMB_DOWN_BIT;
 
@@ -328,10 +332,13 @@ internal sealed class FastJumpLinkBuilder : IDisposable
 
                         for (int i = 0; i < ngsamples; ++i)
                         {
-                            bool hit = HasChfWalkableInBand(
-                                ref cellsRef, ref spansRef, ref areasRef,
-                                chfW, chfH, chfOrigX, chfOrigY, chfOrigZ, chfInvCs, chfCh,
-                                segPx + i * stepX, segPz + i * stepZ, minYBase + i * stepY, maxYBase + i * stepY);
+                            float px = segPx + i * stepX;
+                            float pz = segPz + i * stepZ;
+                            bool hit = px >= tileMinX && px <= tileMaxX && pz >= tileMinZ && pz <= tileMaxZ
+                                && HasChfWalkableInBand(
+                                    ref cellsRef, ref spansRef, ref areasRef,
+                                    chfW, chfH, chfOrigX, chfOrigY, chfOrigZ, chfInvCs, chfCh,
+                                    px, pz, minYBase + i * stepY, maxYBase + i * stepY);
                             _endChfMask[maskIdx++] = hit ? (byte)1 : (byte)0;
                             if (hit)
                                 anyChfHit = true;
@@ -544,15 +551,20 @@ internal sealed class FastJumpLinkBuilder : IDisposable
                             continue;
 
                         RcVec3f prev = default;
+                        bool hasPrev = false;
                         for (int i = 0; i < js.samples; ++i)
                         {
                             int sIdx = js.startSample + i;
                             var p = startSeg.gsamples[sIdx].p;
                             var q = endSamples[sIdx].p;
-                            if (i == 0 || RcVecUtils.Dist2DSqr(prev, p) > agentRadiusSq)
+                            if (p.X < tileMinX || p.X > tileMaxX || p.Y < tileMinY || p.Y > tileMaxY || p.Z < tileMinZ || p.Z > tileMaxZ ||
+                                q.X < tileMinX || q.X > tileMaxX || q.Y < tileMinY || q.Y > tileMaxY || q.Z < tileMinZ || q.Z > tileMaxZ)
+                                continue;
+                            if (!hasPrev || RcVecUtils.Dist2DSqr(prev, p) > agentRadiusSq)
                             {
                                 output.Add((p.RecastToSystem(), q.RecastToSystem(), agentRadius, false, 0));
                                 prev = p;
+                                hasPrev = true;
                             }
                         }
                     }
@@ -653,6 +665,8 @@ internal sealed class FastJumpLinkBuilder : IDisposable
         float stepZ = (seg.q.Z - seg.p.Z) * invDenom;
         float segPx = seg.p.X, segPy = seg.p.Y, segPz = seg.p.Z;
         float segHeight = seg.height;
+        float tileMinX = _pmesh.bmin.X, tileMaxX = _pmesh.bmax.X;
+        float tileMinZ = _pmesh.bmin.Z, tileMaxZ = _pmesh.bmax.Z;
         bool anyValid = false;
         int startHintTri = 0;
 
@@ -678,7 +692,7 @@ internal sealed class FastJumpLinkBuilder : IDisposable
                 }
             }
 
-            if (!needSample)
+            if (!needSample || pt.X < tileMinX || pt.X > tileMaxX || pt.Z < tileMinZ || pt.Z > tileMaxZ)
             {
                 seg.gsamples[i] = new FastGroundSample
                 {
@@ -711,6 +725,8 @@ internal sealed class FastJumpLinkBuilder : IDisposable
         float stepZ = (seg.q.Z - seg.p.Z) * invDenom;
         float segPx = seg.p.X, segPy = seg.p.Y, segPz = seg.p.Z;
         float segHeight = seg.height;
+        float tileMinX = _pmesh.bmin.X, tileMaxX = _pmesh.bmax.X;
+        float tileMinZ = _pmesh.bmin.Z, tileMaxZ = _pmesh.bmax.Z;
         float[] aabb = _polyAabb!;
         var dmesh = _dmesh!;
         bool anyValid = false;
@@ -722,7 +738,7 @@ internal sealed class FastJumpLinkBuilder : IDisposable
         for (int i = 0; i < nsamples; ++i)
         {
             var pt = new RcVec3f(segPx + i * stepX, segPy + i * stepY, segPz + i * stepZ);
-            if (useMask && chfMask[i] == 0)
+            if ((useMask && chfMask[i] == 0) || pt.X < tileMinX || pt.X > tileMaxX || pt.Z < tileMinZ || pt.Z > tileMaxZ)
             {
                 seg.gsamples[i] = new FastGroundSample
                 {
