@@ -57,6 +57,7 @@ public class FollowPath : IDisposable
 	private bool _wasInFlightOnPath;
 	private bool _touchedDownForFinalLanding;
 	private bool _earlyTouchdownCommitted;
+	private float _committedEarlyFloorY;
 
 	private float _telemetrySampleAccum;
 	private float _telemetryPostPathSec;
@@ -470,6 +471,7 @@ public class FollowPath : IDisposable
 		_wasInFlightOnPath = false;
 		_touchedDownForFinalLanding = false;
 		_earlyTouchdownCommitted = false;
+		_committedEarlyFloorY = 0f;
 	}
 
 	private bool HasClearGroundLosToNext(Vector3 from, Vector3 to, bool isJumping = false)
@@ -653,19 +655,27 @@ public class FollowPath : IDisposable
 				flags |= PathTelemetryRecorder.LandingFlagBits.StallNudge;
 			return flags;
 		}
-		else if (horizDist <= 7.5f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, landingFloorPos, out var earlyFloorPt))
+		else if (horizDist <= 7.8f && AreAllRemainingWaypointsNearFinalDefault(finalPos))
 		{
-			float heightAboveFloor = MathF.Max(0f, playerPos.Y - earlyFloorPt.Y);
-			float earlyTriggerDist = Math.Clamp(4.2f + heightAboveFloor, 4.4f, 7.2f);
-			if (_earlyTouchdownCommitted || horizDist <= earlyTriggerDist)
+			bool hasSafeEarlyFloor = TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, landingFloorPos, out var earlyFloorPt);
+			float earlyFloorY = hasSafeEarlyFloor ? earlyFloorPt.Y : _committedEarlyFloorY;
+			bool canStartEarly = hasSafeEarlyFloor
+				&& horizDist <= Math.Clamp(4.5f + MathF.Max(0f, playerPos.Y - earlyFloorY) * 1.05f, 4.8f, 7.8f);
+			bool canContinueCommitted = _earlyTouchdownCommitted
+				&& (hasSafeEarlyFloor || (playerPos.Y - _committedEarlyFloorY <= 2.5f && playerPos.Y >= _committedEarlyFloorY - 0.5f));
+
+			if (canStartEarly || canContinueCommitted)
 			{
 				_earlyTouchdownCommitted = true;
+				if (hasSafeEarlyFloor)
+					_committedEarlyFloorY = earlyFloorPt.Y;
+
 				while (Waypoints.Count > 1)
 					Waypoints.RemoveAt(0);
 
 				float diveSlope = horizDist <= 3.5f ? 2.0f : 1.35f;
 				float diveDrop = MathF.Max(3.5f, horizDist * diveSlope);
-				float targetY = MathF.Min(earlyFloorPt.Y - 1.5f, playerPos.Y - diveDrop);
+				float targetY = MathF.Min(earlyFloorY - 1.5f, playerPos.Y - diveDrop);
 				_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
 				_movement.UseCustomWalkVector = false;
 				return PathTelemetryRecorder.LandingFlagBits.EarlyTouchdown;

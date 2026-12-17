@@ -277,24 +277,28 @@ public static class FlightTrajectorySmoother
             var cur = pts[i];
             float startFade = Math.Clamp((Vector3.Distance(cur, startPos) - 2.5f) / 5.0f, 0f, 1f);
             float goalDistXZ = FlatDist(cur, endPos);
-            float goalFade = goalIsGround
+            float vertGoalFade = goalIsGround
                 ? Math.Clamp((goalDistXZ - 10f) / 14f, 0f, 1f)
                 : Math.Clamp((Vector3.Distance(cur, endPos) - 2.5f) / 5.0f, 0f, 1f);
-            float endFade = MathF.Min(startFade, goalFade);
+            float horizGoalFade = goalIsGround
+                ? Math.Clamp((goalDistXZ - 2.0f) / 4.0f, 0f, 1f)
+                : vertGoalFade;
+            float endFade = MathF.Min(startFade, horizGoalFade);
             if (endFade <= 0f)
                 continue;
 
-            if (!esdf.Sample3D(cur, out float dist, out var grad) || dist >= radius || grad == Vector3.Zero)
+            float effectiveRadius = goalIsGround && goalDistXZ < 10f ? MathF.Min(radius, 3.0f) : radius;
+            if (!esdf.Sample3D(cur, out float dist, out var grad) || dist >= effectiveRadius || grad == Vector3.Zero)
                 continue;
 
             if (goalIsGround && goalDistXZ < 28f && grad.Y > 0f)
             {
-                grad.Y *= goalFade;
+                grad.Y *= vertGoalFade;
                 if (grad.LengthSquared() < 1e-6f)
                     continue;
             }
 
-            float u = 1f - dist / radius;
+            float u = 1f - dist / effectiveRadius;
             float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
             TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
