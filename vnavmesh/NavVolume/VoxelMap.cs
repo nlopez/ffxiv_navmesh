@@ -282,14 +282,47 @@ public class VoxelMap
             int xOff = x0 * l.NumCellsX;
             int yOff = y0 * l.NumCellsY;
             int zOff = z0 * l.NumCellsZ;
-            ushort i = 0;
+
+            if (tile.Level == Levels.Length - 1 && source.Length >= 2 && source[1].NumW == 1 && (source[1].NumY & 31) == 0 && l.NumCellsY <= 32)
+            {
+                var leafSrc = source[1];
+                int srcNx = leafSrc.NumX;
+                int wordsPerCol = leafSrc.NumY >> 5;
+                int wy = yOff >> 5;
+                int bitShift = yOff & 31;
+                uint colMask = l.NumCellsY == 32 ? 0xFFFFFFFFu : ((1u << l.NumCellsY) - 1u);
+                uint[] srcWords = leafSrc.Words;
+                ushort[] contents = tile.Contents;
+                int nx = l.NumCellsX;
+                int ny = l.NumCellsY;
+                int nz = l.NumCellsZ;
+
+                int i = 0;
+                for (int z = 0; z < nz; ++z)
+                {
+                    int rowBase = (zOff + z) * srcNx + xOff;
+                    for (int x = 0; x < nx; ++x, i += ny)
+                    {
+                        uint bits = (srcWords[(rowBase + x) * wordsPerCol + wy] >> bitShift) & colMask;
+                        while (bits != 0u)
+                        {
+                            int y = BitOperations.TrailingZeroCount(bits);
+                            bits &= bits - 1u;
+                            contents[i + y] = VoxelOccupiedBit | VoxelIdMask;
+                        }
+                    }
+                }
+                return;
+            }
+
+            ushort idx = 0;
             for (int z = 0; z < l.NumCellsZ; ++z)
             {
                 for (int x = 0; x < l.NumCellsX; ++x)
                 {
-                    for (int y = 0; y < l.NumCellsY; ++y, ++i)
+                    for (int y = 0; y < l.NumCellsY; ++y, ++idx)
                     {
-                        BuildTile(tile, i, xOff + x, yOff + y, zOff + z, source.Slice(1));
+                        BuildTile(tile, idx, xOff + x, yOff + y, zOff + z, source.Slice(1));
                     }
                 }
             }

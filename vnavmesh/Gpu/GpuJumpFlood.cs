@@ -18,6 +18,31 @@ public sealed class GpuJumpFlood : IDisposable
     public const int Grid2DRes = 256;
     public const float MaxDist2D = 16.0f;
     public const float MaxDist3D = 32.0f;
+    private const ushort InfUshort = ushort.MaxValue;
+
+    private static readonly float[] Inv2Delta = BuildInv2Delta(1025);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(int MaxDistSq, int ScaleBits), byte[]> SqrtLutCache = new();
+
+    private static float[] BuildInv2Delta(int len)
+    {
+        var arr = new float[len];
+        for (int i = 1; i < len; ++i)
+            arr[i] = 0.5f / i;
+        return arr;
+    }
+
+    private static byte[] GetSqrtLut(int maxDistSq, float scale)
+    {
+        int keyBits = BitConverter.SingleToInt32Bits(scale);
+        return SqrtLutCache.GetOrAdd((maxDistSq, keyBits), static k =>
+        {
+            float s = BitConverter.Int32BitsToSingle(k.ScaleBits);
+            var lut = new byte[k.MaxDistSq + 1];
+            for (int d = 0; d <= k.MaxDistSq; ++d)
+                lut[d] = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(d) * s), 0, 255);
+            return lut;
+        });
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Jfa2DConstants
@@ -137,65 +162,72 @@ public sealed class GpuJumpFlood : IDisposable
         bool hasAnySeed = false;
 
         int maskLen = Grid2DRes * Grid2DRes;
-        var pool = BuildArrayPools.Get<uint>();
-        uint[] seedMask = pool.Rent(maskLen);
+        var bytePool = BuildArrayPools.Get<byte>();
+        byte[] seedMask = bytePool.Rent(maskLen);
         try
         {
             Array.Clear(seedMask, 0, maskLen);
+            var mspans = MemoryMarshal.Cast<RcCompactSpan, FastRecast.MutableCompactSpan>(chf.spans.AsSpan());
+            int w = chf.width;
 
-            for (int tz = 0; tz < Grid2DRes; ++tz)
+            if (innerW == Grid2DRes * 2 && innerH == Grid2DRes * 2)
             {
-                int gz0 = bs + (tz * innerH) / Grid2DRes;
-                int gz1 = bs + Math.Max((tz * innerH) / Grid2DRes, ((tz + 1) * innerH - 1) / Grid2DRes);
-                gz0 = Math.Clamp(gz0, bs, chf.height - bs - 1);
-                gz1 = Math.Clamp(gz1, gz0, chf.height - bs - 1);
-
-                for (int tx = 0; tx < Grid2DRes; ++tx)
+                for (int tz = 0; tz < Grid2DRes; ++tz)
                 {
-                    int gx0 = bs + (tx * innerW) / Grid2DRes;
-                    int gx1 = bs + Math.Max((tx * innerW) / Grid2DRes, ((tx + 1) * innerW - 1) / Grid2DRes);
-                    gx0 = Math.Clamp(gx0, bs, chf.width - bs - 1);
-                    gx1 = Math.Clamp(gx1, gx0, chf.width - bs - 1);
+                    int gz0 = bs + tz * 2;
+                    int row0 = gz0 * w;
+                    int row1 = row0 + w;
+                    int maskRow = tz * Grid2DRes;
 
-                    bool isBoundaryOrEmpty = false;
-                    for (int gz = gz0; gz <= gz1 && !isBoundaryOrEmpty; ++gz)
+                    for (int tx = 0; tx < Grid2DRes; ++tx)
                     {
-                        for (int gx = gx0; gx <= gx1; ++gx)
+                        int gx0 = bs + tx * 2;
+                        if (IsCellBoundaryOrEmpty(chf, mspans, row0 + gx0, ref hasAnyWalkable)
+                            || IsCellBoundaryOrEmpty(chf, mspans, row0 + gx0 + 1, ref hasAnyWalkable)
+                            || IsCellBoundaryOrEmpty(chf, mspans, row1 + gx0, ref hasAnyWalkable)
+                            || IsCellBoundaryOrEmpty(chf, mspans, row1 + gx0 + 1, ref hasAnyWalkable))
                         {
-                            ref RcCompactCell cell = ref chf.cells[gx + gz * chf.width];
-                            bool cellWalkable = false;
-                            for (int i = cell.index, ni = cell.index + cell.count; i < ni; ++i)
-                            {
-                                if (chf.areas[i] == RcConstants.RC_NULL_AREA)
-                                    continue;
-
-                                cellWalkable = true;
-                                hasAnyWalkable = true;
-                                ref RcCompactSpan s = ref chf.spans[i];
-                                for (int dir = 0; dir < 4; ++dir)
-                                {
-                                    if (RcCommons.GetCon(ref s, dir) == RcConstants.RC_NOT_CONNECTED)
-                                    {
-                                        isBoundaryOrEmpty = true;
-                                        break;
-                                    }
-                                }
-                                if (isBoundaryOrEmpty)
-                                    break;
-                            }
-
-                            if (!cellWalkable)
-                            {
-                                isBoundaryOrEmpty = true;
-                                break;
-                            }
+                            seedMask[maskRow + tx] = 1;
+                            hasAnySeed = true;
                         }
                     }
+                }
+            }
+            else
+            {
+                for (int tz = 0; tz < Grid2DRes; ++tz)
+                {
+                    int gz0 = bs + (tz * innerH) / Grid2DRes;
+                    int gz1 = bs + Math.Max((tz * innerH) / Grid2DRes, ((tz + 1) * innerH - 1) / Grid2DRes);
+                    gz0 = Math.Clamp(gz0, bs, chf.height - bs - 1);
+                    gz1 = Math.Clamp(gz1, gz0, chf.height - bs - 1);
 
-                    if (isBoundaryOrEmpty)
+                    for (int tx = 0; tx < Grid2DRes; ++tx)
                     {
-                        seedMask[tz * Grid2DRes + tx] = 1u;
-                        hasAnySeed = true;
+                        int gx0 = bs + (tx * innerW) / Grid2DRes;
+                        int gx1 = bs + Math.Max((tx * innerW) / Grid2DRes, ((tx + 1) * innerW - 1) / Grid2DRes);
+                        gx0 = Math.Clamp(gx0, bs, w - bs - 1);
+                        gx1 = Math.Clamp(gx1, gx0, w - bs - 1);
+
+                        bool isBoundaryOrEmpty = false;
+                        for (int gz = gz0; gz <= gz1 && !isBoundaryOrEmpty; ++gz)
+                        {
+                            int rowBase = gz * w;
+                            for (int gx = gx0; gx <= gx1; ++gx)
+                            {
+                                if (IsCellBoundaryOrEmpty(chf, mspans, rowBase + gx, ref hasAnyWalkable))
+                                {
+                                    isBoundaryOrEmpty = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (isBoundaryOrEmpty)
+                        {
+                            seedMask[tz * Grid2DRes + tx] = 1;
+                            hasAnySeed = true;
+                        }
                     }
                 }
             }
@@ -217,19 +249,58 @@ public sealed class GpuJumpFlood : IDisposable
                 {
                     if (!_disposed && !_gpu.IsDisposed)
                     {
-                        RunGpu2D(seedMask.AsSpan(0, maskLen), texelSize, data);
+                        var uintPool = BuildArrayPools.Get<uint>();
+                        uint[] seedUints = uintPool.Rent(maskLen);
+                        try
+                        {
+                            for (int i = 0; i < maskLen; ++i)
+                                seedUints[i] = seedMask[i];
+                            RunGpu2D(seedUints.AsSpan(0, maskLen), texelSize, data);
+                        }
+                        finally
+                        {
+                            uintPool.Return(seedUints);
+                        }
                         return new TileEsdf2D(Grid2DRes, MaxDist2D, data);
                     }
                 }
             }
 
-            ComputeTile2DCpu(seedMask, Grid2DRes, texelSize, MaxDist2D, data);
+            ComputeTile2DCpuFast(seedMask, Grid2DRes, texelSize, MaxDist2D, data);
             return new TileEsdf2D(Grid2DRes, MaxDist2D, data);
         }
         finally
         {
-            pool.Return(seedMask);
+            bytePool.Return(seedMask);
         }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static bool IsCellBoundaryOrEmpty(
+        RcCompactHeightfield chf,
+        ReadOnlySpan<FastRecast.MutableCompactSpan> mspans,
+        int cellIdx,
+        ref bool hasAnyWalkable)
+    {
+        ref RcCompactCell cell = ref chf.cells[cellIdx];
+        bool cellWalkable = false;
+        for (int i = cell.index, ni = cell.index + cell.count; i < ni; ++i)
+        {
+            if (chf.areas[i] == RcConstants.RC_NULL_AREA)
+                continue;
+
+            cellWalkable = true;
+            hasAnyWalkable = true;
+            int con = mspans[i].con;
+            if ((con & 0x3f) == RcConstants.RC_NOT_CONNECTED
+                || ((con >> 6) & 0x3f) == RcConstants.RC_NOT_CONNECTED
+                || ((con >> 12) & 0x3f) == RcConstants.RC_NOT_CONNECTED
+                || ((con >> 18) & 0x3f) == RcConstants.RC_NOT_CONNECTED)
+            {
+                return true;
+            }
+        }
+        return !cellWalkable;
     }
 
     private void RunGpu2D(ReadOnlySpan<uint> seedMask, float texelSize, byte[] outData)
@@ -374,6 +445,14 @@ public sealed class GpuJumpFlood : IDisposable
         }
 
         int totalVoxels = nx * slabY * nx;
+        int maxR3D = (int)MathF.Ceiling(MaxDist3D / dsVoxelSize);
+        if (!forceGpu && wordAlignedCols && stride == 1 && maxR3D <= 250)
+        {
+            byte[] outDataFast = new byte[totalVoxels];
+            ComputeTile3DCpuWordFast(vox.Words, nx, wordsPerCol, slabMinY, slabY, dsVoxelSize, MaxDist3D, maxR3D, outDataFast);
+            return new TileEsdf3D(nx, slabY, slabMinY, dsVoxelSize, MaxDist3D, outDataFast);
+        }
+
         int wordCount = (totalVoxels + 31) / 32;
         var pool = BuildArrayPools.Get<uint>();
         uint[] seedBits = pool.Rent(wordCount);
@@ -620,6 +699,7 @@ public sealed class GpuJumpFlood : IDisposable
         z[0] = -Inf;
         z[1] = Inf;
 
+        float[] inv2 = Inv2Delta;
         for (int q = 1; q < n; ++q)
         {
             float fq = f[q];
@@ -631,7 +711,16 @@ public sealed class GpuJumpFlood : IDisposable
             {
                 int vk = v[k];
                 float fvk = f[vk];
-                s = fvk >= Inf ? -Inf : ((fq + q * (float)q) - (fvk + vk * (float)vk)) / (2f * (q - vk));
+                if (fvk >= Inf)
+                {
+                    s = -Inf;
+                }
+                else
+                {
+                    int delta = q - vk;
+                    float mul = delta < inv2.Length ? inv2[delta] : (0.5f / delta);
+                    s = ((fq + q * (float)q) - (fvk + vk * (float)vk)) * mul;
+                }
                 if (s > z[k])
                     break;
                 if (k == 0)
@@ -656,7 +745,171 @@ public sealed class GpuJumpFlood : IDisposable
         }
     }
 
-    private static void ComputeTile2DCpu(uint[] seedMask, int res, float texelSize, float maxDist, byte[] outData)
+    private static void Edt1DUshort(ReadOnlySpan<ushort> f, Span<int> d, int n, Span<int> v, Span<float> z, int maxDistSq)
+    {
+        const float Inf = 1e20f;
+        int k = 0;
+        v[0] = 0;
+        z[0] = -Inf;
+        z[1] = Inf;
+
+        float[] inv2 = Inv2Delta;
+        for (int q = 1; q < n; ++q)
+        {
+            int fq = f[q];
+            if (fq >= maxDistSq)
+                continue;
+
+            int qTerm = fq + q * q;
+            float s;
+            while (true)
+            {
+                int vk = v[k];
+                int fvk = f[vk];
+                if (fvk >= maxDistSq)
+                {
+                    s = -Inf;
+                }
+                else
+                {
+                    int delta = q - vk;
+                    float mul = delta < inv2.Length ? inv2[delta] : (0.5f / delta);
+                    s = (qTerm - (fvk + vk * vk)) * mul;
+                }
+                if (s > z[k])
+                    break;
+                if (k == 0)
+                    break;
+                --k;
+            }
+            ++k;
+            v[k] = q;
+            z[k] = s;
+            z[k + 1] = Inf;
+        }
+
+        k = 0;
+        for (int q = 0; q < n; ++q)
+        {
+            while (z[k + 1] < q)
+                ++k;
+            int vk = v[k];
+            int fvk = f[vk];
+            if (fvk >= maxDistSq)
+            {
+                d[q] = maxDistSq;
+            }
+            else
+            {
+                int diff = q - vk;
+                int val = diff * diff + fvk;
+                d[q] = val < maxDistSq ? val : maxDistSq;
+            }
+        }
+    }
+
+    private static void ComputeTile2DCpuFast(byte[] seedMask, int res, float texelSize, float maxDist, byte[] outData)
+    {
+        int maxR = (int)MathF.Ceiling(maxDist / texelSize);
+        if (maxR > 250)
+        {
+            ComputeTile2DCpuFloatFallback(seedMask, res, texelSize, maxDist, outData);
+            return;
+        }
+
+        int maxDistSq = maxR * maxR;
+        float scale = texelSize / maxDist * 255f;
+        byte[] sqrtLut = GetSqrtLut(maxDistSq, scale);
+
+        int total = res * res;
+        var ushortPool = BuildArrayPools.Get<ushort>();
+        var intPool = BuildArrayPools.Get<int>();
+        var floatPool = BuildArrayPools.Get<float>();
+
+        // Store Pass 1 output directly transposed: gridT[col * res + row] so Pass 2 reads contiguous slices!
+        ushort[] gridT = ushortPool.Rent(total);
+        ushort[] rowDist = ushortPool.Rent(res);
+        int[] d = intPool.Rent(res);
+        int[] v = intPool.Rent(res);
+        float[] z = floatPool.Rent(res + 1);
+
+        try
+        {
+            Array.Fill(gridT, InfUshort, 0, total);
+
+            // Pass 1: 1D exact distance along rows via 2-pass integer scan, scattered in 16-row blocks or directly
+            for (int row = 0; row < res; ++row)
+            {
+                int off = row * res;
+                int cur = maxR;
+                bool anySeed = false;
+                for (int col = 0; col < res; ++col)
+                {
+                    if (seedMask[off + col] != 0)
+                    {
+                        cur = 0;
+                        anySeed = true;
+                    }
+                    else if (cur < maxR)
+                    {
+                        cur++;
+                    }
+                    rowDist[col] = (ushort)cur;
+                }
+
+                if (!anySeed)
+                    continue;
+
+                cur = maxR;
+                for (int col = res - 1; col >= 0; --col)
+                {
+                    int nd = cur < maxR ? cur + 1 : maxR;
+                    int val = rowDist[col];
+                    if (nd < val) val = nd;
+                    cur = val;
+                    if (val < maxR)
+                        gridT[col * res + row] = (ushort)(val * val);
+                }
+            }
+
+            // Pass 2: contiguous columns in gridT
+            for (int col = 0; col < res; ++col)
+            {
+                var colSpan = gridT.AsSpan(col * res, res);
+                bool anyFinite = false;
+                for (int row = 0; row < res; ++row)
+                {
+                    if (colSpan[row] < maxDistSq)
+                    {
+                        anyFinite = true;
+                        break;
+                    }
+                }
+
+                if (!anyFinite)
+                {
+                    for (int row = 0; row < res; ++row)
+                        outData[row * res + col] = 255;
+                }
+                else
+                {
+                    Edt1DUshort(colSpan, d.AsSpan(0, res), res, v.AsSpan(0, res), z.AsSpan(0, res + 1), maxDistSq);
+                    for (int row = 0; row < res; ++row)
+                        outData[row * res + col] = sqrtLut[d[row]];
+                }
+            }
+        }
+        finally
+        {
+            floatPool.Return(z);
+            intPool.Return(v);
+            intPool.Return(d);
+            ushortPool.Return(rowDist);
+            ushortPool.Return(gridT);
+        }
+    }
+
+    private static void ComputeTile2DCpuFloatFallback(byte[] seedMask, int res, float texelSize, float maxDist, byte[] outData)
     {
         const float Inf = 1e20f;
         int total = res * res;
@@ -733,6 +986,165 @@ public sealed class GpuJumpFlood : IDisposable
             floatPool.Return(d);
             floatPool.Return(f);
             floatPool.Return(grid);
+        }
+    }
+
+    private static void ComputeTile3DCpuWordFast(
+        uint[] srcWords,
+        int sizeXZ,
+        int wordsPerCol,
+        int slabMinY,
+        int slabY,
+        float voxelSize,
+        float maxDist,
+        int maxR,
+        byte[] outData)
+    {
+        int maxDistSq = maxR * maxR;
+        float scale = voxelSize / maxDist * 255f;
+        byte[] sqrtLut = GetSqrtLut(maxDistSq, scale);
+
+        int planeSize = sizeXZ * sizeXZ;
+        int total = planeSize * slabY;
+
+        var ushortPool = BuildArrayPools.Get<ushort>();
+        var intPool = BuildArrayPools.Get<int>();
+        var floatPool = BuildArrayPools.Get<float>();
+        var boolPool = BuildArrayPools.Get<bool>();
+
+        // Layout: yGrid[(ly * sizeXZ + lz) * sizeXZ + lx] so each Y-slice is an L1-resident sizeXZ*sizeXZ plane
+        ushort[] yGrid = ushortPool.Rent(total);
+        ushort[] colBuf = ushortPool.Rent(slabY);
+        ushort[] zCol = ushortPool.Rent(sizeXZ);
+        int[] d = intPool.Rent(sizeXZ);
+        int[] v = intPool.Rent(sizeXZ);
+        float[] z = floatPool.Rent(sizeXZ + 1);
+        bool[] yHasNear = boolPool.Rent(slabY);
+
+        try
+        {
+            Array.Clear(yHasNear, 0, slabY);
+
+            // Pass 1: Y columns via exact 2-pass integer distance scan
+            for (int lz = 0; lz < sizeXZ; ++lz)
+            {
+                int rowOutOff = lz * sizeXZ;
+                for (int lx = 0; lx < sizeXZ; ++lx)
+                {
+                    int colWordBase = (lz * sizeXZ + lx) * wordsPerCol;
+                    int cur = maxR;
+                    bool anySolid = false;
+                    for (int ly = 0; ly < slabY; ++ly)
+                    {
+                        int gy = slabMinY + ly;
+                        if ((srcWords[colWordBase + (gy >> 5)] & (1u << (gy & 31))) != 0u)
+                        {
+                            cur = 0;
+                            anySolid = true;
+                        }
+                        else if (cur < maxR)
+                        {
+                            cur++;
+                        }
+                        colBuf[ly] = (ushort)cur;
+                    }
+
+                    int dstBase = rowOutOff + lx;
+                    if (!anySolid)
+                    {
+                        for (int ly = 0; ly < slabY; ++ly)
+                            yGrid[ly * planeSize + dstBase] = InfUshort;
+                    }
+                    else
+                    {
+                        cur = maxR;
+                        for (int ly = slabY - 1; ly >= 0; --ly)
+                        {
+                            int nd = cur < maxR ? cur + 1 : maxR;
+                            int val = colBuf[ly];
+                            if (nd < val) val = nd;
+                            cur = val;
+                            if (val < maxR)
+                            {
+                                yGrid[ly * planeSize + dstBase] = (ushort)(val * val);
+                                yHasNear[ly] = true;
+                            }
+                            else
+                            {
+                                yGrid[ly * planeSize + dstBase] = InfUshort;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pass 2 (X) & Pass 3 (Z) per Y-plane (8 KB per 64x64 plane, L1-resident)
+            for (int ly = 0; ly < slabY; ++ly)
+            {
+                if (!yHasNear[ly])
+                {
+                    for (int col = 0; col < planeSize; ++col)
+                        outData[col * slabY + ly] = 255;
+                    continue;
+                }
+
+                Span<ushort> plane = yGrid.AsSpan(ly * planeSize, planeSize);
+
+                for (int lz = 0; lz < sizeXZ; ++lz)
+                {
+                    Span<ushort> row = plane.Slice(lz * sizeXZ, sizeXZ);
+                    bool anyFinite = false;
+                    for (int lx = 0; lx < sizeXZ; ++lx)
+                    {
+                        if (row[lx] < maxDistSq)
+                        {
+                            anyFinite = true;
+                            break;
+                        }
+                    }
+
+                    if (anyFinite)
+                    {
+                        Edt1DUshort(row, d.AsSpan(0, sizeXZ), sizeXZ, v.AsSpan(0, sizeXZ), z.AsSpan(0, sizeXZ + 1), maxDistSq);
+                        for (int lx = 0; lx < sizeXZ; ++lx)
+                            row[lx] = (ushort)d[lx];
+                    }
+                }
+
+                for (int lx = 0; lx < sizeXZ; ++lx)
+                {
+                    bool anyFinite = false;
+                    for (int lz = 0; lz < sizeXZ; ++lz)
+                    {
+                        ushort val = plane[lz * sizeXZ + lx];
+                        zCol[lz] = val;
+                        if (val < maxDistSq)
+                            anyFinite = true;
+                    }
+
+                    if (!anyFinite)
+                    {
+                        for (int lz = 0; lz < sizeXZ; ++lz)
+                            outData[(lz * sizeXZ + lx) * slabY + ly] = 255;
+                    }
+                    else
+                    {
+                        Edt1DUshort(zCol.AsSpan(0, sizeXZ), d.AsSpan(0, sizeXZ), sizeXZ, v.AsSpan(0, sizeXZ), z.AsSpan(0, sizeXZ + 1), maxDistSq);
+                        for (int lz = 0; lz < sizeXZ; ++lz)
+                            outData[(lz * sizeXZ + lx) * slabY + ly] = sqrtLut[d[lz]];
+                    }
+                }
+            }
+        }
+        finally
+        {
+            boolPool.Return(yHasNear);
+            floatPool.Return(z);
+            intPool.Return(v);
+            intPool.Return(d);
+            ushortPool.Return(zCol);
+            ushortPool.Return(colBuf);
+            ushortPool.Return(yGrid);
         }
     }
 

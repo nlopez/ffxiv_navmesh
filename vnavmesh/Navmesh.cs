@@ -7,6 +7,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 namespace Navmesh;
 
@@ -14,7 +15,8 @@ namespace Navmesh;
 public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume, Gpu.EsdfField? Esdf = null)
 {
 	public static readonly uint Magic = 0x444D564E; // 'NVMD'
-	public static readonly uint Version = 29;
+	public static readonly uint Version = 30;
+	public const uint LegacyVersion29 = 29;
 	public const uint LegacyVersion = 28;
 	public const int FLAG_UNREACHABLE = 0x10;
 	public const int CURB_SHIFT = 5;
@@ -82,7 +84,7 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 
 		var magic = reader.ReadUInt32();
 		var version = reader.ReadUInt32();
-		if (magic != Magic || (version != Version && version != LegacyVersion))
+		if (magic != Magic || (version != Version && version != LegacyVersion29 && version != LegacyVersion))
 			throw new Exception("Incorrect header");
 		var customizationVersion = reader.ReadInt32();
 		if (customizationVersion != expectedCustomizationVersion)
@@ -99,12 +101,22 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 			return new(customizationVersion, mesh, volume, esdf);
 		}
 
-		using var deflate = new DeflateStream(reader.BaseStream, CompressionMode.Decompress, true);
-		using var fastBuffered = new BufferedStream(deflate, 65536);
-		using var fastReader = new BinaryReader(fastBuffered);
-		var fastMesh = DeserializeMesh(fastReader);
-		var fastVolume = DeserializeVolume(fastReader);
-		var fastEsdf = fastReader.ReadBoolean() ? Gpu.EsdfField.Deserialize(fastReader) : null;
+		if (version == LegacyVersion29)
+		{
+			using var deflate = new DeflateStream(reader.BaseStream, CompressionMode.Decompress, true);
+			using var fastBuffered = new BufferedStream(deflate, 65536);
+			using var fastReader = new BinaryReader(fastBuffered);
+			var mesh29 = DeserializeMesh(fastReader);
+			var volume29 = DeserializeVolume(fastReader);
+			var esdf29 = fastReader.ReadBoolean() ? Gpu.EsdfField.Deserialize(fastReader) : null;
+			return new(customizationVersion, mesh29, volume29, esdf29);
+		}
+
+		using var pds = new ParallelDeflateReadStream(reader.BaseStream);
+		using var v30Reader = new BinaryReader(pds);
+		var fastMesh = DeserializeMesh(v30Reader);
+		var fastVolume = DeserializeVolume(v30Reader);
+		var fastEsdf = v30Reader.ReadBoolean() ? Gpu.EsdfField.Deserialize(v30Reader) : null;
 		return new(customizationVersion, fastMesh, fastVolume, fastEsdf);
 	}
 
@@ -117,14 +129,14 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		writer.Write(Version);
 		writer.Write(CustomizationVersion);
 
-		using var deflate = new DeflateStream(writer.BaseStream, CompressionLevel.Fastest, true);
-		using var buffered = new BufferedStream(deflate, 65536);
-		using var compressedWriter = new BinaryWriter(buffered);
+		using var pds = new ParallelDeflateWriteStream(writer.BaseStream);
+		using var compressedWriter = new BinaryWriter(pds);
 		SerializeMesh(compressedWriter, Mesh);
 		SerializeVolume(compressedWriter, Volume);
 		compressedWriter.Write(Esdf != null);
 		Esdf?.Serialize(compressedWriter);
 		compressedWriter.Flush();
+		pds.FlushFinal();
 	}
 
 	private static DtNavMesh DeserializeMesh(BinaryReader reader)
@@ -608,5 +620,343 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		writer.Write(v.X);
 		writer.Write(v.Y);
 		writer.Write(v.Z);
+	}
+
+	private sealed class ParallelDeflateWriteStream : Stream
+	{
+		private const int ChunkSize = 4 * 1024 * 1024;
+		private readonly Stream _output;
+		private readonly int _batchSize = Math.Clamp(Environment.ProcessorCount / 2, 1, 6);
+		private readonly List<(byte[] Buffer, int Length)> _batch = new(6);
+		private byte[] _curBuf;
+		private int _curPos;
+		private bool _finalized;
+
+		public ParallelDeflateWriteStream(Stream output)
+		{
+			_output = output;
+			_curBuf = ArrayPool<byte>.Shared.Rent(ChunkSize);
+		}
+
+		public override bool CanRead => false;
+		public override bool CanSeek => false;
+		public override bool CanWrite => true;
+		public override long Length => throw new NotSupportedException();
+		public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+		public override void Flush() { }
+		public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+		public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+		public override void SetLength(long value) => throw new NotSupportedException();
+
+		public override void WriteByte(byte value)
+		{
+			if (_curPos == ChunkSize)
+				CommitCurrentChunk();
+			_curBuf[_curPos++] = value;
+		}
+
+		public override void Write(byte[] buffer, int offset, int count)
+			=> Write(buffer.AsSpan(offset, count));
+
+		public override void Write(ReadOnlySpan<byte> buffer)
+		{
+			while (!buffer.IsEmpty)
+			{
+				if (_curPos == ChunkSize)
+					CommitCurrentChunk();
+
+				int space = ChunkSize - _curPos;
+				int toCopy = Math.Min(space, buffer.Length);
+				buffer.Slice(0, toCopy).CopyTo(_curBuf.AsSpan(_curPos, toCopy));
+				_curPos += toCopy;
+				buffer = buffer.Slice(toCopy);
+			}
+		}
+
+		private void CommitCurrentChunk()
+		{
+			if (_curPos == 0)
+				return;
+
+			_batch.Add((_curBuf, _curPos));
+			_curBuf = ArrayPool<byte>.Shared.Rent(ChunkSize);
+			_curPos = 0;
+
+			if (_batch.Count >= _batchSize)
+				FlushBatch();
+		}
+
+		private void FlushBatch()
+		{
+			int count = _batch.Count;
+			if (count == 0)
+				return;
+
+			var compStreams = new MemoryStream[count];
+			try
+			{
+				if (count == 1)
+				{
+					compStreams[0] = CompressChunk(_batch[0].Buffer, _batch[0].Length);
+				}
+				else
+				{
+					Parallel.For(0, count, i =>
+					{
+						compStreams[i] = CompressChunk(_batch[i].Buffer, _batch[i].Length);
+					});
+				}
+
+				Span<byte> header = stackalloc byte[8];
+				for (int i = 0; i < count; ++i)
+				{
+					int rawLen = _batch[i].Length;
+					var ms = compStreams[i];
+					ms.TryGetBuffer(out var seg);
+					int compLen = seg.Count;
+					BitConverter.TryWriteBytes(header.Slice(0, 4), rawLen);
+					BitConverter.TryWriteBytes(header.Slice(4, 4), compLen);
+					_output.Write(header);
+					_output.Write(seg.Array!, seg.Offset, compLen);
+				}
+			}
+			finally
+			{
+				for (int i = 0; i < count; ++i)
+				{
+					compStreams[i]?.Dispose();
+					ArrayPool<byte>.Shared.Return(_batch[i].Buffer);
+				}
+				_batch.Clear();
+			}
+		}
+
+		private static MemoryStream CompressChunk(byte[] rawBuf, int rawLen)
+		{
+			var ms = new MemoryStream(Math.Max(1024, rawLen / 3));
+			using (var ds = new DeflateStream(ms, CompressionLevel.Fastest, true))
+				ds.Write(rawBuf, 0, rawLen);
+			return ms;
+		}
+
+		public void FlushFinal()
+		{
+			if (_finalized)
+				return;
+			_finalized = true;
+
+			if (_curPos > 0)
+			{
+				_batch.Add((_curBuf, _curPos));
+				_curPos = 0;
+			}
+			else
+			{
+				ArrayPool<byte>.Shared.Return(_curBuf);
+			}
+			_curBuf = [];
+
+			FlushBatch();
+
+			Span<byte> eof = stackalloc byte[4];
+			eof.Clear();
+			_output.Write(eof);
+		}
+
+		protected override void Dispose(bool disposing)
+		{
+			if (disposing)
+			{
+				for (int i = 0; i < _batch.Count; ++i)
+					ArrayPool<byte>.Shared.Return(_batch[i].Buffer);
+				_batch.Clear();
+				if (_curBuf.Length > 0)
+				{
+					ArrayPool<byte>.Shared.Return(_curBuf);
+					_curBuf = [];
+				}
+			}
+			base.Dispose(disposing);
+		}
+	}
+
+	private sealed class ParallelDeflateReadStream : Stream
+	{
+		private readonly Stream _input;
+		private readonly int _batchSize = Math.Clamp(Environment.ProcessorCount / 2, 1, 6);
+		private readonly Queue<(byte[] Buffer, int Length)> _ready = new();
+		private byte[]? _curBuf;
+		private int _curPos;
+		private int _curLen;
+		private bool _eof;
+
+		public ParallelDeflateReadStream(Stream input)
+		{
+			_input = input;
+		}
+
+		public override bool CanRead => true;
+		public override bool CanSeek => false;
+		public override bool CanWrite => false;
+		public override long Length => throw new NotSupportedException();
+		public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+		public override void Flush() { }
+		public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+		public override void SetLength(long value) => throw new NotSupportedException();
+		public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+		public override int ReadByte()
+		{
+			if (_curPos >= _curLen && !AdvanceChunk())
+				return -1;
+			return _curBuf![_curPos++];
+		}
+
+		public override int Read(byte[] buffer, int offset, int count)
+			=> Read(buffer.AsSpan(offset, count));
+
+		public override int Read(Span<byte> buffer)
+		{
+			int total = 0;
+			while (!buffer.IsEmpty)
+			{
+				if (_curPos >= _curLen && !AdvanceChunk())
+					break;
+
+				int avail = _curLen - _curPos;
+				int toCopy = Math.Min(avail, buffer.Length);
+				_curBuf.AsSpan(_curPos, toCopy).CopyTo(buffer.Slice(0, toCopy));
+				_curPos += toCopy;
+				buffer = buffer.Slice(toCopy);
+				total += toCopy;
+			}
+			return total;
+		}
+
+		private bool AdvanceChunk()
+		{
+			if (_curBuf != null)
+			{
+				ArrayPool<byte>.Shared.Return(_curBuf);
+				_curBuf = null;
+			}
+			_curPos = 0;
+			_curLen = 0;
+
+			if (_ready.Count == 0)
+			{
+				if (_eof)
+					return false;
+				FillBatch();
+				if (_ready.Count == 0)
+					return false;
+			}
+
+			var next = _ready.Dequeue();
+			_curBuf = next.Buffer;
+			_curLen = next.Length;
+			return true;
+		}
+
+		private void FillBatch()
+		{
+			var compressed = new (byte[] CompBuf, int CompLen, int RawLen)[_batchSize];
+			int count = 0;
+			Span<byte> header = stackalloc byte[8];
+
+			try
+			{
+				for (int i = 0; i < _batchSize; ++i)
+				{
+					_input.ReadExactly(header.Slice(0, 4));
+					int rawLen = BitConverter.ToInt32(header.Slice(0, 4));
+					if (rawLen <= 0)
+					{
+						_eof = true;
+						break;
+					}
+
+					_input.ReadExactly(header.Slice(4, 4));
+					int compLen = BitConverter.ToInt32(header.Slice(4, 4));
+					if (compLen <= 0 || compLen > 64 * 1024 * 1024 || rawLen > 64 * 1024 * 1024)
+						throw new InvalidDataException($"Corrupt navmesh chunk header: rawLen={rawLen}, compLen={compLen}");
+
+					byte[] compBuf = ArrayPool<byte>.Shared.Rent(compLen);
+					compressed[count++] = (compBuf, compLen, rawLen);
+					_input.ReadExactly(compBuf.AsSpan(0, compLen));
+				}
+
+				if (count == 0)
+					return;
+
+				var rawResults = new byte[count][];
+				try
+				{
+					if (count == 1)
+					{
+						rawResults[0] = DecompressChunk(compressed[0].CompBuf, compressed[0].CompLen, compressed[0].RawLen);
+					}
+					else
+					{
+						Parallel.For(0, count, i =>
+						{
+							rawResults[i] = DecompressChunk(compressed[i].CompBuf, compressed[i].CompLen, compressed[i].RawLen);
+						});
+					}
+
+					for (int i = 0; i < count; ++i)
+					{
+						_ready.Enqueue((rawResults[i], compressed[i].RawLen));
+						rawResults[i] = null!;
+					}
+				}
+				catch
+				{
+					for (int i = 0; i < count; ++i)
+					{
+						if (rawResults[i] != null)
+							ArrayPool<byte>.Shared.Return(rawResults[i]);
+					}
+					throw;
+				}
+			}
+			finally
+			{
+				for (int i = 0; i < count; ++i)
+					ArrayPool<byte>.Shared.Return(compressed[i].CompBuf);
+			}
+		}
+
+		private static byte[] DecompressChunk(byte[] compBuf, int compLen, int rawLen)
+		{
+			byte[] rawBuf = ArrayPool<byte>.Shared.Rent(rawLen);
+			try
+			{
+				using var ms = new MemoryStream(compBuf, 0, compLen, writable: false);
+				using var ds = new DeflateStream(ms, CompressionMode.Decompress);
+				ds.ReadExactly(rawBuf.AsSpan(0, rawLen));
+				return rawBuf;
+			}
+			catch
+			{
+				ArrayPool<byte>.Shared.Return(rawBuf);
+				throw;
+			}
+		}
+
+		protected override void Dispose(bool disposing)
+		{
+			if (disposing)
+			{
+				if (_curBuf != null)
+				{
+					ArrayPool<byte>.Shared.Return(_curBuf);
+					_curBuf = null;
+				}
+				while (_ready.Count > 0)
+					ArrayPool<byte>.Shared.Return(_ready.Dequeue().Buffer);
+			}
+			base.Dispose(disposing);
+		}
 	}
 }

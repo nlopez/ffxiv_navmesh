@@ -398,6 +398,8 @@ public sealed class EsdfField
             int len = 2 * bandX;
             int leftStart = res - bandX;
             float outScaleX = texelX / GpuJumpFlood.MaxDist2D * 255f;
+            float maxDistUnitX = GpuJumpFlood.MaxDist2D * invTexelX;
+            float maxDistUnitSqX = maxDistUnitX * maxDistUnitX;
 
             Parallel.For(0, NumTilesZ, tz =>
             {
@@ -430,6 +432,11 @@ public sealed class EsdfField
                             for (int lz = 0; lz < res; ++lz)
                             {
                                 int rowOff = lz * res;
+                                if (leftData != null && rightData != null
+                                    && leftData[rowOff + res - 1] == 255
+                                    && rightData[rowOff] == 255)
+                                    continue;
+
                                 if (leftData != null)
                                 {
                                     for (int q = 0; q < bandX; ++q)
@@ -456,7 +463,10 @@ public sealed class EsdfField
                                 {
                                     for (int q = 0; q < bandX; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScaleX), 0, 255);
+                                        float dq = d[q];
+                                        if (dq >= maxDistUnitSqX)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScaleX), 0, 255);
                                         int cellIdx = rowOff + leftStart + q;
                                         if (qByte < leftData[cellIdx])
                                             leftData[cellIdx] = qByte;
@@ -467,7 +477,10 @@ public sealed class EsdfField
                                 {
                                     for (int q = 0; q < bandX; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[bandX + q])) * outScaleX), 0, 255);
+                                        float dq = d[bandX + q];
+                                        if (dq >= maxDistUnitSqX)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScaleX), 0, 255);
                                         int cellIdx = rowOff + q;
                                         if (qByte < rightData[cellIdx])
                                             rightData[cellIdx] = qByte;
@@ -493,6 +506,8 @@ public sealed class EsdfField
             int len = 2 * bandZ;
             int topStart = res - bandZ;
             float outScaleZ = texelZ / GpuJumpFlood.MaxDist2D * 255f;
+            float maxDistUnitZ = GpuJumpFlood.MaxDist2D * invTexelZ;
+            float maxDistUnitSqZ = maxDistUnitZ * maxDistUnitZ;
 
             Parallel.For(0, NumTilesX, tx =>
             {
@@ -524,6 +539,11 @@ public sealed class EsdfField
 
                             for (int lx = 0; lx < res; ++lx)
                             {
+                                if (topData != null && botData != null
+                                    && topData[(res - 1) * res + lx] == 255
+                                    && botData[lx] == 255)
+                                    continue;
+
                                 if (topData != null)
                                 {
                                     for (int q = 0; q < bandZ; ++q)
@@ -550,7 +570,10 @@ public sealed class EsdfField
                                 {
                                     for (int q = 0; q < bandZ; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScaleZ), 0, 255);
+                                        float dq = d[q];
+                                        if (dq >= maxDistUnitSqZ)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScaleZ), 0, 255);
                                         int cellIdx = (topStart + q) * res + lx;
                                         if (qByte < topData[cellIdx])
                                             topData[cellIdx] = qByte;
@@ -561,7 +584,10 @@ public sealed class EsdfField
                                 {
                                     for (int q = 0; q < bandZ; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[bandZ + q])) * outScaleZ), 0, 255);
+                                        float dq = d[bandZ + q];
+                                        if (dq >= maxDistUnitSqZ)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScaleZ), 0, 255);
                                         int cellIdx = q * res + lx;
                                         if (qByte < botData[cellIdx])
                                             botData[cellIdx] = qByte;
@@ -642,6 +668,12 @@ public sealed class EsdfField
                             for (int vy = minY; vy < maxY; ++vy)
                             {
                                 int lyA = vy - slabMinA;
+                                int lyB = vy - slabMinB;
+                                if (dataA != null && dataB != null && (uint)lyA < (uint)sizeYA && (uint)lyB < (uint)sizeYB
+                                    && dataA[(lzBase + res - 1) * sizeYA + lyA] == 255
+                                    && dataB[lzBase * sizeYB + lyB] == 255)
+                                    continue;
+
                                 if (dataA == null)
                                 {
                                     f.Slice(0, band).Fill(maxDistUnitSq);
@@ -670,7 +702,6 @@ public sealed class EsdfField
                                     }
                                 }
 
-                                int lyB = vy - slabMinB;
                                 if (dataB == null)
                                 {
                                     f.Slice(band, band).Fill(maxDistUnitSq);
@@ -706,7 +737,10 @@ public sealed class EsdfField
                                     int idxBase = (lzBase + leftStart) * sizeYA + lyA;
                                     for (int q = 0; q < band; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScale), 0, 255);
+                                        float dq = d[q];
+                                        if (dq >= maxDistUnitSq)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScale), 0, 255);
                                         int vIdx = idxBase + q * sizeYA;
                                         if (qByte < dataA[vIdx])
                                             dataA[vIdx] = qByte;
@@ -718,7 +752,10 @@ public sealed class EsdfField
                                     int idxBase = lzBase * sizeYB + lyB;
                                     for (int q = 0; q < band; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[band + q])) * outScale), 0, 255);
+                                        float dq = d[band + q];
+                                        if (dq >= maxDistUnitSq)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScale), 0, 255);
                                         int vIdx = idxBase + q * sizeYB;
                                         if (qByte < dataB[vIdx])
                                             dataB[vIdx] = qByte;
@@ -782,6 +819,12 @@ public sealed class EsdfField
                             for (int vy = minY; vy < maxY; ++vy)
                             {
                                 int lyA = vy - slabMinA;
+                                int lyB = vy - slabMinB;
+                                if (dataA != null && dataB != null && (uint)lyA < (uint)sizeYA && (uint)lyB < (uint)sizeYB
+                                    && dataA[((res - 1) * res + lx) * sizeYA + lyA] == 255
+                                    && dataB[lx * sizeYB + lyB] == 255)
+                                    continue;
+
                                 int strideA = res * sizeYA;
                                 if (dataA == null)
                                 {
@@ -811,7 +854,6 @@ public sealed class EsdfField
                                     }
                                 }
 
-                                int lyB = vy - slabMinB;
                                 int strideB = res * sizeYB;
                                 if (dataB == null)
                                 {
@@ -848,7 +890,10 @@ public sealed class EsdfField
                                     int idxBase = (topStart * res + lx) * sizeYA + lyA;
                                     for (int q = 0; q < band; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[q])) * outScale), 0, 255);
+                                        float dq = d[q];
+                                        if (dq >= maxDistUnitSq)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScale), 0, 255);
                                         int vIdx = idxBase + q * strideA;
                                         if (qByte < dataA[vIdx])
                                             dataA[vIdx] = qByte;
@@ -860,7 +905,10 @@ public sealed class EsdfField
                                     int idxBase = lx * sizeYB + lyB;
                                     for (int q = 0; q < band; ++q)
                                     {
-                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, d[band + q])) * outScale), 0, 255);
+                                        float dq = d[band + q];
+                                        if (dq >= maxDistUnitSq)
+                                            continue;
+                                        byte qByte = (byte)Math.Clamp((int)MathF.Round(MathF.Sqrt(MathF.Max(0f, dq)) * outScale), 0, 255);
                                         int vIdx = idxBase + q * strideB;
                                         if (qByte < dataB[vIdx])
                                             dataB[vIdx] = qByte;

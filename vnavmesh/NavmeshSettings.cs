@@ -27,7 +27,7 @@ public class NavmeshSettings
     public Filter Filtering = Filter.LowHangingObstacles | Filter.LedgeSpans | Filter.WalkableLowHeightSpans;
     public float RegionMinSize = 8;
     public float RegionMergeSize = 20;
-    public RcPartition Partitioning = RcPartition.WATERSHED;
+    public RcPartition Partitioning = RcPartition.LAYERS;
     public float PolyMaxEdgeLen = 12f;
     public float PolyMaxSimplificationError = 1.5f;
     public int PolyMaxVerts = 6;

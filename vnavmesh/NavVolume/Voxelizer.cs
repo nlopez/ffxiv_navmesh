@@ -95,7 +95,7 @@ public class Voxelizer
         int shiftY = BitOperations.Log2((uint)dy);
         int shiftZ = BitOperations.Log2((uint)dz);
 
-        // Fast word-level path for 1-bit input volumes (e.g. L3 1024 -> L2 128)
+        // Fast word-level block path for 1-bit input volumes (e.g. L3 1024 -> L2 128)
         if (NumW == 1 && dy <= 32 && (32 % dy) == 0 && (NumY % 32) == 0)
         {
             int wordsPerCol = NumY >> 5;
@@ -103,6 +103,7 @@ public class Voxelizer
             uint dyMask = dy == 32 ? 0xFFFFFFFFu : ((1u << dy) - 1u);
             int rNx = result.NumX;
             int rNy = result.NumY;
+            int rNz = result.NumZ;
             uint[] srcWords = Words;
             uint[] dstWords = result.Words;
 
@@ -115,6 +116,125 @@ public class Voxelizer
             }
             bool canPackWord = ((rNy * 2) & 31) == 0 && ((outPerWord * 2) <= 32);
 
+            if (canPackWord && wordsPerCol <= 32)
+            {
+                Span<uint> orWords = stackalloc uint[wordsPerCol];
+                Span<uint> andWords = stackalloc uint[wordsPerCol];
+
+                for (int rz = 0; rz < rNz; ++rz)
+                {
+                    int z0 = rz << shiftZ;
+                    int z1 = z0 + dz;
+                    for (int rx = 0; rx < rNx; ++rx)
+                    {
+                        int x0 = rx << shiftX;
+                        int x1 = x0 + dx;
+                        int dstColBase = ((rz * rNx) + rx) * rNy * 2;
+
+                        orWords.Clear();
+                        andWords.Fill(0xFFFFFFFFu);
+
+                        for (int z = z0; z < z1; ++z)
+                        {
+                            int rowColBase = z * NumX;
+                            for (int x = x0; x < x1; ++x)
+                            {
+                                int srcBase = (rowColBase + x) * wordsPerCol;
+                                for (int wy = 0; wy < wordsPerCol; ++wy)
+                                {
+                                    uint w = srcWords[srcBase + wy];
+                                    orWords[wy] |= w;
+                                    andWords[wy] &= w;
+                                }
+                            }
+                        }
+
+                        for (int wy = 0; wy < wordsPerCol; ++wy)
+                        {
+                            uint orWord = orWords[wy];
+                            uint andWord = andWords[wy];
+                            int dstBitBase = dstColBase + wy * outPerWord * 2;
+                            if (orWord == 0u)
+                            {
+                                dstWords[dstBitBase >> 5] |= emptyRunPattern << (dstBitBase & 31);
+                            }
+                            else if (andWord == 0xFFFFFFFFu)
+                            {
+                                dstWords[dstBitBase >> 5] |= solidRunPattern << (dstBitBase & 31);
+                            }
+                            else
+                            {
+                                uint outMask = 0u;
+                                for (int k = 0; k < outPerWord; ++k)
+                                {
+                                    int sh = k * dy;
+                                    if (((orWord >> sh) & dyMask) != 0u)
+                                        outMask |= 1u << (k * 2);
+                                    if (((andWord >> sh) & dyMask) != dyMask)
+                                        outMask |= 2u << (k * 2);
+                                }
+                                dstWords[dstBitBase >> 5] |= outMask << (dstBitBase & 31);
+                            }
+                        }
+                    }
+                }
+                return result;
+            }
+            else if (canPackWord)
+            {
+                for (int rz = 0; rz < rNz; ++rz)
+                {
+                    int z0 = rz << shiftZ;
+                    int z1 = z0 + dz;
+                    for (int rx = 0; rx < rNx; ++rx)
+                    {
+                        int x0 = rx << shiftX;
+                        int x1 = x0 + dx;
+                        int dstColBase = ((rz * rNx) + rx) * rNy * 2;
+
+                        for (int wy = 0; wy < wordsPerCol; ++wy)
+                        {
+                            uint orWord = 0u;
+                            uint andWord = 0xFFFFFFFFu;
+                            for (int z = z0; z < z1; ++z)
+                            {
+                                int rowColBase = z * NumX;
+                                for (int x = x0; x < x1; ++x)
+                                {
+                                    uint w = srcWords[(rowColBase + x) * wordsPerCol + wy];
+                                    orWord |= w;
+                                    andWord &= w;
+                                }
+                            }
+
+                            int dstBitBase = dstColBase + wy * outPerWord * 2;
+                            if (orWord == 0u)
+                            {
+                                dstWords[dstBitBase >> 5] |= emptyRunPattern << (dstBitBase & 31);
+                            }
+                            else if (andWord == 0xFFFFFFFFu)
+                            {
+                                dstWords[dstBitBase >> 5] |= solidRunPattern << (dstBitBase & 31);
+                            }
+                            else
+                            {
+                                uint outMask = 0u;
+                                for (int k = 0; k < outPerWord; ++k)
+                                {
+                                    int sh = k * dy;
+                                    if (((orWord >> sh) & dyMask) != 0u)
+                                        outMask |= 1u << (k * 2);
+                                    if (((andWord >> sh) & dyMask) != dyMask)
+                                        outMask |= 2u << (k * 2);
+                                }
+                                dstWords[dstBitBase >> 5] |= outMask << (dstBitBase & 31);
+                            }
+                        }
+                    }
+                }
+                return result;
+            }
+
             int wIdx = 0;
             for (int z = 0; z < NumZ; ++z)
             {
@@ -124,69 +244,37 @@ public class Voxelizer
                     int rx = x >> shiftX;
                     int dstColBase = ((rz * rNx) + rx) * rNy * 2;
 
-                    if (canPackWord)
+                    for (int wy = 0; wy < wordsPerCol; ++wy, ++wIdx)
                     {
-                        for (int wy = 0; wy < wordsPerCol; ++wy, ++wIdx)
+                        uint word = srcWords[wIdx];
+                        int ryBase = wy * outPerWord;
+                        if (word == 0u)
                         {
-                            uint word = srcWords[wIdx];
-                            int dstBitBase = dstColBase + wy * outPerWord * 2;
-                            if (word == 0u)
-                            {
-                                dstWords[dstBitBase >> 5] |= emptyRunPattern << (dstBitBase & 31);
-                                continue;
-                            }
-                            if (word == 0xFFFFFFFFu)
-                            {
-                                dstWords[dstBitBase >> 5] |= solidRunPattern << (dstBitBase & 31);
-                                continue;
-                            }
-
-                            uint outMask = 0u;
                             for (int k = 0; k < outPerWord; ++k)
                             {
-                                uint sub = (word >> (k * dy)) & dyMask;
-                                if (sub != 0u)
-                                    outMask |= 1u << (k * 2);
-                                if (sub != dyMask)
-                                    outMask |= 2u << (k * 2);
+                                int db = dstColBase + ((ryBase + k) << 1) + 1;
+                                dstWords[db >> 5] |= 1u << (db & 31);
                             }
-                            dstWords[dstBitBase >> 5] |= outMask << (dstBitBase & 31);
+                            continue;
                         }
-                    }
-                    else
-                    {
-                        for (int wy = 0; wy < wordsPerCol; ++wy, ++wIdx)
+                        if (word == 0xFFFFFFFFu)
                         {
-                            uint word = srcWords[wIdx];
-                            int ryBase = wy * outPerWord;
-                            if (word == 0u)
-                            {
-                                for (int k = 0; k < outPerWord; ++k)
-                                {
-                                    int db = dstColBase + ((ryBase + k) << 1) + 1;
-                                    dstWords[db >> 5] |= 1u << (db & 31);
-                                }
-                                continue;
-                            }
-                            if (word == 0xFFFFFFFFu)
-                            {
-                                for (int k = 0; k < outPerWord; ++k)
-                                {
-                                    int db = dstColBase + ((ryBase + k) << 1);
-                                    dstWords[db >> 5] |= 1u << (db & 31);
-                                }
-                                continue;
-                            }
-
                             for (int k = 0; k < outPerWord; ++k)
                             {
-                                uint sub = (word >> (k * dy)) & dyMask;
                                 int db = dstColBase + ((ryBase + k) << 1);
-                                if (sub != 0u)
-                                    dstWords[db >> 5] |= 1u << (db & 31);
-                                if (sub != dyMask)
-                                    dstWords[(db + 1) >> 5] |= 1u << ((db + 1) & 31);
+                                dstWords[db >> 5] |= 1u << (db & 31);
                             }
+                            continue;
+                        }
+
+                        for (int k = 0; k < outPerWord; ++k)
+                        {
+                            uint sub = (word >> (k * dy)) & dyMask;
+                            int db = dstColBase + ((ryBase + k) << 1);
+                            if (sub != 0u)
+                                dstWords[db >> 5] |= 1u << (db & 31);
+                            if (sub != dyMask)
+                                dstWords[(db + 1) >> 5] |= 1u << ((db + 1) & 31);
                         }
                     }
                 }
