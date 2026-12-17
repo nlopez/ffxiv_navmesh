@@ -90,7 +90,7 @@ public static class FlightTrajectorySmoother
             var prevCheck = cleaned.Count == 1 ? startAnchor : prev;
             var nextCheck = i + 1 == work.Count - 1 ? endAnchor : next;
 
-            if (goalIsGround && i + 1 < work.Count - 1 && FlatDist(cur, work[^1]) is > 3.5f and < 8.0f
+            if (goalIsGround && FlatDist(cur, work[^1]) < 8.0f
                 && cur.Y > MathF.Max(prev.Y, nextCheck.Y) + 0.30f
                 && HasClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius)
                 && HasSafeApproachClearance(esdf, prevCheck, nextCheck, work[^1], goalIsGround))
@@ -98,13 +98,9 @@ public static class FlightTrajectorySmoother
                 continue;
             }
 
-            bool preserveElevatedElbow = goalIsGround && i + 1 == work.Count - 1
-                && FlatDist(cur, work[^1]) <= 4.0f
-                && cur.Y >= work[^1].Y + 1.8f;
-
             var ac = next - prev;
             float lenSq = ac.LengthSquared();
-            if (!preserveElevatedElbow && lenSq > 1e-4f)
+            if (lenSq > 1e-4f)
             {
                 float t = Math.Clamp(Vector3.Dot(cur - prev, ac) / lenSq, 0f, 1f);
                 var proj = prev + t * ac;
@@ -204,8 +200,6 @@ public static class FlightTrajectorySmoother
                 {
                     var verticalTarget = 0.25f * prev + 0.50f * cur + 0.25f * next;
                     var verticalDesired = Vector3.Lerp(cur, verticalTarget, 0.65f);
-                    if (goalIsGround && FlatDist(cur, pts[^1]) <= 4.0f)
-                        verticalDesired.Y = MathF.Max(verticalDesired.Y, MathF.Min(cur.Y, pts[^1].Y + 2.4f));
                     TryMovePoint(volume, esdf, pts, i, verticalDesired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
                 }
                 continue;
@@ -223,8 +217,6 @@ public static class FlightTrajectorySmoother
             var bezierTarget = 0.25f * prev + 0.50f * cur + 0.25f * next;
             float blend = Math.Clamp(turnAngle / MathF.PI, 0.25f, 0.75f);
             var desired = Vector3.Lerp(cur, bezierTarget, blend);
-            if (goalIsGround && FlatDist(cur, pts[^1]) <= 4.0f)
-                desired.Y = MathF.Max(desired.Y, MathF.Min(cur.Y, pts[^1].Y + 2.4f));
 
             TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
@@ -248,21 +240,13 @@ public static class FlightTrajectorySmoother
 
             float targetY = (prev.Y * d2 + next.Y * d1) / (d1 + d2);
 
-            // Preserve elevated final approach elbow inside 4y and pull down gently only above a 0.50 glide envelope outside 4y
+            // Pull down gently toward an ESDF-safe pre-touchdown glide envelope inside the final 22 yalms
             float distToEndXZ = FlatDist(cur, endPos);
-            if (goalIsGround && distToEndXZ <= 4.0f)
-            {
-                targetY = MathF.Max(targetY, MathF.Min(cur.Y, endPos.Y + 2.4f));
-            }
-            else if (goalIsGround && distToEndXZ < 22f && cur.Y > endPos.Y + 2.5f)
-            {
-                float glideY = endPos.Y + MathF.Max(2.5f, distToEndXZ * 0.50f);
-                if (cur.Y > glideY)
-                    targetY = MathF.Min(targetY, glideY);
-                targetY = MathF.Max(targetY, endPos.Y + 2.4f);
-            }
+            float glideY = endPos.Y + MathF.Max(1.40f, distToEndXZ * 0.28f);
+            if (goalIsGround && distToEndXZ < 22f && cur.Y > glideY)
+                targetY = MathF.Min(targetY, glideY);
 
-            if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ > 4.0f && distToEndXZ < 22f && cur.Y > endPos.Y + MathF.Max(2.5f, distToEndXZ * 0.50f)))
+            if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ < 22f && cur.Y > glideY))
             {
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
                 TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
@@ -328,26 +312,26 @@ public static class FlightTrajectorySmoother
         var a = pts[^2];
         var b = pts[^1];
         float segXZ = FlatDist(a, b);
-        if (segXZ <= 4.0f)
+        if (segXZ <= 6.0f)
             return;
 
         float dy = a.Y - b.Y;
-        float backDist = MathF.Min(2.4f, segXZ * 0.35f);
+        float backDist = MathF.Min(5.5f, segXZ * 0.42f);
         float frac = backDist / segXZ;
         float px = b.X + (a.X - b.X) * frac;
         float pz = b.Z + (a.Z - b.Z) * frac;
         float chordY = b.Y + dy * frac;
 
-        // Only insert if the raw chord is lower than our desired elevated approach knee
-        if (chordY >= b.Y + 2.4f)
+        float minFlareY = b.Y + MathF.Max(1.65f, backDist * 0.30f);
+        if (chordY <= minFlareY + 0.45f)
             return;
 
         var aCheck = pts.Count == 2 ? startAnchor : a;
-        ReadOnlySpan<float> heightOffsets = [2.5f, 2.2f, 1.9f];
+        ReadOnlySpan<float> heightOffsets = [1.80f, 2.20f, 2.65f];
         for (int attempt = 0; attempt < heightOffsets.Length; ++attempt)
         {
-            float y = b.Y + heightOffsets[attempt];
-            if (y <= chordY + 0.15f)
+            float y = b.Y + MathF.Max(heightOffsets[attempt], backDist * 0.30f);
+            if (y >= chordY - 0.30f)
                 continue;
 
             var cand = new Vector3(px, y, pz);

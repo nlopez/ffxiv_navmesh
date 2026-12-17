@@ -56,6 +56,7 @@ public class FollowPath : IDisposable
 	private float _landingLowestY = float.PositiveInfinity;
 	private bool _wasInFlightOnPath;
 	private bool _touchedDownForFinalLanding;
+	private bool _earlyTouchdownCommitted;
 
 	private float _telemetrySampleAccum;
 	private float _telemetryPostPathSec;
@@ -468,6 +469,7 @@ public class FollowPath : IDisposable
 		_landingLowestY = float.PositiveInfinity;
 		_wasInFlightOnPath = false;
 		_touchedDownForFinalLanding = false;
+		_earlyTouchdownCommitted = false;
 	}
 
 	private bool HasClearGroundLosToNext(Vector3 from, Vector3 to, bool isJumping = false)
@@ -555,7 +557,8 @@ public class FollowPath : IDisposable
 			return false;
 
 		float horizDist = FlatDist(playerPos, finalPos);
-		float lead = MathF.Min(1.5f, horizDist * 0.5f);
+		float estHeight = MathF.Max(0f, playerPos.Y - finalPos.Y);
+		float lead = MathF.Min(MathF.Max(1.5f, estHeight * 0.85f), horizDist * 0.55f);
 		var dirXZ = horizDist > 1e-4f
 			? new Vector2((finalPos.X - playerPos.X) / horizDist, (finalPos.Z - playerPos.Z) / horizDist)
 			: Vector2.Zero;
@@ -608,7 +611,7 @@ public class FollowPath : IDisposable
 					return false;
 			}
 
-			var diveOrigin = new Vector3(playerPos.X, playerPos.Y + 0.25f, playerPos.Z);
+			var diveOrigin = new Vector3(playerPos.X, MathF.Max(playerPos.Y, floorPt.Y) + 0.30f, playerPos.Z);
 			var diveAim = new Vector3(floorPt.X, floorPt.Y + 0.5f, floorPt.Z);
 			var diveDelta = diveAim - diveOrigin;
 			float diveDist = diveDelta.Length();
@@ -646,16 +649,23 @@ public class FollowPath : IDisposable
 				flags |= PathTelemetryRecorder.LandingFlagBits.StallNudge;
 			return flags;
 		}
-		else if (horizDist <= 2.2f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, out var earlyFloorPt))
+		else if (horizDist <= 7.5f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, out var earlyFloorPt))
 		{
-			while (Waypoints.Count > 1)
-				Waypoints.RemoveAt(0);
+			float heightAboveFloor = MathF.Max(0f, playerPos.Y - earlyFloorPt.Y);
+			float earlyTriggerDist = Math.Clamp(4.2f + heightAboveFloor, 4.4f, 7.2f);
+			if (_earlyTouchdownCommitted || horizDist <= earlyTriggerDist)
+			{
+				_earlyTouchdownCommitted = true;
+				while (Waypoints.Count > 1)
+					Waypoints.RemoveAt(0);
 
-			float diveDrop = MathF.Max(2.5f, horizDist * 0.85f);
-			float targetY = MathF.Min(earlyFloorPt.Y - 1.5f, playerPos.Y - diveDrop);
-			_movement.DesiredPosition = new Vector3(finalPos.X, targetY, finalPos.Z);
-			_movement.UseCustomWalkVector = false;
-			return PathTelemetryRecorder.LandingFlagBits.EarlyTouchdown;
+				float diveSlope = horizDist <= 3.5f ? 2.0f : 1.35f;
+				float diveDrop = MathF.Max(3.5f, horizDist * diveSlope);
+				float targetY = MathF.Min(earlyFloorPt.Y - 1.5f, playerPos.Y - diveDrop);
+				_movement.DesiredPosition = new Vector3(finalPos.X, targetY, finalPos.Z);
+				_movement.UseCustomWalkVector = false;
+				return PathTelemetryRecorder.LandingFlagBits.EarlyTouchdown;
+			}
 		}
 
 		return 0;
