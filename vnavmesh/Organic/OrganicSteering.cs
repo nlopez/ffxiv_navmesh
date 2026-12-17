@@ -44,6 +44,7 @@ public sealed class OrganicSteering
 
     public Vector3 LastSteeringTarget { get; private set; }
     public float LastLookahead { get; private set; }
+    public float CurrentAvoidOffsetLength => _avoidOffsetEma.Length();
 
     public void Reset()
     {
@@ -183,16 +184,28 @@ public sealed class OrganicSteering
         }
         else
         {
-            float maxRate = isFlying ? 4.2f : MaxYawRate;
-            float maxAccel = isFlying ? 12.0f : MaxYawAccel;
+            float maxRate = isFlying ? 4.5f : MaxYawRate;
+            float maxAccel = isFlying ? 20.0f : MaxYawAccel;
             float yawErr = NormalizeAngle(targetYaw - _smoothedYaw);
-            float desiredRate = Math.Clamp(yawErr * 12.0f, -maxRate, maxRate);
+            float absErr = MathF.Abs(yawErr);
+            float brakeRate = MathF.Sqrt(2f * maxAccel * absErr);
+            float desiredRate = MathF.Sign(yawErr) * MathF.Min(maxRate, MathF.Min(absErr * 10.0f, brakeRate));
+
+            if (_yawRate * yawErr < 0f)
+                _yawRate = 0f;
+
             float maxDeltaRate = maxAccel * dt;
             _yawRate += Math.Clamp(desiredRate - _yawRate, -maxDeltaRate, maxDeltaRate);
             float step = _yawRate * dt;
-            _smoothedYaw = MathF.Abs(step) > MathF.Abs(yawErr)
-                ? targetYaw
-                : NormalizeAngle(_smoothedYaw + step);
+            if (MathF.Abs(step) >= absErr)
+            {
+                _smoothedYaw = targetYaw;
+                _yawRate = 0f;
+            }
+            else
+            {
+                _smoothedYaw = NormalizeAngle(_smoothedYaw + step);
+            }
         }
 
         // Reconstruct 3D steering target along _smoothedYaw so OverrideMovement.DirectionToDestination inherits smooth angular inertia
@@ -342,7 +355,10 @@ public sealed class OrganicSteering
         IDtQueryFilter? navFilter,
         long playerPolyRef)
     {
-        float avoidFade = Math.Clamp((MathF.Min(distToForcedOrEnd, distToFinal) - 1.5f) / 3.0f, 0f, 1f);
+        float targetDist = FlatDist(playerPos, steeringTarget);
+        float avoidFade = Math.Clamp((MathF.Min(distToForcedOrEnd, distToFinal) - 1.0f) / 2.5f, 0f, 1f);
+        if (targetDist < 0.75f)
+            avoidFade = 0f;
         var rightXZ = new Vector2(-fwdXZ.Y, fwdXZ.X);
 
         float maxProbeCost = 0f;
@@ -419,6 +435,9 @@ public sealed class OrganicSteering
                 if (gradLen > 1e-4f)
                 {
                     var gradPush = -(playerGradXZ / gradLen) * MathF.Min(0.8f, playerCost * 0.45f);
+                    float backDot = Vector2.Dot(gradPush, fwdXZ);
+                    if (backDot < 0f)
+                        gradPush -= fwdXZ * backDot;
                     desiredAvoid += gradPush;
                 }
             }
@@ -433,20 +452,39 @@ public sealed class OrganicSteering
             _avoidSideBias *= MathF.Exp(-dt * 2f);
         }
 
-        _avoidOffsetEma = Vector2.Lerp(_avoidOffsetEma, desiredAvoid, Math.Clamp(dt * 7f, 0f, 1f));
-        var deflected = new Vector3(
-            steeringTarget.X + _avoidOffsetEma.X,
-            steeringTarget.Y,
-            steeringTarget.Z + _avoidOffsetEma.Y);
+        float emaRate = desiredAvoid == Vector2.Zero ? 16f : 7f;
+        _avoidOffsetEma = Vector2.Lerp(_avoidOffsetEma, desiredAvoid, Math.Clamp(dt * emaRate, 0f, 1f));
 
-        if (navQuery != null && navFilter != null && _avoidOffsetEma.LengthSquared() > 1e-4f)
+        Vector2 appliedOffset = _avoidOffsetEma;
+        float fwdComp = Vector2.Dot(appliedOffset, fwdXZ);
+        if (fwdComp < 0f)
+            appliedOffset -= fwdXZ * fwdComp;
+
+        float maxAllowed = MathF.Min(MathF.Max(0.25f, cfg.DynamicEntityMaxDeflection), targetDist * 0.70f) * avoidFade;
+        float appliedLenSq = appliedOffset.LengthSquared();
+        if (appliedLenSq > maxAllowed * maxAllowed)
+        {
+            float appliedLen = MathF.Sqrt(appliedLenSq);
+            appliedOffset = appliedLen > 1e-5f ? appliedOffset * (maxAllowed / appliedLen) : Vector2.Zero;
+        }
+
+        if (appliedOffset.LengthSquared() <= 1e-4f)
+            return steeringTarget;
+
+        var deflected = new Vector3(
+            steeringTarget.X + appliedOffset.X,
+            steeringTarget.Y,
+            steeringTarget.Z + appliedOffset.Y);
+
+        if (navQuery != null && navFilter != null)
         {
             if (navQuery.FindNearestPoly(deflected.SystemToRecast(), new(1.0f, 2.0f, 1.0f), navFilter, out var nearestRef, out var nearestPt, out var isOver).Succeeded() && nearestRef != 0)
             {
                 if (!isOver)
                     deflected = nearestPt.RecastToSystem();
             }
-            if (MathF.Abs(deflected.Y - playerPos.Y) > 0.75f
+            if (FlatDist(playerPos, deflected) < MathF.Min(0.45f, targetDist * 0.85f)
+                || MathF.Abs(deflected.Y - playerPos.Y) > 0.75f
                 || (playerPolyRef != 0 && !HasClearGroundLineOfSight(navQuery, navFilter, playerPolyRef, playerPos, deflected)))
             {
                 _avoidOffsetEma *= 0.5f;
@@ -558,7 +596,6 @@ public sealed class OrganicSteering
         {
             var cur = waypoints[i];
             float segLen = Vector3.Distance(prev, cur.Position);
-            distToForced += segLen;
 
             if (segLen > 35f || (!isFlying && (MathF.Abs(cur.Position.Y - prev.Y) > 0.45f || MathF.Abs(cur.Position.Y - playerPos.Y) > 0.75f)))
             {
@@ -583,6 +620,8 @@ public sealed class OrganicSteering
                     prevSegLenXZ = curLenXZ;
                 }
             }
+
+            distToForced += segLen;
 
             if (accum + segLen >= targetArcDist)
             {

@@ -101,6 +101,12 @@ public sealed class DynamicEntityCostField : IDisposable
                 or ObjectKind.CardStand or ObjectKind.Ornament)
                 continue;
 
+            if (obj.OwnerId != 0 && obj.OwnerId == player.EntityId)
+                continue;
+
+            if (kind != ObjectKind.Aetheryte && !obj.IsTargetable)
+                continue;
+
             if (kind == ObjectKind.BattleNpc && obj.IsDead)
                 continue;
 

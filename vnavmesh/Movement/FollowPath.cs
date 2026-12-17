@@ -46,6 +46,8 @@ public class FollowPath : IDisposable
 	private Vector3? _lastPheromonePos;
 
 	private int _millisecondsWithNoSignificantMovement = 0;
+	private Vector3? _stuckAnchorPos;
+	private int _millisecondsNearStuckAnchor = 0;
 
 	private Vector3? _cachedLandingTargetPos;
 	private bool _cachedLandingTargetIsGround;
@@ -181,7 +183,8 @@ public class FollowPath : IDisposable
 					nextPos.Y = 0;
 				var seg = nextPos - a;
 
-				float handoffRadius = MathF.Max(Tolerance, 0.85f);
+				float baseHandoffRadius = MathF.Max(Tolerance, 0.85f);
+				float handoffRadius = baseHandoffRadius;
 				if (!IgnoreDeltaY)
 				{
 					var esdf = _manager.Navmesh?.Esdf;
@@ -190,11 +193,17 @@ public class FollowPath : IDisposable
 					else
 						handoffRadius = MathF.Max(handoffRadius, 1.45f);
 				}
+				else if (_steering.CurrentAvoidOffsetLength > 0.25f)
+				{
+					handoffRadius = MathF.Max(baseHandoffRadius, MathF.Min(3.0f, baseHandoffRadius + _steering.CurrentAvoidOffsetLength + 0.35f));
+				}
 
+				float distToWp = (b - a).Length();
 				if (seg.LengthSquared() is > 0.01f and < 40f * 40f
 					&& MathF.Abs(Waypoints[1].Position.Y - Waypoints[0].Position.Y) < 4.0f
 					&& Vector3.Dot(b - a, seg) > 0f
-					&& (b - a).Length() <= handoffRadius)
+					&& distToWp <= handoffRadius
+					&& (!IgnoreDeltaY || distToWp <= baseHandoffRadius || HasClearGroundLosToNext(player.Position, Waypoints[1].Position)))
 				{
 					Waypoints.RemoveAt(0);
 					continue;
@@ -214,6 +223,9 @@ public class FollowPath : IDisposable
 			_camera.SpeedH = _camera.SpeedV = default;
 			_movement.DesiredPosition = player.Position;
 			_steering.Reset();
+			_millisecondsWithNoSignificantMovement = 0;
+			_stuckAnchorPos = null;
+			_millisecondsNearStuckAnchor = 0;
 			ResetLandingState();
 			UpdateSharedState(false);
 
@@ -238,7 +250,18 @@ public class FollowPath : IDisposable
 					_millisecondsWithNoSignificantMovement = 0;
 				}
 
-				if (_millisecondsWithNoSignificantMovement >= Service.Config.StuckTimeoutMs)
+				if (!_stuckAnchorPos.HasValue || Vector3.Distance(player.Position, _stuckAnchorPos.Value) > 0.35f)
+				{
+					_stuckAnchorPos = player.Position;
+					_millisecondsNearStuckAnchor = 0;
+				}
+				else
+				{
+					_millisecondsNearStuckAnchor += fwk.UpdateDelta.Milliseconds;
+				}
+
+				if (_millisecondsWithNoSignificantMovement >= Service.Config.StuckTimeoutMs
+					|| (!inFlight && _millisecondsNearStuckAnchor >= Math.Max(Service.Config.StuckTimeoutMs, 1200)))
 				{
 					var destination = Waypoints[^1];
 					Service.Telemetry.RecordEvent("follow.stuck", new()
@@ -398,6 +421,31 @@ public class FollowPath : IDisposable
 		_landingLowestY = float.PositiveInfinity;
 		_wasInFlightOnPath = false;
 		_touchedDownForFinalLanding = false;
+	}
+
+	private bool HasClearGroundLosToNext(Vector3 from, Vector3 to)
+	{
+		if (_steeringNavQuery == null)
+			return false;
+
+		_steeringNavQuery.FindNearestPoly(from.SystemToRecast(), new(0.8f, 2.0f, 0.8f), _steeringNavFilter, out long startRef, out _, out _);
+		if (startRef == 0)
+			return false;
+
+		_landingRaycastScratch.Clear();
+		var hit = new DtRaycastHit { path = _landingRaycastScratch };
+		var toRc = to.SystemToRecast();
+		var status = _steeringNavQuery.Raycast(startRef, from.SystemToRecast(), toRc, _steeringNavFilter, 0, ref hit, 0);
+		if (!status.Succeeded() || hit.t < 0.999f)
+			return false;
+
+		if (_landingRaycastScratch.Count > 0 && _steeringNavQuery.GetPolyHeight(_landingRaycastScratch[^1], toRc, out float endY).Succeeded())
+		{
+			if (MathF.Abs(endY - to.Y) > 0.75f)
+				return false;
+		}
+
+		return true;
 	}
 
 	private static float FlatDist(Vector3 a, Vector3 b)
@@ -696,10 +744,15 @@ public class FollowPath : IDisposable
 		}
 		UpdateSharedState(false);
 		_millisecondsWithNoSignificantMovement = 0;
+		_stuckAnchorPos = null;
+		_millisecondsNearStuckAnchor = 0;
 		_movement.UseCustomWalkVector = false;
 		_steering.Reset();
 		_dynamicCostField.Reset();
 		_lastPheromonePos = null;
+		_millisecondsWithNoSignificantMovement = 0;
+		_stuckAnchorPos = null;
+		_millisecondsNearStuckAnchor = 0;
 		ResetLandingState();
 		Waypoints.Clear();
 	}
@@ -746,6 +799,9 @@ public class FollowPath : IDisposable
 		}
 
 		UpdateSharedState(true);
+		_millisecondsWithNoSignificantMovement = 0;
+		_stuckAnchorPos = null;
+		_millisecondsNearStuckAnchor = 0;
 		_steering.Reset();
 		ResetLandingState();
 		Waypoints = waypoints;
@@ -769,6 +825,9 @@ public class FollowPath : IDisposable
 		_dynamicCostField.Reset();
 		_steeringNavQuery = navmesh != null ? new DtNavMeshQuery(navmesh.Mesh) : null;
 		_lastPheromonePos = null;
+		_millisecondsWithNoSignificantMovement = 0;
+		_stuckAnchorPos = null;
+		_millisecondsNearStuckAnchor = 0;
 		ResetLandingState();
 		Waypoints.Clear();
 	}

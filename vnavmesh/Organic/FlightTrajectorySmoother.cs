@@ -9,6 +9,7 @@ public static class FlightTrajectorySmoother
 {
     private const float MinBankRadius = 7.0f;
     private const float MaxPitchAccelPerNode = 0.14f; // ~8 deg per node transition
+    private const float MinApproachEsdfClearance = 1.35f;
 
     public static List<Vector3> Smooth(
         VoxelMap volume,
@@ -59,7 +60,7 @@ public static class FlightTrajectorySmoother
         }
 
         if (goalIsGround && pts.Count >= 2)
-            TryInsertLandingApproach(volume, pts, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            TryInsertLandingApproach(volume, esdf, pts, startAnchor, endAnchor, avoidCenter, avoidRadius);
 
         if (pts.Count < 3)
             return pts;
@@ -69,8 +70,8 @@ public static class FlightTrajectorySmoother
 
         for (int pass = 0; pass < 5; ++pass)
         {
-            ApplyBankedTurnPass(volume, work, startAnchor, endAnchor, avoidCenter, avoidRadius);
-            ApplyPitchFlarePass(volume, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            ApplyBankedTurnPass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            ApplyPitchFlarePass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
             if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
                 ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
@@ -91,7 +92,8 @@ public static class FlightTrajectorySmoother
 
             if (goalIsGround && FlatDist(cur, work[^1]) < 8.0f
                 && cur.Y > MathF.Max(prev.Y, nextCheck.Y) + 0.30f
-                && HasClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius))
+                && HasClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius)
+                && HasSafeApproachClearance(esdf, prevCheck, nextCheck, work[^1], goalIsGround))
             {
                 continue;
             }
@@ -180,7 +182,7 @@ public static class FlightTrajectorySmoother
         return outPts;
     }
 
-    private static void ApplyBankedTurnPass(VoxelMap volume, List<Vector3> pts, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
+    private static void ApplyBankedTurnPass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
     {
         for (int i = 1; i < pts.Count - 1; ++i)
         {
@@ -198,7 +200,7 @@ public static class FlightTrajectorySmoother
                 {
                     var verticalTarget = 0.25f * prev + 0.50f * cur + 0.25f * next;
                     var verticalDesired = Vector3.Lerp(cur, verticalTarget, 0.65f);
-                    TryMovePoint(volume, pts, i, verticalDesired, startAnchor, endAnchor, avoidCenter, avoidRadius);
+                    TryMovePoint(volume, esdf, pts, i, verticalDesired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
                 }
                 continue;
             }
@@ -216,11 +218,11 @@ public static class FlightTrajectorySmoother
             float blend = Math.Clamp(turnAngle / MathF.PI, 0.25f, 0.75f);
             var desired = Vector3.Lerp(cur, bezierTarget, blend);
 
-            TryMovePoint(volume, pts, i, desired, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
     }
 
-    private static void ApplyPitchFlarePass(VoxelMap volume, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
+    private static void ApplyPitchFlarePass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
     {
         var endPos = pts[^1];
         for (int i = 1; i < pts.Count - 1; ++i)
@@ -249,7 +251,7 @@ public static class FlightTrajectorySmoother
             if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ < 22f))
             {
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
-                TryMovePoint(volume, pts, i, desired, startAnchor, endAnchor, avoidCenter, avoidRadius);
+                TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
             }
         }
     }
@@ -296,12 +298,13 @@ public static class FlightTrajectorySmoother
 
             float u = 1f - dist / radius;
             float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
-            TryMovePoint(volume, pts, i, cur + grad * pushMag, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
     }
 
     private static void TryInsertLandingApproach(
         VoxelMap volume,
+        Gpu.EsdfField? esdf,
         List<Vector3> pts,
         Vector3 startAnchor,
         Vector3 endAnchor,
@@ -333,7 +336,9 @@ public static class FlightTrajectorySmoother
             var cand = new Vector3(px, y, pz);
             if (IsEmpty(volume, cand)
                 && HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
-                && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius))
+                && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
+                && HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
+                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true))
             {
                 pts.Insert(pts.Count - 1, cand);
                 return;
@@ -377,7 +382,26 @@ public static class FlightTrajectorySmoother
             : pos;
     }
 
-    private static void TryMovePoint(VoxelMap volume, List<Vector3> pts, int index, Vector3 desired, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
+    private static bool HasSafeApproachClearance(Gpu.EsdfField? esdf, Vector3 a, Vector3 b, Vector3 endPos, bool goalIsGround)
+    {
+        if (esdf == null || !esdf.Has3D)
+            return true;
+
+        float segLen = Vector3.Distance(a, b);
+        int steps = Math.Clamp((int)MathF.Ceiling(segLen / 1.5f), 2, 8);
+        for (int s = 0; s <= steps; ++s)
+        {
+            float t = s / (float)steps;
+            var p = Vector3.Lerp(a, b, t);
+            if (goalIsGround && FlatDist(p, endPos) <= 2.5f)
+                continue;
+            if (esdf.Sample3DDistance(p, out float d) && d < MinApproachEsdfClearance)
+                return false;
+        }
+        return true;
+    }
+
+    private static void TryMovePoint(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, int index, Vector3 desired, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
     {
         var orig = pts[index];
         var prev = index - 1 == 0 ? startAnchor : pts[index - 1];
@@ -394,7 +418,7 @@ public static class FlightTrajectorySmoother
                     var leaf = volume.FindLeafVoxel(cand);
                     if (leaf.voxel != VoxelMap.InvalidVoxel && !leaf.empty)
                     {
-                        float raisedY = volume.VoxelBounds(leaf.voxel, 0f).max.Y + 0.15f;
+                        float raisedY = volume.VoxelBounds(leaf.voxel, 0f).max.Y + 1.25f;
                         if (raisedY < orig.Y - 0.05f)
                         {
                             var snapped = new Vector3(cand.X, raisedY, cand.Z);
@@ -418,6 +442,17 @@ public static class FlightTrajectorySmoother
                     continue;
                 }
             }
+
+            if (cand.Y < orig.Y - 0.05f && esdf != null && esdf.Has3D)
+            {
+                var endPos = pts[^1];
+                if (!HasSafeApproachClearance(esdf, prev, cand, endPos, goalIsGround)
+                    || !HasSafeApproachClearance(esdf, cand, next, endPos, goalIsGround))
+                {
+                    continue;
+                }
+            }
+
             if (HasClearLine(volume, prev, cand, avoidCenter, avoidRadius)
                 && HasClearLine(volume, cand, next, avoidCenter, avoidRadius))
             {
