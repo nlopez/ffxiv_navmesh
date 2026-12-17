@@ -656,6 +656,19 @@ public class FollowPath : IDisposable
 				return false;
 		}
 
+		if (FlatDist(playerPos, floorPt) > 0.35f)
+		{
+			_steeringNavQuery.FindNearestPoly(playerPos.SystemToRecast(), new(0.6f, 5.0f, 0.6f), filter, out var underRef, out var underRc, out var underOver);
+			if (underRef != 0 && underOver && MathF.Abs(underRc.Y - floorPt.Y) <= 1.5f)
+			{
+				_landingRaycastScratch.Clear();
+				var underHit = new DtRaycastHit { path = _landingRaycastScratch };
+				var underStatus = _steeringNavQuery.Raycast(underRef, underRc, floorPt.SystemToRecast(), filter, 0, ref underHit, 0);
+				if (!underStatus.Succeeded() || underHit.t < 0.999f)
+					return false;
+			}
+		}
+
 		var fwk = Framework.Instance();
 		if (fwk != null && fwk->BGCollisionModule != null)
 		{
@@ -678,6 +691,20 @@ public class FollowPath : IDisposable
 				if (BGCollisionModule.RaycastMaterialFilter(diveOrigin, diveDelta / diveDist, out var diveHit, testDist))
 				{
 					if (diveHit.Distance < testDist)
+						return false;
+				}
+			}
+
+			var lowOrigin = new Vector3(playerPos.X, MathF.Max(floorPt.Y + 0.35f, playerPos.Y - 0.15f), playerPos.Z);
+			var lowAim = new Vector3(floorPt.X, floorPt.Y + 0.35f, floorPt.Z);
+			var lowDelta = lowAim - lowOrigin;
+			float lowDist = lowDelta.Length();
+			float lowTestDist = lowDist - 0.35f;
+			if (lowTestDist > 0.15f)
+			{
+				if (BGCollisionModule.RaycastMaterialFilter(lowOrigin, lowDelta / lowDist, out var lowHit, lowTestDist))
+				{
+					if (lowHit.Distance < lowTestDist)
 						return false;
 				}
 			}
