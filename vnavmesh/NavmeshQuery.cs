@@ -233,6 +233,22 @@ public class NavmeshQuery
 			res.Add(new(targetPos));
 		}
 
+		Service.Telemetry.RecordPathQuery(
+			"query.mesh",
+			from,
+			to,
+			targetPos,
+			targetDispersed,
+			flying: false,
+			range,
+			avoidCenter,
+			avoidRadius,
+			timer.Value().TotalMilliseconds,
+			reachedGoal: _lastPath.Count > 0,
+			usedFallback: false,
+			rawPoints: null,
+			finalPoints: res.Select(w => w.Position).ToList());
+
 		return new(res, targetDispersed);
 	}
 
@@ -288,25 +304,48 @@ public class NavmeshQuery
 
 		var timer = Timer.Create();
 		var voxelPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
+		bool usedFallback = false;
 		if (flightProfile != null && !VolumeQuery.ReachedGoal)
 		{
 			Service.Log.Debug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
 			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
 			if (fallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || voxelPath.Count == 0))
+			{
 				voxelPath = fallbackPath;
+				usedFallback = true;
+			}
 		}
+		bool reachedGoal = VolumeQuery.ReachedGoal;
 		if (voxelPath.Count == 0)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
+			Service.Telemetry.RecordPathQuery("query.volume", from, to, targetPos, targetDispersed, flying: true, range, avoidCenter, avoidRadius, timer.Value().TotalMilliseconds, reachedGoal: false, usedFallback, rawPoints: null, finalPoints: []);
 			return new([], false);
 		}
 		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
 
-		var pts = voxelPath.Select(r => r.p).ToList();
-		pts.Add(targetPos);
+		var rawPts = voxelPath.Select(r => r.p).ToList();
+		rawPts.Add(targetPos);
 
-		if (cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing)
-			pts = Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, pts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel);
+		var pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
+			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel)
+			: rawPts;
+
+		Service.Telemetry.RecordPathQuery(
+			"query.volume",
+			from,
+			to,
+			targetPos,
+			targetDispersed,
+			flying: true,
+			range,
+			avoidCenter,
+			avoidRadius,
+			timer.Value().TotalMilliseconds,
+			reachedGoal,
+			usedFallback,
+			rawPts,
+			pts);
 
 		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
 	}
@@ -382,6 +421,33 @@ public class NavmeshQuery
 				output.Add(relaxed[k]);
 			output.Add(wp);
 			curFrom = wp.Position;
+		}
+
+		if (output.Count > 0)
+		{
+			bool changed = output.Count != rawWaypoints.Count;
+			if (!changed)
+			{
+				for (int i = 0; i < output.Count; ++i)
+				{
+					if (Vector3.DistanceSquared(output[i].Position, rawWaypoints[i].Position) > 1e-4f)
+					{
+						changed = true;
+						break;
+					}
+				}
+			}
+			if (changed)
+			{
+				Service.Telemetry.RecordEvent("query.relax_raw", new()
+				{
+					["startPos"] = Debug.PathTelemetryRecorder.V3(startPos),
+					["inCount"] = rawWaypoints.Count,
+					["outCount"] = output.Count,
+					["first"] = Debug.PathTelemetryRecorder.V3(output[0].Position),
+					["last"] = Debug.PathTelemetryRecorder.V3(output[^1].Position),
+				});
+			}
 		}
 
 		return output.Count > 0 ? output : rawWaypoints;

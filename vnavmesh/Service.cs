@@ -31,4 +31,5 @@ public class Service
     public static T? LuminaRow<T>(uint row) where T : struct, Lumina.Excel.IExcelRow<T> => LuminaSheet<T>()?.GetRowOrDefault(row);
 
     public static Config Config = new();
+    public static Debug.PathTelemetryRecorder Telemetry { get; } = new();
 }

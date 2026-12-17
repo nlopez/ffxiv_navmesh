@@ -23,6 +23,7 @@ public sealed class NavmeshManager : IDisposable
 	public bool UseStringPulling = true;
 
 	public string CurrentKey { get; private set; } = ""; // unique string representing currently loaded navmesh
+	public string CurrentCachePath { get; private set; } = "";
 	public Navmesh? Navmesh { get; private set; }
 	public NavmeshQuery? Query { get; private set; }
 	public event Action<Navmesh?, NavmeshQuery?>? OnNavmeshChanged;
@@ -365,6 +366,7 @@ public sealed class NavmeshManager : IDisposable
 
 		var cts = _currentCTS;
 		_currentCTS = null;
+		CurrentCachePath = "";
 		cts.Cancel();
 		Log("Queueing state clear");
 		ExecuteWhenIdle(() =>
@@ -419,6 +421,16 @@ public sealed class NavmeshManager : IDisposable
 			Log);
 
 		customization.CustomizeMesh(mesh, layers);
+		CurrentCachePath = Path.Combine(activeCacheDir.FullName, cacheFileName);
+		Service.Telemetry.RecordEvent("zone.loaded", new()
+		{
+			["territoryId"] = scene.TerritoryID,
+			["currentKey"] = CurrentKey,
+			["cachePath"] = CurrentCachePath,
+			["hasVolume"] = mesh.Volume != null,
+			["hasEsdf2D"] = mesh.Esdf?.Has2D ?? false,
+			["hasEsdf3D"] = mesh.Esdf?.Has3D ?? false,
+		});
 		_loadTaskProgress = 1.0f;
 		return mesh;
 	}

@@ -36,6 +36,7 @@ public sealed class Plugin : IDalamudPlugin
         dalamud.Create<Service>();
         Service.Config.Load(dalamud.ConfigFile);
         Service.Config.Modified += () => Service.Config.Save(dalamud.ConfigFile);
+        Service.Telemetry.Initialize(Path.Combine(dalamud.ConfigDirectory.FullName, "dumps"));
 
         _navmeshManager = new(new($"{dalamud.ConfigDirectory.FullName}/meshcache"));
         _followPath = new(dalamud, _navmeshManager);
@@ -73,6 +74,7 @@ public sealed class Plugin : IDalamudPlugin
             /vnav aligncamera false|no|disable → disable aligning camera to movement direction
             /vnav dtr → toggle dtr status
             /vnav collider → toggle collision debug visualization
+            /vnav dump [note] → save recent pathing telemetry snapshot
             """,
 
             ShowInHelp = true,
@@ -200,6 +202,19 @@ public sealed class Plugin : IDalamudPlugin
             case "collider":
                 Service.Config.ForceShowGameCollision ^= true;
                 Service.Config.NotifyModified();
+                break;
+            case "dump":
+                var note = args.Length > 1 ? string.Join(' ', args, 1, args.Length - 1) : "";
+                var dumpPath = Service.Telemetry.SaveDump(_navmeshManager, _followPath, note, "manual");
+                if (dumpPath != null)
+                {
+                    Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] Saved telemetry dump: {dumpPath}");
+                    Service.Log.Info($"Saved telemetry dump: {dumpPath}");
+                }
+                else
+                {
+                    Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] Failed to save telemetry dump.");
+                }
                 break;
         }
     }

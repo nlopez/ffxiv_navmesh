@@ -6,6 +6,7 @@ using DotRecast.Detour;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
+using Navmesh.Debug;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
@@ -26,6 +27,8 @@ public class FollowPath : IDisposable
 	public List<Waypoint> Waypoints = [];
 	public Gpu.DynamicEntityCostField DynamicCostField => _dynamicCostField;
 	public Vector3 LastSteeringTarget => _steering.LastSteeringTarget;
+	public Vector3 DesiredPosition => _movement.DesiredPosition;
+	public bool UseCustomWalkVector => _movement.UseCustomWalkVector;
 
 	private IDalamudPluginInterface _dalamud;
 	private NavmeshManager _manager;
@@ -51,6 +54,11 @@ public class FollowPath : IDisposable
 	private float _landingLowestY = float.PositiveInfinity;
 	private bool _wasInFlightOnPath;
 	private bool _touchedDownForFinalLanding;
+
+	private float _telemetrySampleAccum;
+	private float _telemetryPostPathSec;
+	private byte _lastTelemetryLandingFlags;
+	private bool _wasLandingTimedOut;
 
 	public event Action<Vector3, bool, float>? OnStuck;
 
@@ -111,6 +119,18 @@ public class FollowPath : IDisposable
 			_landingStallSec = 0f;
 		}
 		bool landingTimedOut = _landingStallSec >= 1.5f;
+		if (landingTimedOut && !_wasLandingTimedOut)
+		{
+			_wasLandingTimedOut = true;
+			Service.Telemetry.RecordEvent("follow.landing_timeout", new()
+			{
+				["pos"] = PathTelemetryRecorder.V3(player.Position),
+				["finalPos"] = Waypoints.Count > 0 ? PathTelemetryRecorder.V3(Waypoints[^1].Position) : null,
+				["floorPos"] = PathTelemetryRecorder.V3(landingFloorPos),
+				["stallSec"] = PathTelemetryRecorder.R3(_landingStallSec),
+			});
+			Service.Telemetry.TryAutoDump(_manager, this, "landing_timeout");
+		}
 
 		while (Waypoints.Count > 0)
 		{
@@ -187,6 +207,7 @@ public class FollowPath : IDisposable
 
 		if (Waypoints.Count == 0)
 		{
+			float speed3D = posPreviousFrame.HasValue ? Vector3.Distance(player.Position, posPreviousFrame.Value) / dt : 0f;
 			posPreviousFrame = player.Position;
 			_movement.Enabled = _camera.Enabled = false;
 			_movement.UseCustomWalkVector = false;
@@ -195,6 +216,12 @@ public class FollowPath : IDisposable
 			_steering.Reset();
 			ResetLandingState();
 			UpdateSharedState(false);
+
+			if (_telemetryPostPathSec > 0f)
+			{
+				_telemetryPostPathSec = MathF.Max(0f, _telemetryPostPathSec - dt);
+				RecordMotionSampleIfDue(dt, player.Position, player.Rotation, inFlight, isDiving, needsLanding: false, landingFlags: 0, speed3D);
+			}
 		}
 		else
 		{
@@ -214,13 +241,24 @@ public class FollowPath : IDisposable
 				if (_millisecondsWithNoSignificantMovement >= Service.Config.StuckTimeoutMs)
 				{
 					var destination = Waypoints[^1];
+					Service.Telemetry.RecordEvent("follow.stuck", new()
+					{
+						["pos"] = PathTelemetryRecorder.V3(player.Position),
+						["dest"] = PathTelemetryRecorder.V3(destination.Position),
+						["ignoreDeltaY"] = IgnoreDeltaY,
+						["inFlight"] = inFlight,
+						["remainingWaypoints"] = Waypoints.Count,
+					});
+					Service.Telemetry.TryAutoDump(_manager, this, "stuck");
 					Stop();
 					OnStuck?.Invoke(destination.Position, !IgnoreDeltaY, DestinationTolerance);
 					return;
 				}
 			}
 
+			float speed3D = posPreviousFrame.HasValue ? Vector3.Distance(player.Position, posPreviousFrame.Value) / dt : 0f;
 			posPreviousFrame = player.Position;
+			_telemetryPostPathSec = 5.0f;
 
 			if (Service.Config.CancelMoveOnUserInput && _movement.UserInput)
 			{
@@ -282,12 +320,22 @@ public class FollowPath : IDisposable
 					_movement.UseCustomWalkVector = false;
 				}
 
-				ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+				byte landingFlags = ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+				if (landingTimedOut)
+					landingFlags |= PathTelemetryRecorder.LandingFlagBits.LandingTimedOut;
+				if (_touchedDownForFinalLanding)
+					landingFlags |= PathTelemetryRecorder.LandingFlagBits.TouchedDownLock;
 
 				if (!isAerial && steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving, ConditionFlag.Mounted))
 					ExecuteJump();
 
-				if (!_touchedDownForFinalLanding && ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !inFlight && !isDiving && !IgnoreDeltaY) //Only do this bit if on a flying path
+				bool shouldTakeOff = !_touchedDownForFinalLanding && ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !inFlight && !isDiving && !IgnoreDeltaY;
+				if (shouldTakeOff)
+					landingFlags |= PathTelemetryRecorder.LandingFlagBits.ShouldTakeOff;
+
+				RecordLandingTransitionAndSample(dt, player.Position, player.Rotation, inFlight, isDiving, needsLanding, landingFlags, speed3D);
+
+				if (shouldTakeOff) //Only do this bit if on a flying path
 				{
 					// walk->fly transition (TODO: reconsider?)
 					if (Service.Condition[ConditionFlag.Mounted])
@@ -309,9 +357,19 @@ public class FollowPath : IDisposable
 			{
 				_movement.UseCustomWalkVector = false;
 				_movement.DesiredPosition = Waypoints[0].Position;
-				ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+				byte landingFlags = ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+				if (landingTimedOut)
+					landingFlags |= PathTelemetryRecorder.LandingFlagBits.LandingTimedOut;
+				if (_touchedDownForFinalLanding)
+					landingFlags |= PathTelemetryRecorder.LandingFlagBits.TouchedDownLock;
 
-				if (!_touchedDownForFinalLanding && ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !inFlight && !isDiving && !IgnoreDeltaY) //Only do this bit if on a flying path
+				bool shouldTakeOff = !_touchedDownForFinalLanding && ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !inFlight && !isDiving && !IgnoreDeltaY;
+				if (shouldTakeOff)
+					landingFlags |= PathTelemetryRecorder.LandingFlagBits.ShouldTakeOff;
+
+				RecordLandingTransitionAndSample(dt, player.Position, player.Rotation, inFlight, isDiving, needsLanding, landingFlags, speed3D);
+
+				if (shouldTakeOff) //Only do this bit if on a flying path
 				{
 					// walk->fly transition (TODO: reconsider?)
 					if (Service.Condition[ConditionFlag.Mounted])
@@ -467,22 +525,25 @@ public class FollowPath : IDisposable
 		return true;
 	}
 
-	private void ApplyTouchdownDescent(Vector3 playerPos, bool needsLanding, bool inFlight, bool isDiving, bool landingTimedOut, Vector3? landingFloorPos)
+	private byte ApplyTouchdownDescent(Vector3 playerPos, bool needsLanding, bool inFlight, bool isDiving, bool landingTimedOut, Vector3? landingFloorPos)
 	{
 		if (Waypoints.Count == 0 || !needsLanding || !inFlight || isDiving || landingTimedOut)
-			return;
+			return 0;
 
 		var finalPos = Waypoints[^1].Position;
 		float horizDist = FlatDist(playerPos, finalPos);
 
 		if (Waypoints.Count == 1 && horizDist <= 1.5f)
 		{
-			var touchXZ = _landingStallSec >= 0.45f && landingFloorPos.HasValue && FlatDist(finalPos, landingFloorPos.Value) > 0.1f
-				? landingFloorPos.Value
-				: finalPos;
+			bool stallNudge = _landingStallSec >= 0.45f && landingFloorPos.HasValue && FlatDist(finalPos, landingFloorPos.Value) > 0.1f;
+			var touchXZ = stallNudge ? landingFloorPos!.Value : finalPos;
 			float targetY = MathF.Min(finalPos.Y - 1.0f, playerPos.Y - 1.5f);
 			_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
 			_movement.UseCustomWalkVector = false;
+			byte flags = PathTelemetryRecorder.LandingFlagBits.CloseTouchdown;
+			if (stallNudge)
+				flags |= PathTelemetryRecorder.LandingFlagBits.StallNudge;
+			return flags;
 		}
 		else if (horizDist <= 6.0f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, out var earlyFloorPt))
 		{
@@ -493,7 +554,77 @@ public class FollowPath : IDisposable
 			float targetY = MathF.Min(earlyFloorPt.Y - 1.5f, playerPos.Y - diveDrop);
 			_movement.DesiredPosition = new Vector3(finalPos.X, targetY, finalPos.Z);
 			_movement.UseCustomWalkVector = false;
+			return PathTelemetryRecorder.LandingFlagBits.EarlyTouchdown;
 		}
+
+		return 0;
+	}
+
+	private void RecordLandingTransitionAndSample(float dt, Vector3 playerPos, float playerRot, bool inFlight, bool isDiving, bool needsLanding, byte landingFlags, float speed3D)
+	{
+		if (landingFlags != _lastTelemetryLandingFlags)
+		{
+			_lastTelemetryLandingFlags = landingFlags;
+			Service.Telemetry.RecordEvent("follow.landing_state", new()
+			{
+				["pos"] = PathTelemetryRecorder.V3(playerPos),
+				["finalPos"] = Waypoints.Count > 0 ? PathTelemetryRecorder.V3(Waypoints[^1].Position) : null,
+				["landingFlags"] = landingFlags,
+				["stallSec"] = PathTelemetryRecorder.R3(_landingStallSec),
+				["inFlight"] = inFlight,
+			});
+		}
+
+		RecordMotionSampleIfDue(dt, playerPos, playerRot, inFlight, isDiving, needsLanding, landingFlags, speed3D);
+	}
+
+	private void RecordMotionSampleIfDue(float dt, Vector3 playerPos, float playerRot, bool inFlight, bool isDiving, bool needsLanding, byte landingFlags, float speed3D)
+	{
+		_telemetrySampleAccum += dt;
+		if (_telemetrySampleAccum < 0.066f)
+			return;
+		_telemetrySampleAccum = 0f;
+
+		byte stateFlags = 0;
+		if (Service.Condition[ConditionFlag.Mounted]) stateFlags |= PathTelemetryRecorder.StateFlagBits.Mounted;
+		if (inFlight) stateFlags |= PathTelemetryRecorder.StateFlagBits.InFlight;
+		if (isDiving) stateFlags |= PathTelemetryRecorder.StateFlagBits.Diving;
+		if (Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61)) stateFlags |= PathTelemetryRecorder.StateFlagBits.Jumping;
+		if (IgnoreDeltaY) stateFlags |= PathTelemetryRecorder.StateFlagBits.IgnoreDeltaY;
+		if (MovementAllowed) stateFlags |= PathTelemetryRecorder.StateFlagBits.MovementAllowed;
+		if (_movement.UseCustomWalkVector) stateFlags |= PathTelemetryRecorder.StateFlagBits.UseCustomWalkVector;
+		if (needsLanding) stateFlags |= PathTelemetryRecorder.StateFlagBits.NeedsLanding;
+
+		float floorY = _manager.Query?.FindNearestPointOnMesh(playerPos, 1.0f, 6.0f, true)?.Y ?? float.NaN;
+		float esdfDist = float.NaN;
+		var esdf = _manager.Navmesh?.Esdf;
+		if (esdf != null)
+		{
+			if ((inFlight || isDiving) && esdf.Has3D && esdf.Sample3DDistance(playerPos, out float d3))
+				esdfDist = d3;
+			else if (esdf.Has2D && esdf.Sample2D(playerPos, out float d2, out _))
+				esdfDist = d2;
+		}
+
+		int wpCount = Waypoints.Count;
+		Service.Telemetry.RecordMotionSample(new PathTelemetryRecorder.MotionSample
+		{
+			TimestampUtcTicks = DateTime.UtcNow.Ticks,
+			PlayerPos = playerPos,
+			PlayerRot = playerRot,
+			DesiredPos = _movement.DesiredPosition,
+			Waypoint0 = wpCount > 0 ? Waypoints[0].Position : default,
+			WaypointLast = wpCount > 0 ? Waypoints[^1].Position : default,
+			WaypointCount = wpCount,
+			StateFlags = stateFlags,
+			LandingFlags = landingFlags,
+			Speed3D = speed3D,
+			FloorY = floorY,
+			EsdfDist = esdfDist,
+			Tolerance = Tolerance,
+			DestinationTolerance = DestinationTolerance,
+			LandingStallSec = _landingStallSec,
+		});
 	}
 
 	private static bool ShouldTakeOff(Vector3 playerPos, Vector3 desiredPos, List<Waypoint> waypoints)
@@ -552,6 +683,17 @@ public class FollowPath : IDisposable
 
 	public void Stop()
 	{
+		if (Waypoints.Count > 0)
+		{
+			Service.Telemetry.RecordEvent("follow.stop", new()
+			{
+				["remainingWaypoints"] = Waypoints.Count,
+				["ignoreDeltaY"] = IgnoreDeltaY,
+				["pos"] = PathTelemetryRecorder.V3(Service.ObjectTable.LocalPlayer?.Position),
+				["inFlight"] = Service.Condition[ConditionFlag.InFlight],
+			});
+			_telemetryPostPathSec = 5.0f;
+		}
 		UpdateSharedState(false);
 		_millisecondsWithNoSignificantMovement = 0;
 		_movement.UseCustomWalkVector = false;
@@ -577,10 +719,14 @@ public class FollowPath : IDisposable
 
 	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, bool alreadyOrganic = false)
 	{
+		bool restoredFromCache = false;
+		bool relaxedRaw = false;
+
 		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored))
 		{
 			waypoints = restored;
 			alreadyOrganic = true;
+			restoredFromCache = true;
 		}
 
 		if (!alreadyOrganic && ignoreDeltaY && waypoints.Count > 0 && _manager.Query != null
@@ -590,7 +736,12 @@ public class FollowPath : IDisposable
 			if (cfg.EnableOrganicMovement && cfg.EnableRawPathRelaxation)
 			{
 				var startPos = Service.ObjectTable.LocalPlayer?.Position ?? waypoints[0].Position;
-				waypoints = _manager.Query.RelaxRawWaypoints(startPos, waypoints, cfg);
+				var relaxed = _manager.Query.RelaxRawWaypoints(startPos, waypoints, cfg);
+				if (!ReferenceEquals(relaxed, waypoints))
+				{
+					waypoints = relaxed;
+					relaxedRaw = true;
+				}
 			}
 		}
 
@@ -600,6 +751,14 @@ public class FollowPath : IDisposable
 		Waypoints = waypoints;
 		IgnoreDeltaY = ignoreDeltaY;
 		DestinationTolerance = destTolerance;
+
+		Vector3? landingFloorPos = null;
+		bool finalIsGround = Waypoints.Count > 0 && EvaluateFinalLandingTarget(Waypoints[^1].Position, out landingFloorPos);
+		Service.Telemetry.RecordFollowMove(ignoreDeltaY, destTolerance, alreadyOrganic, restoredFromCache, relaxedRaw, finalIsGround, landingFloorPos, Waypoints);
+		_telemetrySampleAccum = 0.066f;
+		_telemetryPostPathSec = 5.0f;
+		_lastTelemetryLandingFlags = 0;
+		_wasLandingTimedOut = false;
 	}
 
 	private void OnNavmeshChanged(Navmesh? navmesh, NavmeshQuery? query)

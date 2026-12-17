@@ -3,6 +3,7 @@ using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility.Raii;
 using Newtonsoft.Json.Linq;
 using System;
+using System.Diagnostics;
 using System.IO;
 
 namespace Navmesh;
@@ -78,6 +79,7 @@ public class Config
     public Organic.OrganicHeatmapMode HeatmapMode = Organic.OrganicHeatmapMode.Off;
     public bool EnableRawPathRelaxation = true;
     public bool EnableLedgeDropLinks = true;
+    public bool AutoDumpTelemetryOnAnomaly = true;
 
     [NonSerialized, Newtonsoft.Json.JsonIgnore] public NavmeshManager? ActiveManager;
     [NonSerialized, Newtonsoft.Json.JsonIgnore] public Movement.FollowPath? ActiveFollowPath;
@@ -408,6 +410,43 @@ public class Config
                     ImGui.TreePop();
                 }
             }
+        }
+
+        if (ImGui.CollapsingHeader("Telemetry & Diagnostics"))
+        {
+            if (ImGui.Checkbox("Auto-dump telemetry on stuck / landing timeout", ref AutoDumpTelemetryOnAnomaly))
+                NotifyModified();
+
+            using (ImRaii.Disabled(ActiveManager == null || ActiveFollowPath == null))
+            {
+                if (ImGui.Button("Dump Telemetry Snapshot") && ActiveManager != null && ActiveFollowPath != null)
+                {
+                    var dumpPath = Service.Telemetry.SaveDump(ActiveManager, ActiveFollowPath, "ui", "manual");
+                    if (dumpPath != null)
+                        Service.ChatGui.Print($"[{Service.PluginInterface.Manifest.Name}] Saved telemetry dump: {dumpPath}");
+                }
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Open Dumps Folder"))
+            {
+                try
+                {
+                    var dir = Service.Telemetry.DumpDirectory;
+                    if (!string.IsNullOrWhiteSpace(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                        Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Service.Log.Error(ex, "[Telemetry] Failed to open dumps folder");
+                }
+            }
+
+            var lastDump = Service.Telemetry.LastDumpPath;
+            ImGui.TextUnformatted(string.IsNullOrEmpty(lastDump) ? "Last dump: None yet" : $"Last dump: {Path.GetFileName(lastDump)}");
         }
     }
 
