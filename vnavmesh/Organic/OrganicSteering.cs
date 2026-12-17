@@ -21,7 +21,6 @@ public readonly record struct SteeringOutput(
 public sealed class OrganicSteering
 {
     private const float DegToRad = MathF.PI / 180f;
-    private const float RadToDeg = 180f / MathF.PI;
     private const float MaxYawRate = 8.5f;
     private const float MaxYawAccel = 32.0f;
     private const float ChordPeriod = 0.11f;
@@ -35,8 +34,8 @@ public sealed class OrganicSteering
     private bool _hasYaw;
     private float _smoothedYaw;
     private float _yawRate;
-    private bool _inSaccade;
-    private float _saccadePeakErr;
+    private bool _hasCamDesiredAz;
+    private float _lastCamDesiredAz;
     private float _chordTimer;
     private Vector2 _avoidOffsetEma;
     private float _avoidSideBias;
@@ -53,8 +52,8 @@ public sealed class OrganicSteering
         _hasYaw = false;
         _smoothedYaw = 0f;
         _yawRate = 0f;
-        _inSaccade = false;
-        _saccadePeakErr = 0f;
+        _hasCamDesiredAz = false;
+        _lastCamDesiredAz = 0f;
         _chordTimer = 0f;
         _avoidOffsetEma = Vector2.Zero;
         _avoidSideBias = 0f;
@@ -265,62 +264,45 @@ public sealed class OrganicSteering
             _chordTimer = 0f;
         }
 
-        // Saccadic camera lead with minimum-jerk bell-shaped angular velocity profile
-        float camLeadDist = lookahead + _speedEma * (cfg.SaccadicCameraLeadMs * 0.001f);
-        var (camLookTarget, _) = SamplePathTarget(playerPos, waypoints, camLeadDist, isFlying, applyChordSafety: false, maxChordSagitta);
-        float camDesiredAz = NormalizeAngle(MathF.Atan2(camLookTarget.X - playerPos.X, camLookTarget.Z - playerPos.Z) + MathF.PI);
+        // Smooth multi-point camera lookahead along the continuous path
+        float leadSec = Math.Clamp(cfg.SaccadicCameraLeadMs * 0.001f, 0f, 0.8f);
+        float camLeadDist = isFlying
+            ? Math.Clamp(lookahead + _speedEma * MathF.Max(0.35f, leadSec + 0.15f), 8.0f, 24.0f)
+            : Math.Clamp(lookahead + _speedEma * MathF.Max(0.35f, leadSec + 0.20f), 4.5f, 14.0f);
+        var camLookTarget = SampleCameraLookTarget(playerPos, waypoints, camLeadDist);
 
-        float camSpeedH;
-        if (cameraDirHRad.HasValue && cfg.SaccadicCameraLeadMs > 0f)
+        float camHorizDist = FlatDist(playerPos, camLookTarget);
+        bool nearFinal = waypoints.Count == 1 && FlatDist(playerPos, waypoints[0].Position) < 1.5f;
+        float camDesiredAz;
+        if (camHorizDist >= 1.25f && !nearFinal)
         {
-            float err = MathF.Abs(NormalizeAngle(camDesiredAz - cameraDirHRad.Value));
-            const float triggerRad = 10f * DegToRad;
-            const float stopRad = 1.2f * DegToRad;
-
-            if (!_inSaccade && err > triggerRad)
-            {
-                _inSaccade = true;
-                _saccadePeakErr = err;
-            }
-            else if (_inSaccade && err < stopRad)
-            {
-                _inSaccade = false;
-                _saccadePeakErr = 0f;
-            }
-
-            if (_inSaccade)
-            {
-                if (err > _saccadePeakErr)
-                    _saccadePeakErr = err;
-
-                // Progress u in [0, 1] through saccade -> minimum-jerk bell 4*u*(1-u) + soft proportional landing tail
-                float u = _saccadePeakErr > stopRad
-                    ? Math.Clamp(1f - (err - stopRad) / MathF.Max(0.05f, _saccadePeakErr - stopRad), 0f, 1f)
-                    : 1f;
-                float bell = 0.30f + 0.70f * MathF.Sin(Math.Clamp(u, 0.05f, 0.95f) * MathF.PI);
-                float peakDegPerSec = Math.Clamp(110f + _saccadePeakErr * RadToDeg * 3.8f, 110f, 320f);
-                float tailClampDegPerSec = MathF.Max(18f, err * RadToDeg * 8.5f);
-                camSpeedH = MathF.Min(peakDegPerSec * bell, tailClampDegPerSec) * DegToRad;
-            }
-            else
-            {
-                camSpeedH = 0f;
-            }
+            camDesiredAz = NormalizeAngle(MathF.Atan2(camLookTarget.X - playerPos.X, camLookTarget.Z - playerPos.Z) + MathF.PI);
+            _lastCamDesiredAz = camDesiredAz;
+            _hasCamDesiredAz = true;
+        }
+        else if (_hasCamDesiredAz)
+        {
+            camDesiredAz = _lastCamDesiredAz;
         }
         else
         {
-            camSpeedH = 360f * DegToRad;
+            camDesiredAz = cameraDirHRad ?? NormalizeAngle(playerRotationRad + MathF.PI);
         }
+
+        float camSpeedH = (isFlying ? 160f : 145f) * DegToRad;
+        float camSpeedV = (isFlying ? 90f : 75f) * DegToRad;
 
         float camDesiredAlt = defaultCameraAltRad;
         if (isFlying)
         {
             var d = camLookTarget - playerPos;
             float horiz = MathF.Sqrt(d.X * d.X + d.Z * d.Z);
-            if (horiz > 0.5f)
+            float pitchWeight = Math.Clamp((horiz - 1.5f) / 3.5f, 0f, 1f);
+            if (pitchWeight > 0f)
             {
                 float pitch = MathF.Atan2(d.Y, horiz);
-                camDesiredAlt = Math.Clamp(pitch - 10f * DegToRad, -40f * DegToRad, 35f * DegToRad);
+                float flightAlt = Math.Clamp(pitch - 10f * DegToRad, -40f * DegToRad, 35f * DegToRad);
+                camDesiredAlt = defaultCameraAltRad + (flightAlt - defaultCameraAltRad) * pitchWeight;
             }
         }
 
@@ -335,7 +317,7 @@ public sealed class OrganicSteering
             camDesiredAz,
             camDesiredAlt,
             camSpeedH,
-            180f * DegToRad,
+            camSpeedV,
             lookahead,
             shouldJump);
     }
@@ -730,6 +712,84 @@ public sealed class OrganicSteering
         }
 
         return (chosen, distToForced);
+    }
+
+    /// <summary>
+    /// Samples a continuous multi-point weighted look target ahead along the path for smooth camera tracking.
+    /// </summary>
+    public static Vector3 SampleCameraLookTarget(Vector3 playerPos, IReadOnlyList<Waypoint> waypoints, float camLeadDist)
+    {
+        if (waypoints.Count == 0)
+            return playerPos;
+
+        float lead = MathF.Max(0.25f, camLeadDist);
+        ReadOnlySpan<float> sampleFracs = [0.25f, 0.50f, 0.75f, 1.00f];
+        ReadOnlySpan<float> sampleWeights = [0.30f, 0.30f, 0.25f, 0.15f];
+
+        int sampleIdx = 0;
+        float accum = 0f;
+        var prev = playerPos;
+        var lastValid = waypoints[0].Position;
+        Vector3 weightedSum = Vector3.Zero;
+        float weightAccum = 0f;
+        Vector3 nearSample = lastValid;
+        bool hasNearSample = false;
+
+        for (int i = 0; i < waypoints.Count && sampleIdx < sampleFracs.Length; ++i)
+        {
+            var wp = waypoints[i];
+            float segLen = Vector3.Distance(prev, wp.Position);
+            if (i > 0 && (segLen > 50f || wp.Type != Navmesh.AreaId.Default))
+                break;
+
+            if (segLen > 1e-4f)
+            {
+                while (sampleIdx < sampleFracs.Length)
+                {
+                    float targetDist = lead * sampleFracs[sampleIdx];
+                    if (accum + segLen < targetDist)
+                        break;
+
+                    float t = Math.Clamp((targetDist - accum) / segLen, 0f, 1f);
+                    var pt = Vector3.Lerp(prev, wp.Position, t);
+                    if (sampleIdx == 0)
+                    {
+                        nearSample = pt;
+                        hasNearSample = true;
+                    }
+                    float w = sampleWeights[sampleIdx];
+                    weightedSum += pt * w;
+                    weightAccum += w;
+                    sampleIdx++;
+                }
+                accum += segLen;
+            }
+
+            prev = wp.Position;
+            lastValid = wp.Position;
+
+            if (wp.Type != Navmesh.AreaId.Default)
+                break;
+        }
+
+        while (sampleIdx < sampleFracs.Length)
+        {
+            if (sampleIdx == 0)
+            {
+                nearSample = lastValid;
+                hasNearSample = true;
+            }
+            float w = sampleWeights[sampleIdx];
+            weightedSum += lastValid * w;
+            weightAccum += w;
+            sampleIdx++;
+        }
+
+        var avgTarget = weightAccum > 0f ? weightedSum / weightAccum : lastValid;
+        if (FlatDist(playerPos, avgTarget) < 0.75f && hasNearSample && FlatDist(playerPos, nearSample) >= 0.75f)
+            return nearSample;
+
+        return avgTarget;
     }
 
     private static float ComputeCornerAngleXZ(Vector3 playerPos, IReadOnlyList<Waypoint> waypoints)

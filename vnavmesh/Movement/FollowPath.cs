@@ -445,9 +445,15 @@ public class FollowPath : IDisposable
 					}
 				}
 
+				bool wasCamEnabled = _camera.Enabled;
 				_camera.Enabled = Service.Config.AlignCameraToMovement;
-				_camera.SpeedH = _camera.SpeedV = 360.Degrees();
-				_camera.DesiredAzimuth = Angle.FromDirectionXZ(_movement.DesiredPosition - player.Position) + 180.Degrees();
+				var camLookTarget = Organic.OrganicSteering.SampleCameraLookTarget(player.Position, Waypoints, isAerial ? 12.0f : 6.5f);
+				_camera.SpeedH = (isAerial ? 160 : 145).Degrees();
+				_camera.SpeedV = (isAerial ? 90 : 75).Degrees();
+				if (FlatDist(player.Position, camLookTarget) >= 1.25f && !(Waypoints.Count == 1 && FlatDist(player.Position, Waypoints[0].Position) < 1.5f))
+					_camera.DesiredAzimuth = Angle.FromDirectionXZ(camLookTarget - player.Position) + 180.Degrees();
+				else if (!wasCamEnabled && _movement.TryGetCameraDirH(out var curCamH))
+					_camera.DesiredAzimuth = curCamH.Radians();
 				_camera.DesiredAltitude = Service.Config.AlignCameraHeight.Degrees();
 			}
 		}
