@@ -61,6 +61,7 @@ public class FollowPath : IDisposable
 	private float _telemetryPostPathSec;
 	private byte _lastTelemetryLandingFlags;
 	private bool _wasLandingTimedOut;
+	private float _recentJumpSec;
 
 	public event Action<Vector3, bool, float>? OnStuck;
 
@@ -98,7 +99,12 @@ public class FollowPath : IDisposable
 
 		bool inFlight = Service.Condition[ConditionFlag.InFlight];
 		bool isDiving = Service.Condition[ConditionFlag.Diving];
+		bool isJumping = Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61);
 		float dt = Math.Clamp((float)fwk.UpdateDelta.TotalSeconds, 1f / 240f, 0.1f);
+		if (isJumping)
+			_recentJumpSec = 0.5f;
+		else if (_recentJumpSec > 0f)
+			_recentJumpSec = MathF.Max(0f, _recentJumpSec - dt);
 		Vector3? landingFloorPos = null;
 		bool needsLanding = Waypoints.Count > 0 && EvaluateFinalLandingTarget(Waypoints[^1].Position, out landingFloorPos);
 
@@ -193,17 +199,42 @@ public class FollowPath : IDisposable
 					else
 						handoffRadius = MathF.Max(handoffRadius, 1.45f);
 				}
-				else if (_steering.CurrentAvoidOffsetLength > 0.25f)
+				else
 				{
-					handoffRadius = MathF.Max(baseHandoffRadius, MathF.Min(3.0f, baseHandoffRadius + _steering.CurrentAvoidOffsetLength + 0.35f));
+					if (_steering.CurrentAvoidOffsetLength > 0.25f)
+						handoffRadius = MathF.Max(baseHandoffRadius, MathF.Min(3.0f, baseHandoffRadius + _steering.CurrentAvoidOffsetLength + 0.35f));
+					if (isJumping || _recentJumpSec > 0f)
+						handoffRadius = MathF.Max(handoffRadius, 2.5f);
 				}
 
 				float distToWp = (b - a).Length();
-				if (seg.LengthSquared() is > 0.01f and < 40f * 40f
+				float segLenSq = seg.LengthSquared();
+				bool standardHandoff = segLenSq is > 0.01f and < 40f * 40f
 					&& MathF.Abs(Waypoints[1].Position.Y - Waypoints[0].Position.Y) < 4.0f
 					&& Vector3.Dot(b - a, seg) > 0f
 					&& distToWp <= handoffRadius
-					&& (!IgnoreDeltaY || distToWp <= baseHandoffRadius || HasClearGroundLosToNext(player.Position, Waypoints[1].Position)))
+					&& (!IgnoreDeltaY || distToWp <= baseHandoffRadius || HasClearGroundLosToNext(player.Position, Waypoints[1].Position, isJumping));
+
+				bool droppedPastLedgeWp = false;
+				if (!standardHandoff && IgnoreDeltaY && segLenSq is > 0.01f and < 40f * 40f)
+				{
+					float wpDropY = Waypoints[0].Position.Y - Waypoints[1].Position.Y;
+					float wpAbovePlayerY = Waypoints[0].Position.Y - player.Position.Y;
+					float nextDeltaY = MathF.Abs(Waypoints[1].Position.Y - player.Position.Y);
+					float distToNext = (b - nextPos).Length();
+					float segLen = MathF.Sqrt(segLenSq);
+					if (wpDropY >= 0.40f
+						&& wpAbovePlayerY >= 0.45f
+						&& nextDeltaY <= 0.85f
+						&& distToWp <= 5.0f
+						&& distToNext <= MathF.Max(segLen + 1.0f, 3.0f)
+						&& HasClearGroundLosToNext(player.Position, Waypoints[1].Position, isJumping))
+					{
+						droppedPastLedgeWp = true;
+					}
+				}
+
+				if (standardHandoff || droppedPastLedgeWp)
 				{
 					Waypoints.RemoveAt(0);
 					continue;
@@ -226,6 +257,7 @@ public class FollowPath : IDisposable
 			_millisecondsWithNoSignificantMovement = 0;
 			_stuckAnchorPos = null;
 			_millisecondsNearStuckAnchor = 0;
+			_recentJumpSec = 0f;
 			ResetLandingState();
 			UpdateSharedState(false);
 
@@ -350,7 +382,16 @@ public class FollowPath : IDisposable
 					landingFlags |= PathTelemetryRecorder.LandingFlagBits.TouchedDownLock;
 
 				if (!isAerial && steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving, ConditionFlag.Mounted))
+				{
+					Service.Telemetry.RecordEvent("follow.anticipatory_jump", new()
+					{
+						["pos"] = PathTelemetryRecorder.V3(player.Position),
+						["wp0"] = Waypoints.Count > 0 ? PathTelemetryRecorder.V3(Waypoints[0].Position) : null,
+						["wp1"] = Waypoints.Count > 1 ? PathTelemetryRecorder.V3(Waypoints[1].Position) : null,
+						["speed"] = PathTelemetryRecorder.R3(speed3D),
+					});
 					ExecuteJump();
+				}
 
 				bool shouldTakeOff = !_touchedDownForFinalLanding && ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !inFlight && !isDiving && !IgnoreDeltaY;
 				if (shouldTakeOff)
@@ -423,19 +464,25 @@ public class FollowPath : IDisposable
 		_touchedDownForFinalLanding = false;
 	}
 
-	private bool HasClearGroundLosToNext(Vector3 from, Vector3 to)
+	private bool HasClearGroundLosToNext(Vector3 from, Vector3 to, bool isJumping = false)
 	{
 		if (_steeringNavQuery == null)
 			return false;
 
-		_steeringNavQuery.FindNearestPoly(from.SystemToRecast(), new(0.8f, 2.0f, 0.8f), _steeringNavFilter, out long startRef, out _, out _);
+		float searchHalfY = isJumping ? 2.5f : 1.5f;
+		_steeringNavQuery.FindNearestPoly(from.SystemToRecast(), new(0.8f, searchHalfY, 0.8f), _steeringNavFilter, out long startRef, out var nearestRc, out _);
 		if (startRef == 0)
+			return false;
+
+		var nearestSys = nearestRc.RecastToSystem();
+		float heightAbovePoly = from.Y - nearestSys.Y;
+		if (FlatDist(from, nearestSys) > 0.55f || heightAbovePoly < -0.65f || heightAbovePoly > (isJumping ? 2.4f : 1.0f))
 			return false;
 
 		_landingRaycastScratch.Clear();
 		var hit = new DtRaycastHit { path = _landingRaycastScratch };
 		var toRc = to.SystemToRecast();
-		var status = _steeringNavQuery.Raycast(startRef, from.SystemToRecast(), toRc, _steeringNavFilter, 0, ref hit, 0);
+		var status = _steeringNavQuery.Raycast(startRef, nearestRc, toRc, _steeringNavFilter, 0, ref hit, 0);
 		if (!status.Succeeded() || hit.t < 0.999f)
 			return false;
 
@@ -753,6 +800,7 @@ public class FollowPath : IDisposable
 		_millisecondsWithNoSignificantMovement = 0;
 		_stuckAnchorPos = null;
 		_millisecondsNearStuckAnchor = 0;
+		_recentJumpSec = 0f;
 		ResetLandingState();
 		Waypoints.Clear();
 	}
@@ -803,6 +851,7 @@ public class FollowPath : IDisposable
 		_stuckAnchorPos = null;
 		_millisecondsNearStuckAnchor = 0;
 		_steering.Reset();
+		_recentJumpSec = 0f;
 		ResetLandingState();
 		Waypoints = waypoints;
 		IgnoreDeltaY = ignoreDeltaY;
@@ -828,6 +877,7 @@ public class FollowPath : IDisposable
 		_millisecondsWithNoSignificantMovement = 0;
 		_stuckAnchorPos = null;
 		_millisecondsNearStuckAnchor = 0;
+		_recentJumpSec = 0f;
 		ResetLandingState();
 		Waypoints.Clear();
 	}

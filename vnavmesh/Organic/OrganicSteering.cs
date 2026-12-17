@@ -165,7 +165,7 @@ public sealed class OrganicSteering
         bool shouldJump = false;
         if (!isFlying && cfg.EnableAnticipatoryCurbJump && _jumpCooldown <= 0f && _speedEma >= 4.0f && distToForcedOrEnd > 1.5f && MathF.Abs(cornerAngle) <= 25f * DegToRad && waypoints.Count > 0)
         {
-            shouldJump = ShouldTriggerAnticipatoryJump(playerPos, fwdXZ, waypoints, navQuery, navFilter);
+            shouldJump = ShouldTriggerAnticipatoryJump(playerPos, fwdXZ, waypoints, navQuery, navFilter, playerPolyRef);
             if (shouldJump)
                 _jumpCooldown = 1.2f;
         }
@@ -500,10 +500,12 @@ public sealed class OrganicSteering
         Vector2 fwdXZ,
         IReadOnlyList<Waypoint> waypoints,
         DtNavMeshQuery? navQuery,
-        IDtQueryFilter? navFilter)
+        IDtQueryFilter? navFilter,
+        long playerPolyRef)
     {
         float lead = Math.Clamp(_speedEma * 0.25f, 0.8f, 1.8f);
         float maxCheckDist = lead + 0.6f;
+        bool hasStepCandidate = false;
 
         var prev = playerPos;
         float accum = 0f;
@@ -517,26 +519,85 @@ public sealed class OrganicSteering
             {
                 float distToStep = FlatDist(playerPos, i == 0 ? cur : prev);
                 if (distToStep is >= 0.35f and <= 1.9f)
-                    return true;
+                {
+                    hasStepCandidate = true;
+                    break;
+                }
             }
 
             accum += flatRun;
             prev = cur;
         }
 
-        if (navQuery != null && navFilter != null)
+        if (!hasStepCandidate && navQuery != null && navFilter != null && playerPolyRef != 0)
         {
+            float curFloorY = playerPos.Y;
+            if (navQuery.GetPolyHeight(playerPolyRef, playerPos.SystemToRecast(), out float polyY).Succeeded())
+                curFloorY = polyY;
+
             var probePos = new Vector3(playerPos.X + fwdXZ.X * lead, playerPos.Y, playerPos.Z + fwdXZ.Y * lead);
-            if (navQuery.FindNearestPoly(probePos.SystemToRecast(), new(0.6f, 2.0f, 0.6f), navFilter, out var aheadRef, out var aheadPt, out _).Succeeded() && aheadRef != 0)
+            if (navQuery.FindNearestPoly(probePos.SystemToRecast(), new(0.6f, 2.0f, 0.6f), navFilter, out var aheadRef, out var aheadPt, out var isOverAhead).Succeeded()
+                && aheadRef != 0
+                && aheadRef != playerPolyRef
+                && isOverAhead)
             {
                 if (navQuery.GetAttachedNavMesh().GetPolyFlags(aheadRef, out var aheadFlags).Succeeded()
                     && Navmesh.TryGetCurbHeight(aheadFlags, out float curbH)
                     && curbH >= 0.45f
-                    && aheadPt.Y - playerPos.Y is >= 0.38f and <= 1.05f)
+                    && aheadPt.Y - playerPos.Y is >= 0.42f and <= 1.05f
+                    && aheadPt.Y - curFloorY is >= 0.38f and <= 1.05f)
                 {
-                    return true;
+                    hasStepCandidate = true;
                 }
             }
+        }
+
+        return hasStepCandidate && IsJumpArcSafe(playerPos, fwdXZ, waypoints, _speedEma);
+    }
+
+    private static bool IsJumpArcSafe(Vector3 playerPos, Vector2 fwdXZ, IReadOnlyList<Waypoint> waypoints, float speedEma)
+    {
+        float jumpDist = Math.Clamp(speedEma * 0.88f, 4.0f, 7.5f);
+        var rightXZ = new Vector2(-fwdXZ.Y, fwdXZ.X);
+
+        var prev = playerPos;
+        float accum = 0f;
+        for (int i = 0; i < waypoints.Count; ++i)
+        {
+            var wp = waypoints[i];
+            float segLen = FlatDist(prev, wp.Position);
+            float segDy = wp.Position.Y - prev.Y;
+
+            if (accum + segLen >= jumpDist)
+            {
+                if (wp.Type != Navmesh.AreaId.Default && accum + segLen <= jumpDist + 1.0f)
+                    return false;
+
+                float t = segLen > 1e-4f ? Math.Clamp((jumpDist - accum) / segLen, 0f, 1f) : 1f;
+                var landPt = Vector3.Lerp(prev, wp.Position, t);
+                if (landPt.Y - prev.Y <= -0.55f || (segDy <= -0.55f && accum + segLen <= jumpDist + 1.5f))
+                    return false;
+
+                var landDelta = new Vector2(landPt.X - playerPos.X, landPt.Z - playerPos.Z);
+                float along = Vector2.Dot(landDelta, fwdXZ);
+                float lateral = MathF.Abs(Vector2.Dot(landDelta, rightXZ));
+                if (along <= 0f || lateral > 0.75f)
+                    return false;
+
+                return true;
+            }
+
+            if (wp.Type != Navmesh.AreaId.Default || segDy <= -0.55f)
+                return false;
+
+            var wpDelta = new Vector2(wp.Position.X - playerPos.X, wp.Position.Z - playerPos.Z);
+            float wpAlong = Vector2.Dot(wpDelta, fwdXZ);
+            float wpLateral = MathF.Abs(Vector2.Dot(wpDelta, rightXZ));
+            if (wpAlong < -0.25f || wpLateral > 0.75f)
+                return false;
+
+            accum += segLen;
+            prev = wp.Position;
         }
 
         return false;
