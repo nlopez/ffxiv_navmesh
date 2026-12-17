@@ -1,8 +1,11 @@
 ﻿using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using DotRecast.Core.Numerics;
 using DotRecast.Detour;
 using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.System.Framework;
+using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
@@ -32,12 +35,22 @@ public class FollowPath : IDisposable
 	private readonly Gpu.DynamicEntityCostField _dynamicCostField = new();
 	private DtNavMeshQuery? _steeringNavQuery;
 	private readonly IDtQueryFilter _steeringNavFilter = new NavmeshQuery.FloodFillAwareFilter();
+	private readonly IDtQueryFilter _defaultNavFilter = new DtQueryDefaultFilter();
+	private readonly List<long> _landingRaycastScratch = new(32);
 	private DateTime _nextJump;
 
 	private Vector3? posPreviousFrame;
 	private Vector3? _lastPheromonePos;
 
 	private int _millisecondsWithNoSignificantMovement = 0;
+
+	private Vector3? _cachedLandingTargetPos;
+	private bool _cachedLandingTargetIsGround;
+	private Vector3? _cachedLandingFloorPos;
+	private float _landingStallSec;
+	private float _landingLowestY = float.PositiveInfinity;
+	private bool _wasInFlightOnPath;
+	private bool _touchedDownForFinalLanding;
 
 	public event Action<Vector3, bool, float>? OnStuck;
 
@@ -73,6 +86,32 @@ public class FollowPath : IDisposable
 		if (player == null)
 			return;
 
+		bool inFlight = Service.Condition[ConditionFlag.InFlight];
+		bool isDiving = Service.Condition[ConditionFlag.Diving];
+		float dt = Math.Clamp((float)fwk.UpdateDelta.TotalSeconds, 1f / 240f, 0.1f);
+		Vector3? landingFloorPos = null;
+		bool needsLanding = Waypoints.Count > 0 && EvaluateFinalLandingTarget(Waypoints[^1].Position, out landingFloorPos);
+
+		if (Waypoints.Count == 1 && needsLanding && inFlight && !isDiving
+			&& FlatDist(player.Position, Waypoints[0].Position) <= MathF.Max(Tolerance, 1.5f))
+		{
+			if (player.Position.Y < _landingLowestY - 0.05f)
+			{
+				_landingLowestY = player.Position.Y;
+				_landingStallSec = 0f;
+			}
+			else
+			{
+				_landingStallSec += dt;
+			}
+		}
+		else
+		{
+			_landingLowestY = float.PositiveInfinity;
+			_landingStallSec = 0f;
+		}
+		bool landingTimedOut = _landingStallSec >= 1.5f;
+
 		while (Waypoints.Count > 0)
 		{
 			var (a, iid) = Waypoints[0];
@@ -81,8 +120,11 @@ public class FollowPath : IDisposable
 
 			if (DestinationTolerance > 0 && (b - Waypoints[^1].Position).Length() <= DestinationTolerance)
 			{
-				Waypoints.Clear();
-				break;
+				if (!(needsLanding && inFlight && !isDiving && !landingTimedOut && DestinationTolerance <= 4.0f))
+				{
+					Waypoints.Clear();
+					break;
+				}
 			}
 
 			if (CheckCondition(iid, out var proceed))
@@ -93,7 +135,11 @@ public class FollowPath : IDisposable
 				break;
 			}
 
-			bool suppressY = IgnoreDeltaY && !(Waypoints.Count == 1 && Service.Condition[ConditionFlag.InFlight] && b.Y > a.Y + 0.35f);
+			if (Waypoints.Count == 1 && needsLanding && inFlight && !isDiving && !landingTimedOut)
+				break;
+
+			bool suppressY = (IgnoreDeltaY && !(Waypoints.Count == 1 && inFlight && !isDiving && !landingTimedOut))
+				|| (!IgnoreDeltaY && Waypoints.Count == 1 && ((!inFlight && !isDiving) || landingTimedOut) && MathF.Abs(b.Y - a.Y) <= 1.5f);
 			if (suppressY)
 			{
 				a.Y = 0;
@@ -147,6 +193,7 @@ public class FollowPath : IDisposable
 			_camera.SpeedH = _camera.SpeedV = default;
 			_movement.DesiredPosition = player.Position;
 			_steering.Reset();
+			ResetLandingState();
 			UpdateSharedState(false);
 		}
 		else
@@ -181,11 +228,17 @@ public class FollowPath : IDisposable
 				return;
 			}
 
+			bool isAerial = !IgnoreDeltaY || inFlight || isDiving;
+			if (inFlight)
+				_wasInFlightOnPath = true;
+			else if (_wasInFlightOnPath && Waypoints.Count == 1 && needsLanding)
+				_touchedDownForFinalLanding = true;
+
 			var cfg = Service.Config.CreateOrganicSnapshot();
 			if (cfg.EnableOrganicMovement && cfg.EnableSimplexPheromone && cfg.PheromoneWeight > 0f && _manager.Query != null)
 			{
-				float depositStepSq = IgnoreDeltaY ? 3.5f * 3.5f : 6.0f * 6.0f;
-				float depositAmount = IgnoreDeltaY ? 0.35f : 0.50f;
+				float depositStepSq = !isAerial ? 3.5f * 3.5f : 6.0f * 6.0f;
+				float depositAmount = !isAerial ? 0.35f : 0.50f;
 				if (!_lastPheromonePos.HasValue || Vector3.DistanceSquared(player.Position, _lastPheromonePos.Value) >= depositStepSq)
 				{
 					_manager.Query.Pheromones.Deposit(player.Position, depositAmount, cfg.PheromoneDecaySeconds);
@@ -199,8 +252,7 @@ public class FollowPath : IDisposable
 			if (cfg.EnableOrganicMovement && cfg.EnableOrganicSteering)
 			{
 				float? camDirH = _movement.TryGetCameraDirH(out var dirH) ? dirH : null;
-				float dt = (float)fwk.UpdateDelta.TotalSeconds;
-				if (IgnoreDeltaY && cfg.EnableDynamicEntityAvoidance)
+				if (!isAerial && cfg.EnableDynamicEntityAvoidance)
 					_dynamicCostField.UpdateFromObjectTable(player, Waypoints[^1].Position, dt, cfg);
 
 				var steer = _steering.Update(
@@ -208,18 +260,18 @@ public class FollowPath : IDisposable
 					player.Rotation,
 					camDirH,
 					_movement.LegacyMode,
-					!IgnoreDeltaY,
+					isAerial,
 					Waypoints,
 					dt,
 					Service.Config.AlignCameraHeight.Degrees().Rad,
 					cfg,
-					IgnoreDeltaY && cfg.EnableDynamicEntityAvoidance ? _dynamicCostField : null,
+					!isAerial && cfg.EnableDynamicEntityAvoidance ? _dynamicCostField : null,
 					_manager.Navmesh?.Esdf,
 					_steeringNavQuery,
 					_steeringNavFilter);
 
 				_movement.DesiredPosition = steer.SteeringTarget;
-				if (IgnoreDeltaY && steer.UseCustomWalkVector)
+				if (!isAerial && steer.UseCustomWalkVector)
 				{
 					_movement.UseCustomWalkVector = true;
 					_movement.CustomLeft = steer.WalkLeft;
@@ -230,10 +282,12 @@ public class FollowPath : IDisposable
 					_movement.UseCustomWalkVector = false;
 				}
 
-				if (IgnoreDeltaY && steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving, ConditionFlag.Mounted))
+				ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+
+				if (!isAerial && steer.ShouldJump && !Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61, ConditionFlag.InFlight, ConditionFlag.Diving, ConditionFlag.Mounted))
 					ExecuteJump();
 
-				if (ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
+				if (!_touchedDownForFinalLanding && ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !inFlight && !isDiving && !IgnoreDeltaY) //Only do this bit if on a flying path
 				{
 					// walk->fly transition (TODO: reconsider?)
 					if (Service.Condition[ConditionFlag.Mounted])
@@ -255,7 +309,9 @@ public class FollowPath : IDisposable
 			{
 				_movement.UseCustomWalkVector = false;
 				_movement.DesiredPosition = Waypoints[0].Position;
-				if (ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving] && !IgnoreDeltaY) //Only do this bit if on a flying path
+				ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+
+				if (!_touchedDownForFinalLanding && ShouldTakeOff(player.Position, _movement.DesiredPosition, Waypoints) && !inFlight && !isDiving && !IgnoreDeltaY) //Only do this bit if on a flying path
 				{
 					// walk->fly transition (TODO: reconsider?)
 					if (Service.Condition[ConditionFlag.Mounted])
@@ -272,6 +328,171 @@ public class FollowPath : IDisposable
 				_camera.DesiredAzimuth = Angle.FromDirectionXZ(_movement.DesiredPosition - player.Position) + 180.Degrees();
 				_camera.DesiredAltitude = Service.Config.AlignCameraHeight.Degrees();
 			}
+		}
+	}
+
+	private void ResetLandingState()
+	{
+		_cachedLandingTargetPos = null;
+		_cachedLandingTargetIsGround = false;
+		_cachedLandingFloorPos = null;
+		_landingStallSec = 0f;
+		_landingLowestY = float.PositiveInfinity;
+		_wasInFlightOnPath = false;
+		_touchedDownForFinalLanding = false;
+	}
+
+	private static float FlatDist(Vector3 a, Vector3 b)
+	{
+		float dx = a.X - b.X;
+		float dz = a.Z - b.Z;
+		return MathF.Sqrt(dx * dx + dz * dz);
+	}
+
+	private bool EvaluateFinalLandingTarget(Vector3 finalPos, out Vector3? floorPos)
+	{
+		if (_cachedLandingTargetPos != finalPos)
+		{
+			_cachedLandingTargetPos = finalPos;
+			_cachedLandingTargetIsGround = false;
+			_cachedLandingFloorPos = null;
+
+			if (_manager.Query is { } query)
+			{
+				var nearest = query.FindNearestPointOnMesh(finalPos, halfExtentXZ: 1.0f, halfExtentY: 1.75f, allowUnreachable: true);
+				if (nearest.HasValue)
+				{
+					float dx = finalPos.X - nearest.Value.X;
+					float dz = finalPos.Z - nearest.Value.Z;
+					float dy = finalPos.Y - nearest.Value.Y;
+					if (dx * dx + dz * dz <= 1.0f && dy is >= -0.75f and <= 1.75f)
+					{
+						_cachedLandingTargetIsGround = true;
+						_cachedLandingFloorPos = nearest.Value;
+					}
+				}
+			}
+		}
+
+		floorPos = _cachedLandingFloorPos;
+		return IgnoreDeltaY || _cachedLandingTargetIsGround;
+	}
+
+	private bool AreAllRemainingWaypointsNearFinalDefault(Vector3 finalPos)
+	{
+		for (int i = 0; i < Waypoints.Count; ++i)
+		{
+			var wp = Waypoints[i];
+			if (wp.Type != Navmesh.AreaId.Default || FlatDist(wp.Position, finalPos) > 8.0f)
+				return false;
+		}
+		return Waypoints.Count > 0;
+	}
+
+	private unsafe bool TryFindSafeEarlyTouchdownFloor(Vector3 playerPos, Vector3 finalPos, out Vector3 floorPt)
+	{
+		floorPt = default;
+		if (_steeringNavQuery == null)
+			return false;
+
+		float horizDist = FlatDist(playerPos, finalPos);
+		float lead = MathF.Min(1.5f, horizDist * 0.5f);
+		var dirXZ = horizDist > 1e-4f
+			? new Vector2((finalPos.X - playerPos.X) / horizDist, (finalPos.Z - playerPos.Z) / horizDist)
+			: Vector2.Zero;
+
+		var probePos = new Vector3(
+			playerPos.X + dirXZ.X * lead,
+			MathF.Min(playerPos.Y, finalPos.Y),
+			playerPos.Z + dirXZ.Y * lead);
+
+		var halfExt = new RcVec3f(0.75f, 12.0f, 0.75f);
+		var filter = _steeringNavFilter;
+		_steeringNavQuery.FindNearestPoly(probePos.SystemToRecast(), halfExt, filter, out var polyRef, out var nearestRc, out var isOverPoly);
+		if (polyRef == 0 || !isOverPoly)
+		{
+			filter = _defaultNavFilter;
+			_steeringNavQuery.FindNearestPoly(probePos.SystemToRecast(), halfExt, filter, out polyRef, out nearestRc, out isOverPoly);
+		}
+		if (polyRef == 0 || !isOverPoly)
+			return false;
+
+		floorPt = nearestRc.RecastToSystem();
+		float heightAboveFloor = playerPos.Y - floorPt.Y;
+		if (heightAboveFloor < -0.5f || heightAboveFloor > 10.0f)
+			return false;
+		if (MathF.Abs(floorPt.Y - finalPos.Y) > 3.5f)
+			return false;
+
+		_landingRaycastScratch.Clear();
+		var hit = new DtRaycastHit { path = _landingRaycastScratch };
+		var finalRc = finalPos.SystemToRecast();
+		var status = _steeringNavQuery.Raycast(polyRef, floorPt.SystemToRecast(), finalRc, filter, 0, ref hit, 0);
+		if (!status.Succeeded() || hit.t < 0.999f)
+			return false;
+
+		if (_landingRaycastScratch.Count > 0 && _steeringNavQuery.GetPolyHeight(_landingRaycastScratch[^1], finalRc, out float endY).Succeeded())
+		{
+			if (MathF.Abs(endY - finalPos.Y) > 1.25f)
+				return false;
+		}
+
+		var fwk = Framework.Instance();
+		if (fwk != null && fwk->BGCollisionModule != null)
+		{
+			var downOrigin = new Vector3(floorPt.X, playerPos.Y + 0.25f, floorPt.Z);
+			float downMaxDist = MathF.Max(0.5f, heightAboveFloor + 0.75f);
+			if (BGCollisionModule.RaycastMaterialFilter(downOrigin, -Vector3.UnitY, out var downHit, downMaxDist))
+			{
+				float hitY = downOrigin.Y - downHit.Distance;
+				if (hitY > floorPt.Y + 0.65f)
+					return false;
+			}
+
+			var diveOrigin = new Vector3(playerPos.X, playerPos.Y + 0.25f, playerPos.Z);
+			var diveAim = new Vector3(floorPt.X, floorPt.Y + 0.5f, floorPt.Z);
+			var diveDelta = diveAim - diveOrigin;
+			float diveDist = diveDelta.Length();
+			float testDist = diveDist - 0.35f;
+			if (testDist > 0.15f)
+			{
+				if (BGCollisionModule.RaycastMaterialFilter(diveOrigin, diveDelta / diveDist, out var diveHit, testDist))
+				{
+					if (diveHit.Distance < testDist)
+						return false;
+				}
+			}
+		}
+
+		return true;
+	}
+
+	private void ApplyTouchdownDescent(Vector3 playerPos, bool needsLanding, bool inFlight, bool isDiving, bool landingTimedOut, Vector3? landingFloorPos)
+	{
+		if (Waypoints.Count == 0 || !needsLanding || !inFlight || isDiving || landingTimedOut)
+			return;
+
+		var finalPos = Waypoints[^1].Position;
+		float horizDist = FlatDist(playerPos, finalPos);
+
+		if (Waypoints.Count == 1 && horizDist <= 1.5f)
+		{
+			var touchXZ = _landingStallSec >= 0.45f && landingFloorPos.HasValue && FlatDist(finalPos, landingFloorPos.Value) > 0.1f
+				? landingFloorPos.Value
+				: finalPos;
+			float targetY = MathF.Min(finalPos.Y - 1.0f, playerPos.Y - 1.5f);
+			_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
+			_movement.UseCustomWalkVector = false;
+		}
+		else if (horizDist <= 6.0f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, out var earlyFloorPt))
+		{
+			while (Waypoints.Count > 1)
+				Waypoints.RemoveAt(0);
+
+			float diveDrop = MathF.Max(2.5f, horizDist * 0.85f);
+			float targetY = MathF.Min(earlyFloorPt.Y - 1.5f, playerPos.Y - diveDrop);
+			_movement.DesiredPosition = new Vector3(finalPos.X, targetY, finalPos.Z);
+			_movement.UseCustomWalkVector = false;
 		}
 	}
 
@@ -337,6 +558,7 @@ public class FollowPath : IDisposable
 		_steering.Reset();
 		_dynamicCostField.Reset();
 		_lastPheromonePos = null;
+		ResetLandingState();
 		Waypoints.Clear();
 	}
 
@@ -361,7 +583,8 @@ public class FollowPath : IDisposable
 			alreadyOrganic = true;
 		}
 
-		if (!alreadyOrganic && ignoreDeltaY && waypoints.Count > 0 && _manager.Query != null)
+		if (!alreadyOrganic && ignoreDeltaY && waypoints.Count > 0 && _manager.Query != null
+			&& !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving])
 		{
 			var cfg = Service.Config.CreateOrganicSnapshot();
 			if (cfg.EnableOrganicMovement && cfg.EnableRawPathRelaxation)
@@ -373,6 +596,7 @@ public class FollowPath : IDisposable
 
 		UpdateSharedState(true);
 		_steering.Reset();
+		ResetLandingState();
 		Waypoints = waypoints;
 		IgnoreDeltaY = ignoreDeltaY;
 		DestinationTolerance = destTolerance;
@@ -386,6 +610,7 @@ public class FollowPath : IDisposable
 		_dynamicCostField.Reset();
 		_steeringNavQuery = navmesh != null ? new DtNavMeshQuery(navmesh.Mesh) : null;
 		_lastPheromonePos = null;
+		ResetLandingState();
 		Waypoints.Clear();
 	}
 }

@@ -260,7 +260,7 @@ public class NavmeshQuery
 		bool targetDispersed = false;
 		if (cfg.EnableOrganicMovement && cfg.EnableArrivalDispersion)
 		{
-			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, from, to, range, cfg, rng, avoidCenter, avoidRadius);
+			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius);
 		}
 
 		var startVoxel = FindNearestVolumeVoxel(from);
@@ -288,6 +288,13 @@ public class NavmeshQuery
 
 		var timer = Timer.Create();
 		var voxelPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
+		if (flightProfile != null && !VolumeQuery.ReachedGoal)
+		{
+			Service.Log.Debug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
+			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
+			if (fallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || voxelPath.Count == 0))
+				voxelPath = fallbackPath;
+		}
 		if (voxelPath.Count == 0)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");

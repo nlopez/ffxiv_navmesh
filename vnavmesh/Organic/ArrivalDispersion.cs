@@ -94,6 +94,8 @@ public static class ArrivalDispersion
 
     public static (Vector3 Target, bool Applied) SampleFlightTarget(
         VoxelMap volume,
+        DtNavMeshQuery? meshQuery,
+        IDtQueryFilter? reachableFilter,
         Vector3 from,
         Vector3 to,
         float range,
@@ -111,38 +113,122 @@ public static class ArrivalDispersion
         if (FlatDist(from, to) <= rMax + 0.5f)
             return (to, false);
 
+        bool goalIsGround = false;
+        long targetPolyRef = 0;
+        Vector3 targetNavAnchor = to;
+        IDtQueryFilter activeFilter = reachableFilter ?? DefaultFilter;
+        DtNavMesh? nav = null;
+
+        if (meshQuery != null)
+        {
+            var halfExt = new RcVec3f(1.5f, 2.5f, 1.5f);
+            meshQuery.FindNearestPoly(to.SystemToRecast(), halfExt, activeFilter, out targetPolyRef, out var targetOnMeshRc, out _);
+            if (targetPolyRef == 0)
+            {
+                activeFilter = DefaultFilter;
+                meshQuery.FindNearestPoly(to.SystemToRecast(), halfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
+            }
+            if (targetPolyRef != 0)
+            {
+                targetNavAnchor = targetOnMeshRc.RecastToSystem();
+                goalIsGround = FlatDist(to, targetNavAnchor) <= 1.5f && MathF.Abs(to.Y - targetNavAnchor.Y) <= 2.0f;
+                nav = meshQuery.GetAttachedNavMesh();
+            }
+        }
+        else if (ProbeDownwardClearance(volume, to, 6f) <= 2.5f)
+        {
+            return (to, false);
+        }
+
         float baseAngle = MathF.Atan2(from.Z - to.Z, from.X - to.X);
         float rMid = 0.5f * (rMin + rMax);
         float rSigma = MathF.Max(0.02f, 0.28f * (rMax - rMin));
         const float maxAngleOffset = 75f * (MathF.PI / 180f);
         const float angleSigma = 30f * (MathF.PI / 180f);
+        float maxAllowedXZ = range > 0f ? MathF.Max(0.1f, range - 0.25f) : rMax + 0.05f;
+        var candHalfExt = new RcVec3f(1.5f, 3.0f, 1.5f);
 
         for (int attempt = 0; attempt < 8; ++attempt)
         {
             float r = SampleTruncatedGaussian(rng, rMid, rSigma, rMin, rMax);
             float dTheta = SampleTruncatedGaussian(rng, 0f, angleSigma, -maxAngleOffset, maxAngleOffset);
             float ang = baseAngle + dTheta;
-            float dy = 0f;
 
             var candidate = new Vector3(
                 to.X + MathF.Cos(ang) * r,
-                to.Y + dy,
+                to.Y,
                 to.Z + MathF.Sin(ang) * r);
 
             if (avoidRadius > 0f && avoidCenter.HasValue && FlatDist(candidate, avoidCenter.Value) < avoidRadius + 0.1f)
                 continue;
 
-            var leaf = volume.FindLeafVoxel(candidate);
-            if (leaf.voxel == VoxelMap.InvalidVoxel || !leaf.empty)
-                continue;
+            if (goalIsGround && meshQuery != null && nav != null)
+            {
+                meshQuery.FindNearestPoly(candidate.SystemToRecast(), candHalfExt, activeFilter, out var polyRef, out var closestRc, out var isOverPoly);
+                if (polyRef == 0 || !isOverPoly)
+                    continue;
 
-            if (!HasWorldCollisionLineOfSight(candidate, to, verticalOffset: 0.5f))
-                continue;
+                var proj = closestRc.RecastToSystem();
+                if (FlatDist(proj, to) > maxAllowedXZ)
+                    continue;
+                if (MathF.Abs(proj.Y - to.Y) > 1.5f)
+                    continue;
+                if (avoidRadius > 0f && avoidCenter.HasValue && FlatDist(proj, avoidCenter.Value) < avoidRadius + 0.05f)
+                    continue;
 
-            return (candidate, true);
+                if (FlatDist(targetNavAnchor, to) < 1.2f && !HasNavmeshLineOfSight(nav, polyRef, proj, targetNavAnchor))
+                    continue;
+
+                if (!HasWorldCollisionLineOfSight(proj, to, verticalOffset: 0.5f))
+                    continue;
+
+                var leaf0 = volume.FindLeafVoxel(proj);
+                bool hasAir = leaf0.voxel != VoxelMap.InvalidVoxel && leaf0.empty;
+                if (!hasAir)
+                {
+                    var leafAbove = volume.FindLeafVoxel(new Vector3(proj.X, proj.Y + 1.0f, proj.Z));
+                    hasAir = leafAbove.voxel != VoxelMap.InvalidVoxel && leafAbove.empty;
+                }
+                if (!hasAir)
+                    continue;
+
+                return (proj, true);
+            }
+            else
+            {
+                var leaf = volume.FindLeafVoxel(candidate);
+                if (leaf.voxel == VoxelMap.InvalidVoxel || !leaf.empty)
+                    continue;
+
+                if (!HasWorldCollisionLineOfSight(candidate, to, verticalOffset: 0.5f))
+                    continue;
+
+                return (candidate, true);
+            }
         }
 
         return (to, false);
+    }
+
+    private static float ProbeDownwardClearance(VoxelMap volume, Vector3 pos, float maxDepth = 6f)
+    {
+        float minY = pos.Y - maxDepth;
+        var probe = pos;
+
+        for (int step = 0; step < 8 && probe.Y >= minY; ++step)
+        {
+            var leaf = volume.FindLeafVoxel(probe);
+            if (leaf.voxel == VoxelMap.InvalidVoxel)
+                break;
+
+            var bounds = volume.VoxelBounds(leaf.voxel, 0f);
+            if (!leaf.empty)
+                return MathF.Max(0f, pos.Y - bounds.max.Y);
+
+            probe.Y = bounds.min.Y - 0.1f;
+        }
+
+        return maxDepth;
     }
 
     /// <summary>

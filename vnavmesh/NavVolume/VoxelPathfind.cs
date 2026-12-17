@@ -41,6 +41,7 @@ public class VoxelPathfind
 
     public VoxelMap Volume => _volume;
     public Span<Node> NodeSpan => CollectionsMarshal.AsSpan(_nodes);
+    public bool ReachedGoal => _nodes.Count > 0 && _nodes[_bestNodeIndex].Voxel == _goalVoxel;
 
     public VoxelPathfind(VoxelMap volume)
     {
@@ -327,7 +328,7 @@ public class VoxelPathfind
             {
                 ++stepsSinceImprove;
                 float bestDist = bestH * invWeight;
-                int stagnationLimit = bestDist <= 8.0f ? 8000 : bestDist <= 24.0f ? 20000 : 60000;
+                int stagnationLimit = bestDist <= 8.0f ? 20000 : bestDist <= 24.0f ? 35000 : 60000;
                 if (stepsSinceImprove >= stagnationLimit)
                     return;
             }
