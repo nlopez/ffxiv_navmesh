@@ -638,10 +638,19 @@ public class FollowPath : IDisposable
 		var hit = new DtRaycastHit { path = _landingRaycastScratch };
 		var finalRc = navTargetPos.SystemToRecast();
 		var status = _steeringNavQuery.Raycast(polyRef, floorPt.SystemToRecast(), finalRc, filter, 0, ref hit, 0);
-		if (!status.Succeeded() || hit.t < 0.999f)
+		if (!status.Succeeded())
 			return false;
 
-		if (_landingRaycastScratch.Count > 0 && _steeringNavQuery.GetPolyHeight(_landingRaycastScratch[^1], finalRc, out float endY).Succeeded())
+		if (hit.t < 0.999f)
+		{
+			// Allow touching down on flat open ground right in front of a vendor counter or small prop
+			// when the unobstructed ground corridor already reaches within close interaction range
+			var hitPos = Vector3.Lerp(floorPt, navTargetPos, Math.Clamp(hit.t, 0f, 1f));
+			float maxRemainDist = DestinationTolerance >= 2.5f ? 2.5f : 2.0f;
+			if (FlatDist(hitPos, finalPos) > maxRemainDist || MathF.Abs(floorPt.Y - navTargetPos.Y) > 1.5f)
+				return false;
+		}
+		else if (_landingRaycastScratch.Count > 0 && _steeringNavQuery.GetPolyHeight(_landingRaycastScratch[^1], finalRc, out float endY).Succeeded())
 		{
 			if (MathF.Abs(endY - navTargetPos.Y) > 1.25f)
 				return false;

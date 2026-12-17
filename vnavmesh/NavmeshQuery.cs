@@ -648,7 +648,64 @@ public class NavmeshQuery
 	}
 
 	// returns VoxelMap.InvalidVoxel if not found, otherwise voxel index
-	public ulong FindNearestVolumeVoxel(Vector3 p, float halfExtentXZ = 5, float halfExtentY = 5) => VolumeQuery != null ? VoxelSearch.FindNearestEmptyVoxel(VolumeQuery.Volume, p, new(halfExtentXZ, halfExtentY, halfExtentXZ)) : VoxelMap.InvalidVoxel;
+	public ulong FindNearestVolumeVoxel(Vector3 p, float halfExtentXZ = 5, float halfExtentY = 5)
+	{
+		if (VolumeQuery == null)
+			return VoxelMap.InvalidVoxel;
+
+		var volume = VolumeQuery.Volume;
+		var cv = volume.FindLeafVoxel(p);
+		if (cv.empty)
+			return cv.voxel;
+
+		long pPolyRef = FindNearestMeshPoly(p, halfExtentXZ: 1.5f, halfExtentY: 2.0f, allowUnreachable: true);
+		Vector3? pOnMesh = pPolyRef != 0 ? FindNearestPointOnMeshPoly(p, pPolyRef) : null;
+		if (pOnMesh.HasValue && Vector3.DistanceSquared(p, pOnMesh.Value) > 2.5f * 2.5f)
+		{
+			pPolyRef = 0;
+			pOnMesh = null;
+		}
+
+		var halfExtent = new Vector3(halfExtentXZ, halfExtentY, halfExtentXZ);
+		float minDist = float.MaxValue;
+		ulong res = VoxelMap.InvalidVoxel;
+		var rayScratch = pPolyRef != 0 ? new List<long>(16) : null;
+		var pMeshRc = pOnMesh.HasValue ? pOnMesh.Value.SystemToRecast() : default;
+
+		foreach (var v in volume.RootTile.EnumerateLeafVoxels(p - halfExtent, p + halfExtent))
+		{
+			if (!v.empty)
+				continue;
+
+			var closest = VoxelSearch.FindClosestVoxelPoint(volume, v.index, p, 0f);
+			var d = closest - p;
+			var dist = d.LengthSquared();
+			bool movedXZ = d.X != 0f || d.Z != 0f;
+			if (movedXZ)
+				dist += 100f;
+			if (d.Y < 0f)
+				dist += 400f;
+
+			if (movedXZ && pPolyRef != 0 && pOnMesh.HasValue)
+			{
+				var interior = VoxelSearch.FindClosestVoxelPoint(volume, v.index, p, 0.1f);
+				var targetRc = new Vector3(interior.X, pOnMesh.Value.Y, interior.Z).SystemToRecast();
+				rayScratch!.Clear();
+				var hit = new DtRaycastHit { path = rayScratch };
+				var status = MeshQuery.Raycast(pPolyRef, pMeshRc, targetRc, _filter, 0, ref hit, 0);
+				if (!status.Succeeded() || hit.t < 0.999f)
+					dist += 10000f;
+			}
+
+			if (dist < minDist)
+			{
+				minDist = dist;
+				res = v.index;
+			}
+		}
+
+		return res;
+	}
 
 	// collect all mesh polygons reachable from specified polygon
 	public HashSet<long> FindReachableMeshPolys(params long[] starting)
