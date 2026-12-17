@@ -244,7 +244,8 @@ internal sealed class FastJumpLinkBuilder
             }
 
             int gridCount = ngsamples * m;
-            int[] sampleGrid = ArrayPool<int>.Shared.Rent(gridCount);
+            var intPool = BuildArrayPools.Get<int>();
+            int[] sampleGrid = intPool.Rent(gridCount);
             try
             {
                 Array.Fill(sampleGrid, -1, 0, gridCount);
@@ -350,7 +351,7 @@ internal sealed class FastJumpLinkBuilder
             }
             finally
             {
-                ArrayPool<int>.Shared.Return(sampleGrid);
+                intPool.Return(sampleGrid);
             }
         }
     }

@@ -39,8 +39,8 @@ internal sealed class GpuTileData : IDisposable
     public uint[]? VoxelWords { get; set; }
     public bool FiltersApplied { get; }
 
-    private bool _returnRanges;
-    private bool _returnSpans;
+    private ArrayPool<uint>? _rangesPool;
+    private ArrayPool<GpuMergedSpan>? _spansPool;
 
     public GpuTileData(
         int width,
@@ -52,10 +52,10 @@ internal sealed class GpuTileData : IDisposable
         float cellSize,
         float cellHeight,
         uint[] cellRanges,
-        bool returnRanges,
+        ArrayPool<uint>? rangesPool,
         GpuMergedSpan[] mergedSpans,
         int mergedSpanCount,
-        bool returnSpans,
+        ArrayPool<GpuMergedSpan>? spansPool,
         uint[]? voxelWords,
         bool filtersApplied)
     {
@@ -68,25 +68,27 @@ internal sealed class GpuTileData : IDisposable
         CellSize = cellSize;
         CellHeight = cellHeight;
         CellRanges = cellRanges;
-        _returnRanges = returnRanges;
+        _rangesPool = rangesPool;
         MergedSpans = mergedSpans;
         MergedSpanCount = mergedSpanCount;
-        _returnSpans = returnSpans;
+        _spansPool = spansPool;
         VoxelWords = voxelWords;
         FiltersApplied = filtersApplied;
     }
 
     public void Dispose()
     {
-        if (_returnRanges)
+        if (_rangesPool != null)
         {
-            _returnRanges = false;
-            ArrayPool<uint>.Shared.Return(CellRanges);
+            var pool = _rangesPool;
+            _rangesPool = null;
+            pool.Return(CellRanges);
         }
-        if (_returnSpans)
+        if (_spansPool != null)
         {
-            _returnSpans = false;
-            ArrayPool<GpuMergedSpan>.Shared.Return(MergedSpans);
+            var pool = _spansPool;
+            _spansPool = null;
+            pool.Return(MergedSpans);
         }
     }
 }
@@ -710,11 +712,12 @@ public sealed class GpuVoxelizer : IDisposable
         int numCells = _width * _height;
         if (totalVisibleInsts == 0 || visibleDraws == null || uploadSrcArray == null)
         {
-            var emptyRanges = ArrayPool<uint>.Shared.Rent(numCells);
+            var uintPool = BuildArrayPools.Get<uint>();
+            var emptyRanges = uintPool.Rent(numCells);
             Array.Clear(emptyRanges, 0, numCells);
             tileData = new GpuTileData(
                 _width, _height, borderSize, maxY, bmin, bmax, cellSize, cellHeight,
-                emptyRanges, true, [], 0, false, null, true);
+                emptyRanges, uintPool, [], 0, null, null, true);
             return true;
         }
 
@@ -904,8 +907,10 @@ public sealed class GpuVoxelizer : IDisposable
 
             int totalMerged = (int)counters[2];
 
-            var cellRanges = ArrayPool<uint>.Shared.Rent(numCells);
-            var mergedSpans = totalMerged > 0 ? ArrayPool<GpuMergedSpan>.Shared.Rent(totalMerged) : [];
+            var uintPool = BuildArrayPools.Get<uint>();
+            var spanPool = BuildArrayPools.Get<GpuMergedSpan>();
+            var cellRanges = uintPool.Rent(numCells);
+            var mergedSpans = totalMerged > 0 ? spanPool.Rent(totalMerged) : [];
             uint[]? voxelWords = needVolume ? new uint[_voxelWordCount] : null;
 
             try
@@ -942,14 +947,14 @@ public sealed class GpuVoxelizer : IDisposable
 
                 tileData = new GpuTileData(
                     _width, _height, borderSize, maxY, bmin, bmax, cellSize, cellHeight,
-                    cellRanges, true, mergedSpans, totalMerged, totalMerged > 0, voxelWords, true);
+                    cellRanges, uintPool, mergedSpans, totalMerged, totalMerged > 0 ? spanPool : null, voxelWords, true);
                 return true;
             }
             catch
             {
-                ArrayPool<uint>.Shared.Return(cellRanges);
+                uintPool.Return(cellRanges);
                 if (totalMerged > 0)
-                    ArrayPool<GpuMergedSpan>.Shared.Return(mergedSpans);
+                    spanPool.Return(mergedSpans);
                 throw;
             }
         }

@@ -10,7 +10,7 @@ namespace Navmesh;
 
 public class Config
 {
-    private const int _version = 3;
+    private const int _version = 4;
 
     public bool AutoLoadNavmesh = true;
     public bool EnableDTR = true;
@@ -25,7 +25,7 @@ public class Config
     public int StuckTimeoutMs = 500;
     public bool RetryOnStuck = true;
     public float RandomnessMultiplier = 1f;
-    public int BuildMaxCores = 0;
+    public int BuildMaxCores = 1;
     public bool UseSharedMeshCache = true;
     public string SharedCacheDirectory = "";
 
@@ -513,6 +513,11 @@ public class Config
         {
             if ((int?)payload["BuildMaxCores"] is int cores && cores == 1)
                 payload["BuildMaxCores"] = 0;
+        }
+        if (version < 4)
+        {
+            if ((int?)payload["BuildMaxCores"] is int cores && cores == 0)
+                payload["BuildMaxCores"] = 1;
         }
         return payload;
     }

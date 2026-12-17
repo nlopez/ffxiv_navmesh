@@ -218,7 +218,10 @@ public class NavmeshBuilder : IDisposable
         // Schedule heaviest tiles first to eliminate parallel tail latency
         activeTiles.Sort(static (a, b) => b.Weight.CompareTo(a.Weight));
 
-        var tileOutputs = new TileBuildOutput[totalTiles];
+        using var _ = BuildArrayPools.BeginScope(threadCount);
+
+        var results = new List<RcBuilderResult>(keepIntermediates ? totalTiles : 0);
+        var mergeLock = new object();
         var options = new ParallelOptions
         {
             MaxDegreeOfParallelism = threadCount,
@@ -238,31 +241,25 @@ public class NavmeshBuilder : IDisposable
                 output.RawVolume = null;
             }
 
-            tileOutputs[tileCoord.Z * NumTilesX + tileCoord.X] = output;
+            lock (mergeLock)
+            {
+                if (output.MeshData != null)
+                    Navmesh.Mesh.AddTile(output.MeshData, 0, 0);
+                if (Navmesh.Volume != null && output.BuiltVolume != null)
+                    MergeTile(Navmesh.Volume, tileCoord.X, tileCoord.Z, output.BuiltVolume);
+                if (Navmesh.Esdf != null)
+                {
+                    if (output.Esdf2D != null)
+                        Navmesh.Esdf.SetTile2D(tileCoord.X, tileCoord.Z, output.Esdf2D);
+                    if (output.Esdf3D != null)
+                        Navmesh.Esdf.SetTile3D(tileCoord.X, tileCoord.Z, output.Esdf3D);
+                }
+                if (output.RcResult != null)
+                    results.Add(output.RcResult);
+            }
+
             onTileFinished?.Invoke();
         });
-
-        var results = new List<RcBuilderResult>(keepIntermediates ? totalTiles : 0);
-        for (int idx = 0; idx < totalTiles; ++idx)
-        {
-            int x = idx % NumTilesX;
-            int z = idx / NumTilesX;
-            ref readonly var output = ref tileOutputs[idx];
-
-            if (output.MeshData != null)
-                Navmesh.Mesh.AddTile(output.MeshData, 0, 0);
-            if (Navmesh.Volume != null && output.BuiltVolume != null)
-                MergeTile(Navmesh.Volume, x, z, output.BuiltVolume);
-            if (Navmesh.Esdf != null)
-            {
-                if (output.Esdf2D != null)
-                    Navmesh.Esdf.SetTile2D(x, z, output.Esdf2D);
-                if (output.Esdf3D != null)
-                    Navmesh.Esdf.SetTile3D(x, z, output.Esdf3D);
-            }
-            if (output.RcResult != null)
-                results.Add(output.RcResult);
-        }
 
         Navmesh.Esdf?.StitchTileSeams();
         return results;

@@ -11,6 +11,8 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Runtime;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -406,16 +408,10 @@ public sealed class NavmeshManager : IDisposable
 			progress => _loadTaskProgress = progress,
 			(reportProgress, ct) =>
 			{
-				using var builder = new NavmeshBuilder(scene, customization);
-				int totalTiles = builder.NumTilesX * builder.NumTilesZ;
-				int finishedTiles = 0;
-				builder.BuildTiles(() =>
-				{
-					int done = Interlocked.Increment(ref finishedTiles);
-					reportProgress(Math.Clamp(done * 0.99f / totalTiles, 0f, 0.99f));
-					ct.ThrowIfCancellationRequested();
-				}, ct);
-				return builder.Navmesh;
+				var built = BuildUncachedNavmesh(scene, customization, reportProgress, ct);
+				GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+				GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+				return built;
 			},
 			cancel,
 			Log);
@@ -433,6 +429,21 @@ public sealed class NavmeshManager : IDisposable
 		});
 		_loadTaskProgress = 1.0f;
 		return mesh;
+	}
+
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private static Navmesh BuildUncachedNavmesh(SceneDefinition scene, NavmeshCustomization customization, Action<float> reportProgress, CancellationToken ct)
+	{
+		using var builder = new NavmeshBuilder(scene, customization);
+		int totalTiles = builder.NumTilesX * builder.NumTilesZ;
+		int finishedTiles = 0;
+		builder.BuildTiles(() =>
+		{
+			int done = Interlocked.Increment(ref finishedTiles);
+			reportProgress(Math.Clamp(done * 0.99f / totalTiles, 0f, 0.99f));
+			ct.ThrowIfCancellationRequested();
+		}, ct);
+		return builder.Navmesh;
 	}
 
 	private void ExecuteWhenIdle(Action task, CancellationToken token)

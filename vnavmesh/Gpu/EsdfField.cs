@@ -401,10 +401,12 @@ public sealed class EsdfField
 
             Parallel.For(0, NumTilesZ, tz =>
             {
-                float[] fArr = ArrayPool<float>.Shared.Rent(len);
-                float[] dArr = ArrayPool<float>.Shared.Rent(len);
-                int[] vArr = ArrayPool<int>.Shared.Rent(len);
-                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                var floatPool = BuildArrayPools.Get<float>();
+                var intPool = BuildArrayPools.Get<int>();
+                float[] fArr = floatPool.Rent(len);
+                float[] dArr = floatPool.Rent(len);
+                int[] vArr = intPool.Rent(len);
+                float[] zArr = floatPool.Rent(len + 1);
                 try
                 {
                     Span<float> f = fArr.AsSpan(0, len);
@@ -477,10 +479,10 @@ public sealed class EsdfField
                 }
                 finally
                 {
-                    ArrayPool<float>.Shared.Return(zArr);
-                    ArrayPool<int>.Shared.Return(vArr);
-                    ArrayPool<float>.Shared.Return(dArr);
-                    ArrayPool<float>.Shared.Return(fArr);
+                    floatPool.Return(zArr);
+                    intPool.Return(vArr);
+                    floatPool.Return(dArr);
+                    floatPool.Return(fArr);
                 }
             });
         }
@@ -494,10 +496,12 @@ public sealed class EsdfField
 
             Parallel.For(0, NumTilesX, tx =>
             {
-                float[] fArr = ArrayPool<float>.Shared.Rent(len);
-                float[] dArr = ArrayPool<float>.Shared.Rent(len);
-                int[] vArr = ArrayPool<int>.Shared.Rent(len);
-                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                var floatPool = BuildArrayPools.Get<float>();
+                var intPool = BuildArrayPools.Get<int>();
+                float[] fArr = floatPool.Rent(len);
+                float[] dArr = floatPool.Rent(len);
+                int[] vArr = intPool.Rent(len);
+                float[] zArr = floatPool.Rent(len + 1);
                 try
                 {
                     Span<float> f = fArr.AsSpan(0, len);
@@ -569,10 +573,10 @@ public sealed class EsdfField
                 }
                 finally
                 {
-                    ArrayPool<float>.Shared.Return(zArr);
-                    ArrayPool<int>.Shared.Return(vArr);
-                    ArrayPool<float>.Shared.Return(dArr);
-                    ArrayPool<float>.Shared.Return(fArr);
+                    floatPool.Return(zArr);
+                    intPool.Return(vArr);
+                    floatPool.Return(dArr);
+                    floatPool.Return(fArr);
                 }
             });
         }
@@ -599,10 +603,12 @@ public sealed class EsdfField
             int leftStart = res - band;
             Parallel.For(0, NumTilesZ, tz =>
             {
-                float[] fArr = ArrayPool<float>.Shared.Rent(len);
-                float[] dArr = ArrayPool<float>.Shared.Rent(len);
-                int[] vArr = ArrayPool<int>.Shared.Rent(len);
-                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                var floatPool = BuildArrayPools.Get<float>();
+                var intPool = BuildArrayPools.Get<int>();
+                float[] fArr = floatPool.Rent(len);
+                float[] dArr = floatPool.Rent(len);
+                int[] vArr = intPool.Rent(len);
+                float[] zArr = floatPool.Rent(len + 1);
                 try
                 {
                     Span<float> f = fArr.AsSpan(0, len);
@@ -724,10 +730,10 @@ public sealed class EsdfField
                 }
                 finally
                 {
-                    ArrayPool<float>.Shared.Return(zArr);
-                    ArrayPool<int>.Shared.Return(vArr);
-                    ArrayPool<float>.Shared.Return(dArr);
-                    ArrayPool<float>.Shared.Return(fArr);
+                    floatPool.Return(zArr);
+                    intPool.Return(vArr);
+                    floatPool.Return(dArr);
+                    floatPool.Return(fArr);
                 }
             });
         }
@@ -738,10 +744,12 @@ public sealed class EsdfField
             int topStart = res - band;
             Parallel.For(0, NumTilesX, tx =>
             {
-                float[] fArr = ArrayPool<float>.Shared.Rent(len);
-                float[] dArr = ArrayPool<float>.Shared.Rent(len);
-                int[] vArr = ArrayPool<int>.Shared.Rent(len);
-                float[] zArr = ArrayPool<float>.Shared.Rent(len + 1);
+                var floatPool = BuildArrayPools.Get<float>();
+                var intPool = BuildArrayPools.Get<int>();
+                float[] fArr = floatPool.Rent(len);
+                float[] dArr = floatPool.Rent(len);
+                int[] vArr = intPool.Rent(len);
+                float[] zArr = floatPool.Rent(len + 1);
                 try
                 {
                     Span<float> f = fArr.AsSpan(0, len);
@@ -864,10 +872,10 @@ public sealed class EsdfField
                 }
                 finally
                 {
-                    ArrayPool<float>.Shared.Return(zArr);
-                    ArrayPool<int>.Shared.Return(vArr);
-                    ArrayPool<float>.Shared.Return(dArr);
-                    ArrayPool<float>.Shared.Return(fArr);
+                    floatPool.Return(zArr);
+                    intPool.Return(vArr);
+                    floatPool.Return(dArr);
+                    floatPool.Return(fArr);
                 }
             });
         }

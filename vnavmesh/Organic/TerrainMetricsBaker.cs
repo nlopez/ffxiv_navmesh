@@ -16,11 +16,14 @@ public static class TerrainMetricsBaker
         if (chf.dist == null || chf.spanCount <= 0 || pmesh.npolys <= 0 || chf.width <= 0 || chf.height <= 0)
             return;
 
-        float[] spanRoughness = ArrayPool<float>.Shared.Rent(chf.spanCount);
-        float[] spanCurbHeight = ArrayPool<float>.Shared.Rent(chf.spanCount);
-        Vector3[] spanNormals = ArrayPool<Vector3>.Shared.Rent(chf.spanCount);
-        bool[] hasSpanSem = ArrayPool<bool>.Shared.Rent(chf.spanCount);
-        float[] spanPreciseY = ArrayPool<float>.Shared.Rent(chf.spanCount);
+        var floatPool = BuildArrayPools.Get<float>();
+        var vecPool = BuildArrayPools.Get<Vector3>();
+        var boolPool = BuildArrayPools.Get<bool>();
+        float[] spanRoughness = floatPool.Rent(chf.spanCount);
+        float[] spanCurbHeight = floatPool.Rent(chf.spanCount);
+        Vector3[] spanNormals = vecPool.Rent(chf.spanCount);
+        bool[] hasSpanSem = boolPool.Rent(chf.spanCount);
+        float[] spanPreciseY = floatPool.Rent(chf.spanCount);
 
         try
         {
@@ -218,11 +221,11 @@ public static class TerrainMetricsBaker
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(spanRoughness);
-            ArrayPool<float>.Shared.Return(spanCurbHeight);
-            ArrayPool<Vector3>.Shared.Return(spanNormals);
-            ArrayPool<bool>.Shared.Return(hasSpanSem);
-            ArrayPool<float>.Shared.Return(spanPreciseY);
+            floatPool.Return(spanRoughness);
+            floatPool.Return(spanCurbHeight);
+            vecPool.Return(spanNormals);
+            boolPool.Return(hasSpanSem);
+            floatPool.Return(spanPreciseY);
         }
     }
 
@@ -237,7 +240,8 @@ public static class TerrainMetricsBaker
     {
         int w = chf.width;
         int h = chf.height;
-        float[] spanIntraVar = ArrayPool<float>.Shared.Rent(chf.spanCount);
+        var floatPool = BuildArrayPools.Get<float>();
+        float[] spanIntraVar = floatPool.Rent(chf.spanCount);
 
         try
         {
@@ -371,7 +375,7 @@ public static class TerrainMetricsBaker
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(spanIntraVar);
+            floatPool.Return(spanIntraVar);
         }
     }
 

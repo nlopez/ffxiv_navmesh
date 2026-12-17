@@ -137,7 +137,8 @@ public sealed class GpuJumpFlood : IDisposable
         bool hasAnySeed = false;
 
         int maskLen = Grid2DRes * Grid2DRes;
-        uint[] seedMask = ArrayPool<uint>.Shared.Rent(maskLen);
+        var pool = BuildArrayPools.Get<uint>();
+        uint[] seedMask = pool.Rent(maskLen);
         try
         {
             Array.Clear(seedMask, 0, maskLen);
@@ -227,7 +228,7 @@ public sealed class GpuJumpFlood : IDisposable
         }
         finally
         {
-            ArrayPool<uint>.Shared.Return(seedMask);
+            pool.Return(seedMask);
         }
     }
 
@@ -374,7 +375,8 @@ public sealed class GpuJumpFlood : IDisposable
 
         int totalVoxels = nx * slabY * nx;
         int wordCount = (totalVoxels + 31) / 32;
-        uint[] seedBits = ArrayPool<uint>.Shared.Rent(wordCount);
+        var pool = BuildArrayPools.Get<uint>();
+        uint[] seedBits = pool.Rent(wordCount);
         try
         {
             Array.Clear(seedBits, 0, wordCount);
@@ -501,7 +503,7 @@ public sealed class GpuJumpFlood : IDisposable
         }
         finally
         {
-            ArrayPool<uint>.Shared.Return(seedBits);
+            pool.Return(seedBits);
         }
     }
 
@@ -658,11 +660,13 @@ public sealed class GpuJumpFlood : IDisposable
     {
         const float Inf = 1e20f;
         int total = res * res;
-        float[] grid = ArrayPool<float>.Shared.Rent(total);
-        float[] f = ArrayPool<float>.Shared.Rent(res);
-        float[] d = ArrayPool<float>.Shared.Rent(res);
-        int[] v = ArrayPool<int>.Shared.Rent(res);
-        float[] z = ArrayPool<float>.Shared.Rent(res + 1);
+        var floatPool = BuildArrayPools.Get<float>();
+        var intPool = BuildArrayPools.Get<int>();
+        float[] grid = floatPool.Rent(total);
+        float[] f = floatPool.Rent(res);
+        float[] d = floatPool.Rent(res);
+        int[] v = intPool.Rent(res);
+        float[] z = floatPool.Rent(res + 1);
 
         try
         {
@@ -724,11 +728,11 @@ public sealed class GpuJumpFlood : IDisposable
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(z);
-            ArrayPool<int>.Shared.Return(v);
-            ArrayPool<float>.Shared.Return(d);
-            ArrayPool<float>.Shared.Return(f);
-            ArrayPool<float>.Shared.Return(grid);
+            floatPool.Return(z);
+            intPool.Return(v);
+            floatPool.Return(d);
+            floatPool.Return(f);
+            floatPool.Return(grid);
         }
     }
 
@@ -738,11 +742,13 @@ public sealed class GpuJumpFlood : IDisposable
         int total = sizeXZ * sizeY * sizeXZ;
         int maxN = Math.Max(sizeXZ, sizeY);
 
-        float[] grid = ArrayPool<float>.Shared.Rent(total);
-        float[] f = ArrayPool<float>.Shared.Rent(maxN);
-        float[] d = ArrayPool<float>.Shared.Rent(maxN);
-        int[] v = ArrayPool<int>.Shared.Rent(maxN);
-        float[] z = ArrayPool<float>.Shared.Rent(maxN + 1);
+        var floatPool = BuildArrayPools.Get<float>();
+        var intPool = BuildArrayPools.Get<int>();
+        float[] grid = floatPool.Rent(total);
+        float[] f = floatPool.Rent(maxN);
+        float[] d = floatPool.Rent(maxN);
+        int[] v = intPool.Rent(maxN);
+        float[] z = floatPool.Rent(maxN + 1);
 
         try
         {
@@ -837,11 +843,11 @@ public sealed class GpuJumpFlood : IDisposable
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(z);
-            ArrayPool<int>.Shared.Return(v);
-            ArrayPool<float>.Shared.Return(d);
-            ArrayPool<float>.Shared.Return(f);
-            ArrayPool<float>.Shared.Return(grid);
+            floatPool.Return(z);
+            intPool.Return(v);
+            floatPool.Return(d);
+            floatPool.Return(f);
+            floatPool.Return(grid);
         }
     }
 

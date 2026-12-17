@@ -287,7 +287,8 @@ internal static class FastRecast
         int xSize = chf.width;
         int zSize = chf.height;
         var mspans = MemoryMarshal.Cast<RcCompactSpan, MutableCompactSpan>(chf.spans.AsSpan());
-        byte[] dist = ArrayPool<byte>.Shared.Rent(spanCount);
+        var distPool = BuildArrayPools.Get<byte>();
+        byte[] dist = distPool.Rent(spanCount);
         try
         {
             Array.Fill(dist, (byte)255, 0, spanCount);
@@ -460,7 +461,7 @@ internal static class FastRecast
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(dist);
+            distPool.Return(dist);
         }
     }
 
@@ -475,7 +476,8 @@ internal static class FastRecast
         int spanCount = chf.spanCount;
         int w = chf.width;
         int h = chf.height;
-        int[] src = ArrayPool<int>.Shared.Rent(spanCount);
+        var srcPool = BuildArrayPools.Get<int>();
+        int[] src = srcPool.Rent(spanCount);
         int[] dst = new int[spanCount];
 
         try
@@ -690,7 +692,7 @@ internal static class FastRecast
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(src);
+            srcPool.Return(src);
         }
     }
 
@@ -707,14 +709,16 @@ internal static class FastRecast
         int borderSize = chf.borderSize;
         int spanCount = chf.spanCount;
 
-        int[] srcReg = ArrayPool<int>.Shared.Rent(spanCount);
-        int[] srcDist = ArrayPool<int>.Shared.Rent(spanCount);
+        var intPool = BuildArrayPools.Get<int>();
+        var entryPool = BuildArrayPools.Get<RcLevelStackEntry>();
+        int[] srcReg = intPool.Rent(spanCount);
+        int[] srcDist = intPool.Rent(spanCount);
 
         const int NB_STACKS = 8;
         int maxBucket = Math.Max(0, chf.maxDistance >> 1);
-        int[] bucketCounts = ArrayPool<int>.Shared.Rent(maxBucket + 1);
-        int[] bucketOffsets = ArrayPool<int>.Shared.Rent(maxBucket + 2);
-        RcLevelStackEntry[] sortedEntries = ArrayPool<RcLevelStackEntry>.Shared.Rent(Math.Max(1, spanCount));
+        int[] bucketCounts = intPool.Rent(maxBucket + 1);
+        int[] bucketOffsets = intPool.Rent(maxBucket + 2);
+        RcLevelStackEntry[] sortedEntries = entryPool.Rent(Math.Max(1, spanCount));
         var dirtyEntries = new List<RcDirtyEntry>(256);
 
         try
@@ -878,11 +882,11 @@ internal static class FastRecast
         }
         finally
         {
-            ArrayPool<RcLevelStackEntry>.Shared.Return(sortedEntries);
-            ArrayPool<int>.Shared.Return(bucketOffsets);
-            ArrayPool<int>.Shared.Return(bucketCounts);
-            ArrayPool<int>.Shared.Return(srcDist);
-            ArrayPool<int>.Shared.Return(srcReg);
+            entryPool.Return(sortedEntries);
+            intPool.Return(bucketOffsets);
+            intPool.Return(bucketCounts);
+            intPool.Return(srcDist);
+            intPool.Return(srcReg);
         }
     }
 
@@ -900,7 +904,8 @@ internal static class FastRecast
         int spanCount = chf.spanCount;
         int id = 1;
 
-        int[] srcReg = ArrayPool<int>.Shared.Rent(spanCount);
+        var intPool = BuildArrayPools.Get<int>();
+        int[] srcReg = intPool.Rent(spanCount);
         int nsweeps = Math.Max(w, h);
         var sweeps = new SweepSpan[nsweeps];
         int[] prev = new int[1024];
@@ -1018,7 +1023,7 @@ internal static class FastRecast
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(srcReg);
+            intPool.Return(srcReg);
         }
     }
 
@@ -1033,7 +1038,8 @@ internal static class FastRecast
         int spanCount = chf.spanCount;
         int id = 1;
 
-        int[] srcReg = ArrayPool<int>.Shared.Rent(spanCount);
+        var intPool = BuildArrayPools.Get<int>();
+        int[] srcReg = intPool.Rent(spanCount);
         int nsweeps = Math.Max(w, h);
         var sweeps = new SweepSpan[nsweeps];
         int[] prev = new int[1024];
@@ -1154,7 +1160,7 @@ internal static class FastRecast
         }
         finally
         {
-            ArrayPool<int>.Shared.Return(srcReg);
+            intPool.Return(srcReg);
         }
     }
 
