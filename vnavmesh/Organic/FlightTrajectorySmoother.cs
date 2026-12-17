@@ -409,11 +409,14 @@ public static class FlightTrajectorySmoother
         worstD = float.MaxValue;
 
         float segXZ = FlatDist(a, b);
-        if (segXZ < 1.5f)
+        float segLen = Vector3.Distance(a, b);
+        float absDY = MathF.Abs(a.Y - b.Y);
+        if (segXZ < 1.5f && absDY < 1.5f)
             return false;
 
-        float startT = segXZ > 16.0f ? 1f - 16.0f / segXZ : 0f;
-        int steps = Math.Clamp((int)MathF.Ceiling(MathF.Min(segXZ, 16.0f) / 0.75f), 4, 20);
+        float tailLen = MathF.Min(segLen, 16.0f);
+        float startT = segLen > 16.0f ? 1f - 16.0f / segLen : 0f;
+        int steps = Math.Clamp((int)MathF.Ceiling(tailLen / 0.75f), 4, 24);
         float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
         bool hasObstacle = false;
 
@@ -421,27 +424,53 @@ public static class FlightTrajectorySmoother
         {
             float t = startT + (1f - startT) * (s / (float)steps);
             var p = Vector3.Lerp(a, b, t);
-            float distToEndXZ = FlatDist(p, b);
-            float heightAboveGoal = p.Y - b.Y;
-            if (distToEndXZ <= 1.2f || FlatDist(p, a) <= 0.5f || heightAboveGoal <= 0.9f)
+            if (Vector3.Distance(p, a) <= 0.5f)
                 continue;
+
+            float distToEndXZ = FlatDist(p, b);
+            float distToEnd3D = Vector3.Distance(p, b);
+            float heightAboveGoal = p.Y - b.Y;
 
             bool hit = false;
             float sampleD = 0f;
-            if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(p, out float d3))
+            if (heightAboveGoal < -0.35f)
             {
-                sampleD = d3;
-                // Account for the floor voxel layer where 3D ESDF rises roughly as (h - cellY * 0.5)
-                if (heightAboveGoal >= 1.8f && d3 < MathF.Min(0.75f, (heightAboveGoal - 1.1f) * 0.65f))
-                    hit = true;
-                else if (d3 < 0.35f && esdf.Has2D && esdf.Sample2D(p, out float d2, out _) && d2 < 0.15f)
-                    hit = true;
-            }
+                if (distToEnd3D <= 1.2f)
+                    continue;
 
-            if (!hit && heightAboveGoal >= cellY + 0.3f && !IsEmpty(volume, p))
+                if (!IsEmpty(volume, p))
+                {
+                    hit = true;
+                    sampleD = 0f;
+                }
+                else if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(p, out float d3Below) && d3Below < 0.35f)
+                {
+                    hit = true;
+                    sampleD = d3Below;
+                }
+            }
+            else
             {
-                hit = true;
-                sampleD = 0f;
+                if (heightAboveGoal <= 0.9f)
+                    continue;
+                if (distToEndXZ <= 1.2f && heightAboveGoal <= cellY + 0.3f)
+                    continue;
+
+                if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(p, out float d3))
+                {
+                    sampleD = d3;
+                    // Account for the floor voxel layer where 3D ESDF rises roughly as (h - cellY * 0.5)
+                    if (heightAboveGoal >= 1.8f && d3 < MathF.Min(0.75f, (heightAboveGoal - 1.1f) * 0.65f))
+                        hit = true;
+                    else if (d3 < 0.35f && esdf.Has2D && esdf.Sample2D(p, out float d2, out _) && d2 < 0.15f)
+                        hit = true;
+                }
+
+                if (!hit && heightAboveGoal >= cellY + 0.3f && !IsEmpty(volume, p))
+                {
+                    hit = true;
+                    sampleD = 0f;
+                }
             }
 
             if (hit && (!hasObstacle || sampleD < worstD))

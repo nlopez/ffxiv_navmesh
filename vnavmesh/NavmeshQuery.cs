@@ -303,6 +303,12 @@ public class NavmeshQuery
 		}
 
 		var timer = Timer.Create();
+		if (!IsGroundGoalVoxelDirectlyAccessible(targetPos, endVoxel)
+			&& TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult))
+		{
+			return coveredResult;
+		}
+
 		var voxelPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
 		bool usedFallback = false;
 		if (flightProfile != null && !VolumeQuery.ReachedGoal)
@@ -384,37 +390,42 @@ public class NavmeshQuery
 			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel)
 			: rawPts;
 
-		if (reachedGoal && pts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1])
-			&& TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 25.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior))
+		if (reachedGoal && pts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1]))
 		{
-			var hybridWaypoints = new List<Waypoint>(obsAirEndIdx + obsGroundTail.Count + 3);
-			for (int i = 0; i <= obsAirEndIdx; ++i)
-				hybridWaypoints.Add(new(pts[i]));
-			if (obsHoverPt.HasValue)
-				hybridWaypoints.Add(new(obsHoverPt.Value));
-			hybridWaypoints.Add(new(obsLandPos, Navmesh.AreaId.LandingTransition));
-			for (int i = 0; i < obsGroundTail.Count; ++i)
-				hybridWaypoints.Add(new(obsGroundTail[i]));
+			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior))
+			{
+				var hybridWaypoints = new List<Waypoint>(obsAirEndIdx + obsGroundTail.Count + 3);
+				for (int i = 0; i <= obsAirEndIdx; ++i)
+					hybridWaypoints.Add(new(pts[i]));
+				if (obsHoverPt.HasValue)
+					hybridWaypoints.Add(new(obsHoverPt.Value));
+				hybridWaypoints.Add(new(obsLandPos, Navmesh.AreaId.LandingTransition));
+				for (int i = 0; i < obsGroundTail.Count; ++i)
+					hybridWaypoints.Add(new(obsGroundTail[i]));
 
-			bool resultDispersed = targetDispersed || obsSnappedToExterior;
+				bool resultDispersed = targetDispersed || obsSnappedToExterior;
 
-			Service.Telemetry.RecordPathQuery(
-				"query.volume",
-				from,
-				to,
-				targetPos,
-				resultDispersed,
-				flying: true,
-				range,
-				avoidCenter,
-				avoidRadius,
-				timer.Value().TotalMilliseconds,
-				reachedGoal: true,
-				usedFallback,
-				rawPts,
-				hybridWaypoints.Select(w => w.Position).ToList());
+				Service.Telemetry.RecordPathQuery(
+					"query.volume",
+					from,
+					to,
+					targetPos,
+					resultDispersed,
+					flying: true,
+					range,
+					avoidCenter,
+					avoidRadius,
+					timer.Value().TotalMilliseconds,
+					reachedGoal: true,
+					usedFallback,
+					rawPts,
+					hybridWaypoints.Select(w => w.Position).ToList());
 
-			return new(hybridWaypoints, resultDispersed);
+				return new(hybridWaypoints, resultDispersed);
+			}
+
+			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult))
+				return obsCoveredResult;
 		}
 
 		Service.Telemetry.RecordPathQuery(
@@ -537,6 +548,279 @@ public class NavmeshQuery
 		return true;
 	}
 
+	private readonly record struct CoveredLandingCandidate(Vector3 LandPos, Vector3 AirPos, List<Vector3> GroundTail, float Cost);
+
+	private bool IsGroundGoalVoxelDirectlyAccessible(Vector3 targetPos, ulong endVoxel)
+	{
+		if (VolumeQuery == null || endVoxel == VoxelMap.InvalidVoxel)
+			return true;
+
+		var volume = VolumeQuery.Volume;
+		var leaf = volume.FindLeafVoxel(targetPos);
+		if (leaf.voxel != VoxelMap.InvalidVoxel && leaf.empty)
+			return true;
+
+		long pPolyRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 1.5f, halfExtentY: 2.0f, allowUnreachable: true);
+		Vector3? pOnMesh = pPolyRef != 0 ? FindNearestPointOnMeshPoly(targetPos, pPolyRef) : null;
+		if (pPolyRef == 0 || !pOnMesh.HasValue || Vector3.DistanceSquared(targetPos, pOnMesh.Value) > 2.5f * 2.5f)
+			return true;
+
+		var closest = VoxelSearch.FindClosestVoxelPoint(volume, endVoxel, targetPos, 0f);
+		float floorMinY = MathF.Min(targetPos.Y, pOnMesh.Value.Y);
+		float floorMaxY = MathF.Max(targetPos.Y, pOnMesh.Value.Y);
+		float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
+
+		if (closest.Y < floorMinY - 0.5f)
+			return false;
+
+		if (closest.Y > floorMaxY + cellY + 0.5f)
+		{
+			if (Esdf == null || !Esdf.Has3D || !Esdf.Sample3DDistance(new Vector3(targetPos.X, floorMaxY + 1.5f, targetPos.Z), out float headD) || headD < 0.65f)
+				return false;
+		}
+
+		if (closest.X != targetPos.X || closest.Z != targetPos.Z)
+		{
+			var interior = VoxelSearch.FindClosestVoxelPoint(volume, endVoxel, targetPos, 0.1f);
+			var targetRc = new Vector3(interior.X, pOnMesh.Value.Y, interior.Z).SystemToRecast();
+			var rayScratch = new List<long>(16);
+			var hit = new DtRaycastHit { path = rayScratch };
+			var status = MeshQuery.Raycast(pPolyRef, pOnMesh.Value.SystemToRecast(), targetRc, _filter, 0, ref hit, 0);
+			if (!status.Succeeded() || hit.t < 0.999f)
+				return false;
+		}
+
+		return true;
+	}
+
+	private bool TryBuildCoveredGroundLandingPath(
+		Vector3 from,
+		Vector3 to,
+		Vector3 targetPos,
+		bool targetDispersed,
+		ulong startVoxel,
+		bool useRaycast,
+		float range,
+		CancellationToken cancel,
+		Vector3? avoidCenter,
+		float avoidRadius,
+		in Organic.OrganicConfigSnapshot cfg,
+		Organic.FlightProfile? flightProfile,
+		Timer timer,
+		out PathQueryResult result)
+	{
+		result = default;
+		if (VolumeQuery == null)
+			return false;
+
+		if (!TryResolveWalkableGroundGoal(targetPos, range, out long walkGoalRef, out var walkGoalPos, out bool snappedToExterior))
+			return false;
+
+		var opt = new DtFindPathOption(DtDefaultQueryHeuristic.Default, 0, 0);
+		var corridor = new List<long>(64);
+		var straight = new List<DtStraightPath>(64);
+		var walkGoalRc = walkGoalPos.SystemToRecast();
+		bool resultDispersed = targetDispersed || snappedToExterior;
+
+		MeshQuery.FindNearestPoly(from.SystemToRecast(), new(1.0f, 1.5f, 1.0f), _reachableFilter, out long fromRef, out var fromRc, out bool fromOver);
+		if (fromRef != 0 && fromOver && MathF.Abs(from.Y - fromRc.Y) <= 1.2f)
+		{
+			var fromOnMesh = fromRc.RecastToSystem();
+			corridor.Clear();
+			MeshQuery.FindPath(fromRef, walkGoalRef, fromRc, walkGoalRc, _reachableFilter, ref corridor, opt);
+			if (corridor.Count > 0 && corridor[^1] == walkGoalRef)
+			{
+				straight.Clear();
+				if (!MeshQuery.FindStraightPath(fromRc, walkGoalRc, corridor, ref straight, 256, 0).Failed() && straight.Count > 0)
+				{
+					var directTail = BuildGroundTailFromStraight(fromOnMesh, walkGoalPos, straight, maxLength: 20.0f, out float directWalkLen);
+					if (directTail != null && directWalkLen <= 20.0f
+						&& (avoidRadius <= 0f || !avoidCenter.HasValue || !TailEntersAvoid(fromOnMesh, directTail, avoidCenter.Value, avoidRadius)))
+					{
+						var waypoints = new List<Waypoint>(directTail.Count + 1)
+						{
+							new(fromOnMesh, Navmesh.AreaId.LandingTransition)
+						};
+						for (int i = 0; i < directTail.Count; ++i)
+							waypoints.Add(new(directTail[i]));
+
+						var directPositions = waypoints.Select(w => w.Position).ToList();
+						Service.Telemetry.RecordPathQuery(
+							"query.volume",
+							from,
+							to,
+							targetPos,
+							resultDispersed,
+							flying: true,
+							range,
+							avoidCenter,
+							avoidRadius,
+							timer.Value().TotalMilliseconds,
+							reachedGoal: true,
+							usedFallback: false,
+							directPositions,
+							directPositions);
+
+						result = new(waypoints, resultDispersed);
+						return true;
+					}
+				}
+			}
+		}
+
+		var volume = VolumeQuery.Volume;
+		float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
+		var probeHalfExt = new RcVec3f(0.5f, 10.0f, 0.5f);
+		ReadOnlySpan<float> radii = [3.5f, 5.0f, 6.5f, 8.5f, 11.0f, 14.5f];
+		const int angleCount = 16;
+		float minSafeRangeDist = range > 0f ? MathF.Max(range + 1.1f, 3.8f) : 0f;
+
+		var candidates = new List<CoveredLandingCandidate>(radii.Length * angleCount);
+		for (int rIdx = 0; rIdx < radii.Length; ++rIdx)
+		{
+			float r = radii[rIdx];
+			for (int k = 0; k < angleCount; ++k)
+			{
+				float rad = k * (MathF.PI * 2f / angleCount);
+				var probe = new Vector3(walkGoalPos.X + MathF.Cos(rad) * r, walkGoalPos.Y, walkGoalPos.Z + MathF.Sin(rad) * r);
+				MeshQuery.FindNearestPoly(probe.SystemToRecast(), probeHalfExt, _reachableFilter, out long landRef, out var landRc, out bool isOverPoly);
+				if (landRef == 0 || !isOverPoly)
+					continue;
+
+				var flr = landRc.RecastToSystem();
+				if (MathF.Abs(flr.Y - walkGoalPos.Y) > 10.0f)
+					continue;
+
+				float esdf2 = 1.0f;
+				if (Esdf != null && Esdf.Has2D && (!Esdf.Sample2D(flr, out esdf2, out _) || esdf2 < 0.45f))
+					continue;
+
+				if (!TryFindClearAirAbove(volume, flr, cellY, out var candAir))
+					continue;
+
+				if (Esdf != null && Esdf.Has3D && (!Esdf.Sample3DDistance(candAir, out float esdf3) || esdf3 < 0.9f))
+					continue;
+
+				if (avoidRadius > 0f && avoidCenter.HasValue && FlatDistXZ(flr, avoidCenter.Value) < avoidRadius)
+					continue;
+
+				corridor.Clear();
+				MeshQuery.FindPath(landRef, walkGoalRef, landRc, walkGoalRc, _reachableFilter, ref corridor, opt);
+				if (corridor.Count == 0 || corridor[^1] != walkGoalRef)
+					continue;
+
+				straight.Clear();
+				if (MeshQuery.FindStraightPath(landRc, walkGoalRc, corridor, ref straight, 256, 0).Failed() || straight.Count == 0)
+					continue;
+
+				var tail = BuildGroundTailFromStraight(flr, walkGoalPos, straight, maxLength: 40.0f, out float walkLen);
+				if (tail == null)
+					continue;
+
+				if (avoidRadius > 0f && avoidCenter.HasValue && TailEntersAvoid(flr, tail, avoidCenter.Value, avoidRadius))
+					continue;
+
+				bool sky1 = volume.FindLeafVoxel(candAir + new Vector3(0f, 2f, 0f)).empty;
+				bool sky2 = sky1 && volume.FindLeafVoxel(candAir + new Vector3(0f, 4f, 0f)).empty;
+				float closePenalty = minSafeRangeDist > 0f && FlatDistXZ(flr, targetPos) < minSafeRangeDist ? 4.0f : 0f;
+				float openBonus = MathF.Min(esdf2, 2.0f) * 0.05f + (sky1 ? 0.15f : 0f) + (sky2 ? 0.15f : 0f);
+				float cost = Vector3.Distance(from, flr) / 20.0f + walkLen / 12.0f + closePenalty - openBonus;
+
+				candidates.Add(new(flr, candAir, tail, cost));
+			}
+		}
+
+		if (candidates.Count == 0)
+			return false;
+
+		candidates.Sort((a, b) => a.Cost.CompareTo(b.Cost));
+
+		var failedLandPositions = new List<Vector3>(3);
+		for (int i = 0; i < candidates.Count && failedLandPositions.Count < 3; ++i)
+		{
+			var cand = candidates[i];
+			bool tooCloseToFailed = false;
+			for (int f = 0; f < failedLandPositions.Count; ++f)
+			{
+				if (FlatDistXZ(cand.LandPos, failedLandPositions[f]) < 2.5f)
+				{
+					tooCloseToFailed = true;
+					break;
+				}
+			}
+			if (tooCloseToFailed)
+				continue;
+
+			ulong landVoxel = volume.FindLeafVoxel(cand.AirPos).voxel;
+			if (landVoxel == VoxelMap.InvalidVoxel)
+				continue;
+
+			var airVoxelPath = VolumeQuery.FindPath(startVoxel, landVoxel, from, cand.AirPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
+			bool usedFallback = false;
+			if (flightProfile != null && !VolumeQuery.ReachedGoal)
+			{
+				var fallbackPath = VolumeQuery.FindPath(startVoxel, landVoxel, from, cand.AirPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
+				if (fallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || airVoxelPath.Count == 0))
+				{
+					airVoxelPath = fallbackPath;
+					usedFallback = true;
+				}
+			}
+
+			if (!VolumeQuery.ReachedGoal || airVoxelPath.Count == 0)
+			{
+				failedLandPositions.Add(cand.LandPos);
+				continue;
+			}
+
+			var rawAirPts = airVoxelPath.Select(r => r.p).ToList();
+			if (Vector3.DistanceSquared(rawAirPts[^1], cand.AirPos) > 0.25f)
+				rawAirPts.Add(cand.AirPos);
+			rawAirPts.Add(cand.LandPos);
+
+			var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
+				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel)
+				: rawAirPts;
+
+			if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, airPts[^2], airPts[^1]))
+				airPts = rawAirPts;
+
+			var hybridWaypoints = new List<Waypoint>(airPts.Count + cand.GroundTail.Count);
+			for (int k = 0; k < airPts.Count - 1; ++k)
+				hybridWaypoints.Add(new(airPts[k]));
+			hybridWaypoints.Add(new(cand.LandPos, Navmesh.AreaId.LandingTransition));
+			for (int k = 0; k < cand.GroundTail.Count; ++k)
+				hybridWaypoints.Add(new(cand.GroundTail[k]));
+
+			var rawCombined = new List<Vector3>(rawAirPts.Count + cand.GroundTail.Count);
+			rawCombined.AddRange(rawAirPts);
+			rawCombined.AddRange(cand.GroundTail);
+
+			var finalCombined = hybridWaypoints.Select(w => w.Position).ToList();
+
+			Service.Telemetry.RecordPathQuery(
+				"query.volume",
+				from,
+				to,
+				targetPos,
+				resultDispersed,
+				flying: true,
+				range,
+				avoidCenter,
+				avoidRadius,
+				timer.Value().TotalMilliseconds,
+				reachedGoal: true,
+				usedFallback,
+				rawCombined,
+				finalCombined);
+
+			result = new(hybridWaypoints, resultDispersed);
+			return true;
+		}
+
+		return false;
+	}
+
 	private bool TryBuildObstructedLandingTail(
 		Vector3 targetPos,
 		float range,
@@ -566,7 +850,18 @@ public class NavmeshQuery
 		if (!TryResolveWalkableGroundGoal(targetPos, range, out long walkGoalRef, out var walkGoalPos, out snappedToExterior))
 			return false;
 
-		int minIdx = Math.Max(0, maxAnchorIdx - 4);
+		int minIdx = maxAnchorIdx;
+		int stepsBack = 0;
+		float backDist = 0f;
+		while (minIdx > 0 && stepsBack < 12)
+		{
+			float seg = Vector3.Distance(airPts[minIdx - 1], airPts[minIdx]);
+			if (stepsBack >= 4 && backDist + seg > 35.0f)
+				break;
+			backDist += seg;
+			--minIdx;
+			++stepsBack;
+		}
 		int anchorCount = maxAnchorIdx - minIdx + 1;
 		Span<float> airPrefixDist = stackalloc float[anchorCount];
 		airPrefixDist[0] = 0f;
@@ -579,10 +874,10 @@ public class NavmeshQuery
 		var corridor = new List<long>(64);
 		var straight = new List<DtStraightPath>(64);
 		var walkGoalRc = walkGoalPos.SystemToRecast();
-		var probeHalfExt = new RcVec3f(0.5f, 4.0f, 0.5f);
+		var probeHalfExt = new RcVec3f(0.5f, 10.0f, 0.5f);
 
-		var probeList = new List<Vector3>(70);
-		ReadOnlySpan<float> radii = [3.5f, 5.0f, 6.5f, 8.5f];
+		var probeList = new List<Vector3>(112);
+		ReadOnlySpan<float> radii = [3.5f, 5.0f, 6.5f, 8.5f, 11.0f, 14.5f];
 		const int angleCount = 16;
 		for (int rIdx = 0; rIdx < radii.Length; ++rIdx)
 		{
@@ -624,7 +919,7 @@ public class NavmeshQuery
 				continue;
 
 			var flr = landRc.RecastToSystem();
-			if (MathF.Abs(flr.Y - walkGoalPos.Y) > 3.5f)
+			if (MathF.Abs(flr.Y - walkGoalPos.Y) > 10.0f)
 				continue;
 
 			float esdf2 = 1.0f;
@@ -1019,6 +1314,7 @@ public class NavmeshQuery
 		ulong res = VoxelMap.InvalidVoxel;
 		var rayScratch = pPolyRef != 0 ? new List<long>(16) : null;
 		var pMeshRc = pOnMesh.HasValue ? pOnMesh.Value.SystemToRecast() : default;
+		float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
 
 		foreach (var v in volume.RootTile.EnumerateLeafVoxels(p - halfExtent, p + halfExtent))
 		{
@@ -1034,15 +1330,33 @@ public class NavmeshQuery
 			if (d.Y < 0f)
 				dist += 400f;
 
-			if (movedXZ && pPolyRef != 0 && pOnMesh.HasValue)
+			if (pPolyRef != 0 && pOnMesh.HasValue)
 			{
-				var interior = VoxelSearch.FindClosestVoxelPoint(volume, v.index, p, 0.1f);
-				var targetRc = new Vector3(interior.X, pOnMesh.Value.Y, interior.Z).SystemToRecast();
-				rayScratch!.Clear();
-				var hit = new DtRaycastHit { path = rayScratch };
-				var status = MeshQuery.Raycast(pPolyRef, pMeshRc, targetRc, _filter, 0, ref hit, 0);
-				if (!status.Succeeded() || hit.t < 0.999f)
-					dist += 10000f;
+				float floorMinY = MathF.Min(p.Y, pOnMesh.Value.Y);
+				float floorMaxY = MathF.Max(p.Y, pOnMesh.Value.Y);
+				bool belowFloor = closest.Y < floorMinY - 0.5f;
+				if (belowFloor)
+				{
+					dist += 50000f;
+				}
+				else if (movedXZ)
+				{
+					var interior = VoxelSearch.FindClosestVoxelPoint(volume, v.index, p, 0.1f);
+					var targetRc = new Vector3(interior.X, pOnMesh.Value.Y, interior.Z).SystemToRecast();
+					rayScratch!.Clear();
+					var hit = new DtRaycastHit { path = rayScratch };
+					var status = MeshQuery.Raycast(pPolyRef, pMeshRc, targetRc, _filter, 0, ref hit, 0);
+					if (!status.Succeeded() || hit.t < 0.999f)
+						dist += 10000f;
+				}
+				else if (closest.Y > floorMaxY + cellY + 0.5f)
+				{
+					bool blockedAbove = Esdf != null && Esdf.Has3D
+						? (Esdf.Sample3DDistance(new Vector3(p.X, floorMaxY + 1.5f, p.Z), out float headD) && headD < 0.65f)
+						: closest.Y > floorMaxY + cellY * 1.5f;
+					if (blockedAbove)
+						dist += 10000f;
+				}
 			}
 
 			if (dist < minDist)
