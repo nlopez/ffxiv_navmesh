@@ -400,6 +400,61 @@ public static class FlightTrajectorySmoother
         return false;
     }
 
+    public static bool HasFinalDescentObstacle(VoxelMap volume, Gpu.EsdfField? esdf, Vector3 a, Vector3 b)
+        => HasFinalDescentObstacle(volume, esdf, a, b, out _, out _);
+
+    public static bool HasFinalDescentObstacle(VoxelMap volume, Gpu.EsdfField? esdf, Vector3 a, Vector3 b, out Vector3 worstPt, out float worstD)
+    {
+        worstPt = default;
+        worstD = float.MaxValue;
+
+        float segXZ = FlatDist(a, b);
+        if (segXZ < 1.5f)
+            return false;
+
+        float startT = segXZ > 16.0f ? 1f - 16.0f / segXZ : 0f;
+        int steps = Math.Clamp((int)MathF.Ceiling(MathF.Min(segXZ, 16.0f) / 0.75f), 4, 20);
+        float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
+        bool hasObstacle = false;
+
+        for (int s = 1; s < steps; ++s)
+        {
+            float t = startT + (1f - startT) * (s / (float)steps);
+            var p = Vector3.Lerp(a, b, t);
+            float distToEndXZ = FlatDist(p, b);
+            float heightAboveGoal = p.Y - b.Y;
+            if (distToEndXZ <= 1.2f || FlatDist(p, a) <= 0.5f || heightAboveGoal <= 0.9f)
+                continue;
+
+            bool hit = false;
+            float sampleD = 0f;
+            if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(p, out float d3))
+            {
+                sampleD = d3;
+                // Account for the floor voxel layer where 3D ESDF rises roughly as (h - cellY * 0.5)
+                if (heightAboveGoal >= 1.8f && d3 < MathF.Min(0.75f, (heightAboveGoal - 1.1f) * 0.65f))
+                    hit = true;
+                else if (d3 < 0.35f && esdf.Has2D && esdf.Sample2D(p, out float d2, out _) && d2 < 0.15f)
+                    hit = true;
+            }
+
+            if (!hit && heightAboveGoal >= cellY + 0.3f && !IsEmpty(volume, p))
+            {
+                hit = true;
+                sampleD = 0f;
+            }
+
+            if (hit && (!hasObstacle || sampleD < worstD))
+            {
+                worstD = sampleD;
+                worstPt = p;
+                hasObstacle = true;
+            }
+        }
+
+        return hasObstacle;
+    }
+
     private static void TryDetourFinalSegmentObstacle(
         VoxelMap volume,
         Gpu.EsdfField esdf,
@@ -415,42 +470,19 @@ public static class FlightTrajectorySmoother
         if (segXZ is < 2.5f or > 16.0f)
             return;
 
-        int steps = Math.Clamp((int)MathF.Ceiling(segXZ / 1.0f), 3, 12);
-        Vector3 worstPt = default;
-        float worstD = float.MaxValue;
-        bool hasObstacle = false;
-
-        for (int s = 1; s < steps; ++s)
-        {
-            float t = s / (float)steps;
-            var p = Vector3.Lerp(a, b, t);
-            float distToEndXZ = FlatDist(p, b);
-            float heightAboveGoal = p.Y - b.Y;
-            if (distToEndXZ <= 1.2f || FlatDist(p, a) <= 0.5f || heightAboveGoal <= 0.9f)
-                continue;
-
-            if (esdf.Sample3DDistance(p, out float d))
-            {
-                float threshold = MathF.Min(0.75f, heightAboveGoal * 0.45f);
-                if (d < threshold && d < worstD)
-                {
-                    worstD = d;
-                    worstPt = p;
-                    hasObstacle = true;
-                }
-            }
-        }
-
-        if (!hasObstacle)
+        if (!HasFinalDescentObstacle(volume, esdf, a, b, out var worstPt, out float worstD))
             return;
 
         var dirXZ = new Vector2((b.X - a.X) / segXZ, (b.Z - a.Z) / segXZ);
         var perpXZ = new Vector2(-dirXZ.Y, dirXZ.X);
         var aCheck = pts.Count == 2 ? startAnchor : a;
         float worstDistToEnd = FlatDist(worstPt, b);
-        float candY = MathF.Min(worstPt.Y, b.Y + MathF.Max(1.6f, worstDistToEnd * 0.45f));
+        float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
+        float minAirY = b.Y + MathF.Max(cellY + 0.35f, 2.35f);
+        float candY = MathF.Max(minAirY, MathF.Min(worstPt.Y, b.Y + MathF.Max(2.35f, worstDistToEnd * 0.45f)));
+        float maxLiftY = MathF.Max(a.Y + 0.5f, b.Y + cellY + 1.5f);
 
-        ReadOnlySpan<float> lateralOffsets = [1.8f, -1.8f, 2.6f, -2.6f, 3.5f, -3.5f];
+        ReadOnlySpan<float> lateralOffsets = [1.8f, -1.8f, 2.6f, -2.6f, 3.5f, -3.5f, 4.5f, -4.5f];
         Vector3 bestCand = default;
         float bestD = -1f;
 
@@ -458,17 +490,34 @@ public static class FlightTrajectorySmoother
         {
             float off = lateralOffsets[i];
             var cand = new Vector3(worstPt.X + perpXZ.X * off, candY, worstPt.Z + perpXZ.Y * off);
+            if (!IsEmpty(volume, cand))
+            {
+                var leaf = volume.FindLeafVoxel(cand);
+                if (leaf.voxel == VoxelMap.InvalidVoxel || leaf.empty)
+                    continue;
+
+                float raisedY = volume.VoxelBounds(leaf.voxel, 0f).max.Y + 0.35f;
+                if (raisedY > maxLiftY)
+                    continue;
+
+                cand.Y = raisedY;
+            }
+
+            if (!IsEmpty(volume, cand))
+                continue;
+
             if (!esdf.Sample3DDistance(cand, out float candD) || candD < MathF.Max(0.9f, worstD + 0.65f))
                 continue;
 
             if (candD <= bestD)
                 continue;
 
-            if (IsEmpty(volume, cand)
-                && HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
+            if (HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
                 && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
                 && HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
-                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true))
+                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true)
+                && !HasFinalDescentObstacle(volume, esdf, aCheck, cand)
+                && !HasFinalDescentObstacle(volume, esdf, cand, b))
             {
                 bestD = candD;
                 bestCand = cand;
