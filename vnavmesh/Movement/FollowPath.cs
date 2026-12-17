@@ -520,13 +520,13 @@ public class FollowPath : IDisposable
 
 			if (_manager.Query is { } query)
 			{
-				var nearest = query.FindNearestPointOnMesh(finalPos, halfExtentXZ: 1.0f, halfExtentY: 1.75f, allowUnreachable: true);
+				var nearest = query.FindNearestPointOnMesh(finalPos, halfExtentXZ: 1.5f, halfExtentY: 1.75f, allowUnreachable: true);
 				if (nearest.HasValue)
 				{
 					float dx = finalPos.X - nearest.Value.X;
 					float dz = finalPos.Z - nearest.Value.Z;
 					float dy = finalPos.Y - nearest.Value.Y;
-					if (dx * dx + dz * dz <= 1.0f && dy is >= -0.75f and <= 1.75f)
+					if (dx * dx + dz * dz <= 1.5f * 1.5f && dy is >= -0.75f and <= 1.75f)
 					{
 						_cachedLandingTargetIsGround = true;
 						_cachedLandingFloorPos = nearest.Value;
