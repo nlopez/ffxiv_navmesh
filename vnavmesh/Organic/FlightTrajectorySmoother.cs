@@ -309,11 +309,56 @@ public static class FlightTrajectorySmoother
         Vector3? avoidCenter,
         float avoidRadius)
     {
-        var a = pts[^2];
         var b = pts[^1];
+
+        // Collapse redundant overhead drop-in elbows directly above a ground target
+        while (pts.Count >= 3)
+        {
+            var last = pts[^2];
+            if (FlatDist(last, b) >= 4.5f || last.Y <= b.Y + 1.5f)
+                break;
+
+            var prev = pts[^3];
+            var prevCheck = pts.Count == 3 ? startAnchor : prev;
+
+            if (FlatDist(prev, b) > 6.0f
+                && TryFindLandingFlarePoint(volume, esdf, prev, prevCheck, b, endAnchor, avoidCenter, avoidRadius, out var flareCand))
+            {
+                pts[^2] = flareCand;
+                return;
+            }
+
+            if (HasClearLine(volume, prevCheck, endAnchor, avoidCenter, avoidRadius)
+                && HasSafeApproachClearance(esdf, prevCheck, endAnchor, b, goalIsGround: true))
+            {
+                pts.RemoveAt(pts.Count - 2);
+                continue;
+            }
+
+            break;
+        }
+
+        var a = pts[^2];
+        var aCheck = pts.Count == 2 ? startAnchor : a;
+        if (TryFindLandingFlarePoint(volume, esdf, a, aCheck, b, endAnchor, avoidCenter, avoidRadius, out var cand))
+            pts.Insert(pts.Count - 1, cand);
+    }
+
+    private static bool TryFindLandingFlarePoint(
+        VoxelMap volume,
+        Gpu.EsdfField? esdf,
+        Vector3 a,
+        Vector3 aCheck,
+        Vector3 b,
+        Vector3 endAnchor,
+        Vector3? avoidCenter,
+        float avoidRadius,
+        out Vector3 flarePoint)
+    {
+        flarePoint = default;
         float segXZ = FlatDist(a, b);
         if (segXZ <= 6.0f)
-            return;
+            return false;
 
         float dy = a.Y - b.Y;
         float backDist = MathF.Min(5.5f, segXZ * 0.42f);
@@ -324,9 +369,8 @@ public static class FlightTrajectorySmoother
 
         float minFlareY = b.Y + MathF.Max(1.65f, backDist * 0.30f);
         if (chordY <= minFlareY + 0.45f)
-            return;
+            return false;
 
-        var aCheck = pts.Count == 2 ? startAnchor : a;
         ReadOnlySpan<float> heightOffsets = [1.80f, 2.20f, 2.65f];
         for (int attempt = 0; attempt < heightOffsets.Length; ++attempt)
         {
@@ -341,10 +385,12 @@ public static class FlightTrajectorySmoother
                 && HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
                 && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true))
             {
-                pts.Insert(pts.Count - 1, cand);
-                return;
+                flarePoint = cand;
+                return true;
             }
         }
+
+        return false;
     }
 
     private static float ProbeDownwardClearance(VoxelMap volume, Vector3 pos, float maxDepth = 6f)
@@ -394,9 +440,16 @@ public static class FlightTrajectorySmoother
         {
             float t = s / (float)steps;
             var p = Vector3.Lerp(a, b, t);
-            if (goalIsGround && FlatDist(p, endPos) <= 2.5f)
-                continue;
-            if (esdf.Sample3DDistance(p, out float d) && d < MinApproachEsdfClearance)
+            float requiredClearance = MinApproachEsdfClearance;
+            if (goalIsGround)
+            {
+                float distXZ = FlatDist(p, endPos);
+                if (distXZ <= 2.5f)
+                    continue;
+                if (distXZ < 8.0f)
+                    requiredClearance = Math.Clamp(distXZ * 0.17f, 0.45f, MinApproachEsdfClearance);
+            }
+            if (esdf.Sample3DDistance(p, out float d) && d < requiredClearance)
                 return false;
         }
         return true;

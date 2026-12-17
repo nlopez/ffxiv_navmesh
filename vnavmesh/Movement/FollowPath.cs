@@ -550,22 +550,23 @@ public class FollowPath : IDisposable
 		return Waypoints.Count > 0;
 	}
 
-	private unsafe bool TryFindSafeEarlyTouchdownFloor(Vector3 playerPos, Vector3 finalPos, out Vector3 floorPt)
+	private unsafe bool TryFindSafeEarlyTouchdownFloor(Vector3 playerPos, Vector3 finalPos, Vector3? landingFloorPos, out Vector3 floorPt)
 	{
 		floorPt = default;
 		if (_steeringNavQuery == null)
 			return false;
 
-		float horizDist = FlatDist(playerPos, finalPos);
-		float estHeight = MathF.Max(0f, playerPos.Y - finalPos.Y);
+		var navTargetPos = landingFloorPos ?? finalPos;
+		float horizDist = FlatDist(playerPos, navTargetPos);
+		float estHeight = MathF.Max(0f, playerPos.Y - navTargetPos.Y);
 		float lead = MathF.Min(MathF.Max(1.5f, estHeight * 0.85f), horizDist * 0.55f);
 		var dirXZ = horizDist > 1e-4f
-			? new Vector2((finalPos.X - playerPos.X) / horizDist, (finalPos.Z - playerPos.Z) / horizDist)
+			? new Vector2((navTargetPos.X - playerPos.X) / horizDist, (navTargetPos.Z - playerPos.Z) / horizDist)
 			: Vector2.Zero;
 
 		var probePos = new Vector3(
 			playerPos.X + dirXZ.X * lead,
-			MathF.Min(playerPos.Y, finalPos.Y),
+			MathF.Min(playerPos.Y, navTargetPos.Y),
 			playerPos.Z + dirXZ.Y * lead);
 
 		var halfExt = new RcVec3f(0.75f, 12.0f, 0.75f);
@@ -583,19 +584,19 @@ public class FollowPath : IDisposable
 		float heightAboveFloor = playerPos.Y - floorPt.Y;
 		if (heightAboveFloor < -0.5f || heightAboveFloor > 10.0f)
 			return false;
-		if (MathF.Abs(floorPt.Y - finalPos.Y) > 3.5f)
+		if (MathF.Abs(floorPt.Y - navTargetPos.Y) > 3.5f)
 			return false;
 
 		_landingRaycastScratch.Clear();
 		var hit = new DtRaycastHit { path = _landingRaycastScratch };
-		var finalRc = finalPos.SystemToRecast();
+		var finalRc = navTargetPos.SystemToRecast();
 		var status = _steeringNavQuery.Raycast(polyRef, floorPt.SystemToRecast(), finalRc, filter, 0, ref hit, 0);
 		if (!status.Succeeded() || hit.t < 0.999f)
 			return false;
 
 		if (_landingRaycastScratch.Count > 0 && _steeringNavQuery.GetPolyHeight(_landingRaycastScratch[^1], finalRc, out float endY).Succeeded())
 		{
-			if (MathF.Abs(endY - finalPos.Y) > 1.25f)
+			if (MathF.Abs(endY - navTargetPos.Y) > 1.25f)
 				return false;
 		}
 
@@ -635,13 +636,16 @@ public class FollowPath : IDisposable
 			return 0;
 
 		var finalPos = Waypoints[^1].Position;
+		var touchXZ = landingFloorPos ?? finalPos;
 		float horizDist = FlatDist(playerPos, finalPos);
 
-		if (Waypoints.Count == 1 && horizDist <= 1.5f)
+		if (horizDist <= 1.8f && AreAllRemainingWaypointsNearFinalDefault(finalPos))
 		{
+			while (Waypoints.Count > 1)
+				Waypoints.RemoveAt(0);
+
 			bool stallNudge = _landingStallSec >= 0.45f && landingFloorPos.HasValue && FlatDist(finalPos, landingFloorPos.Value) > 0.1f;
-			var touchXZ = stallNudge ? landingFloorPos!.Value : finalPos;
-			float targetY = MathF.Min(finalPos.Y - 1.0f, playerPos.Y - 1.5f);
+			float targetY = MathF.Min(touchXZ.Y - 1.0f, playerPos.Y - 1.5f);
 			_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
 			_movement.UseCustomWalkVector = false;
 			byte flags = PathTelemetryRecorder.LandingFlagBits.CloseTouchdown;
@@ -649,7 +653,7 @@ public class FollowPath : IDisposable
 				flags |= PathTelemetryRecorder.LandingFlagBits.StallNudge;
 			return flags;
 		}
-		else if (horizDist <= 7.5f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, out var earlyFloorPt))
+		else if (horizDist <= 7.5f && AreAllRemainingWaypointsNearFinalDefault(finalPos) && TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, landingFloorPos, out var earlyFloorPt))
 		{
 			float heightAboveFloor = MathF.Max(0f, playerPos.Y - earlyFloorPt.Y);
 			float earlyTriggerDist = Math.Clamp(4.2f + heightAboveFloor, 4.4f, 7.2f);
@@ -662,7 +666,7 @@ public class FollowPath : IDisposable
 				float diveSlope = horizDist <= 3.5f ? 2.0f : 1.35f;
 				float diveDrop = MathF.Max(3.5f, horizDist * diveSlope);
 				float targetY = MathF.Min(earlyFloorPt.Y - 1.5f, playerPos.Y - diveDrop);
-				_movement.DesiredPosition = new Vector3(finalPos.X, targetY, finalPos.Z);
+				_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
 				_movement.UseCustomWalkVector = false;
 				return PathTelemetryRecorder.LandingFlagBits.EarlyTouchdown;
 			}
