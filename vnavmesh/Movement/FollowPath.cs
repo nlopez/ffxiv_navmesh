@@ -107,10 +107,37 @@ public class FollowPath : IDisposable
 			_recentJumpSec = 0.5f;
 		else if (_recentJumpSec > 0f)
 			_recentJumpSec = MathF.Max(0f, _recentJumpSec - dt);
-		Vector3? landingFloorPos = null;
-		bool needsLanding = Waypoints.Count > 0 && EvaluateFinalLandingTarget(Waypoints[^1].Position, out landingFloorPos);
 
-		if (Waypoints.Count == 1 && needsLanding && inFlight && !isDiving
+		int landingTransitionIdx = !IgnoreDeltaY ? FindLandingTransitionIndex() : -1;
+		if (landingTransitionIdx >= 0 && !inFlight && !isDiving
+			&& ((_wasInFlightOnPath && FlatDist(player.Position, Waypoints[landingTransitionIdx].Position) <= 8.0f)
+				|| (landingTransitionIdx == 0 && FlatDist(player.Position, Waypoints[0].Position) <= MathF.Max(Tolerance, 1.5f))))
+		{
+			var transitionPos = Waypoints[landingTransitionIdx].Position;
+			if (landingTransitionIdx > 0)
+				Waypoints.RemoveRange(0, landingTransitionIdx);
+			Waypoints[0] = new Waypoint(transitionPos, Navmesh.AreaId.Default);
+			IgnoreDeltaY = true;
+			_touchedDownForFinalLanding = true;
+			_earlyTouchdownCommitted = false;
+			_committedEarlyFloorY = 0f;
+			landingTransitionIdx = -1;
+		}
+
+		Vector3? landingFloorPos = null;
+		bool hasLandingTransition = landingTransitionIdx >= 0;
+		bool needsLanding = false;
+		if (hasLandingTransition)
+		{
+			needsLanding = true;
+			landingFloorPos = Waypoints[landingTransitionIdx].Position;
+		}
+		else if (Waypoints.Count > 0)
+		{
+			needsLanding = EvaluateFinalLandingTarget(Waypoints[^1].Position, out landingFloorPos);
+		}
+
+		if ((Waypoints.Count == 1 || (hasLandingTransition && landingTransitionIdx == 0)) && needsLanding && inFlight && !isDiving
 			&& FlatDist(player.Position, Waypoints[0].Position) <= MathF.Max(Tolerance, 1.5f))
 		{
 			if (player.Position.Y < _landingLowestY - 0.05f)
@@ -165,7 +192,7 @@ public class FollowPath : IDisposable
 				break;
 			}
 
-			if (Waypoints.Count == 1 && needsLanding && inFlight && !isDiving && !landingTimedOut)
+			if ((Waypoints.Count == 1 || Waypoints[0].Type == Navmesh.AreaId.LandingTransition) && needsLanding && inFlight && !isDiving && !landingTimedOut)
 				break;
 
 			bool suppressY = (IgnoreDeltaY && !(Waypoints.Count == 1 && inFlight && !isDiving && !landingTimedOut))
@@ -246,6 +273,7 @@ public class FollowPath : IDisposable
 			break;
 		}
 
+		landingTransitionIdx = !IgnoreDeltaY ? FindLandingTransitionIndex() : -1;
 
 		if (Waypoints.Count == 0)
 		{
@@ -377,7 +405,7 @@ public class FollowPath : IDisposable
 					_movement.UseCustomWalkVector = false;
 				}
 
-				byte landingFlags = ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+				byte landingFlags = ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos, landingTransitionIdx);
 				if (landingTimedOut)
 					landingFlags |= PathTelemetryRecorder.LandingFlagBits.LandingTimedOut;
 				if (_touchedDownForFinalLanding)
@@ -423,7 +451,7 @@ public class FollowPath : IDisposable
 			{
 				_movement.UseCustomWalkVector = false;
 				_movement.DesiredPosition = Waypoints[0].Position;
-				byte landingFlags = ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos);
+				byte landingFlags = ApplyTouchdownDescent(player.Position, needsLanding, inFlight, isDiving, landingTimedOut, landingFloorPos, landingTransitionIdx);
 				if (landingTimedOut)
 					landingFlags |= PathTelemetryRecorder.LandingFlagBits.LandingTimedOut;
 				if (_touchedDownForFinalLanding)
@@ -541,16 +569,33 @@ public class FollowPath : IDisposable
 		return IgnoreDeltaY || _cachedLandingTargetIsGround;
 	}
 
-	private bool AreAllRemainingWaypointsNearFinalDefault(Vector3 finalPos)
+	private int FindLandingTransitionIndex()
 	{
 		for (int i = 0; i < Waypoints.Count; ++i)
 		{
+			if (Waypoints[i].Type == Navmesh.AreaId.LandingTransition)
+				return i;
+		}
+		return -1;
+	}
+
+	private bool AreWaypointsNearTargetUpTo(int endIndex, Vector3 targetPos)
+	{
+		if (Waypoints.Count == 0 || endIndex < 0 || endIndex >= Waypoints.Count)
+			return false;
+
+		for (int i = 0; i <= endIndex; ++i)
+		{
 			var wp = Waypoints[i];
-			if (wp.Type != Navmesh.AreaId.Default || FlatDist(wp.Position, finalPos) > 8.0f)
+			bool validType = wp.Type == Navmesh.AreaId.Default || (i == endIndex && wp.Type == Navmesh.AreaId.LandingTransition);
+			if (!validType || FlatDist(wp.Position, targetPos) > 8.0f)
 				return false;
 		}
-		return Waypoints.Count > 0;
+		return true;
 	}
+
+	private bool AreAllRemainingWaypointsNearFinalDefault(Vector3 finalPos)
+		=> AreWaypointsNearTargetUpTo(Waypoints.Count - 1, finalPos);
 
 	private unsafe bool TryFindSafeEarlyTouchdownFloor(Vector3 playerPos, Vector3 finalPos, Vector3? landingFloorPos, out Vector3 floorPt)
 	{
@@ -632,21 +677,25 @@ public class FollowPath : IDisposable
 		return true;
 	}
 
-	private byte ApplyTouchdownDescent(Vector3 playerPos, bool needsLanding, bool inFlight, bool isDiving, bool landingTimedOut, Vector3? landingFloorPos)
+	private byte ApplyTouchdownDescent(Vector3 playerPos, bool needsLanding, bool inFlight, bool isDiving, bool landingTimedOut, Vector3? landingFloorPos, int landingTransitionIdx)
 	{
 		if (Waypoints.Count == 0 || !needsLanding || !inFlight || isDiving || landingTimedOut)
 			return 0;
 
-		var finalPos = Waypoints[^1].Position;
-		var touchXZ = landingFloorPos ?? finalPos;
-		float horizDist = FlatDist(playerPos, finalPos);
+		int targetIdx = landingTransitionIdx >= 0 && landingTransitionIdx < Waypoints.Count ? landingTransitionIdx : Waypoints.Count - 1;
+		var targetPos = Waypoints[targetIdx].Position;
+		var touchXZ = landingTransitionIdx >= 0 ? targetPos : (landingFloorPos ?? targetPos);
+		float horizDist = FlatDist(playerPos, targetPos);
 
-		if (horizDist <= 1.8f && AreAllRemainingWaypointsNearFinalDefault(finalPos))
+		if (horizDist <= 1.8f && AreWaypointsNearTargetUpTo(targetIdx, targetPos))
 		{
-			while (Waypoints.Count > 1)
-				Waypoints.RemoveAt(0);
+			if (targetIdx > 0)
+			{
+				Waypoints.RemoveRange(0, targetIdx);
+				targetIdx = 0;
+			}
 
-			bool stallNudge = _landingStallSec >= 0.45f && landingFloorPos.HasValue && FlatDist(finalPos, landingFloorPos.Value) > 0.1f;
+			bool stallNudge = landingTransitionIdx < 0 && _landingStallSec >= 0.45f && landingFloorPos.HasValue && FlatDist(targetPos, landingFloorPos.Value) > 0.1f;
 			float targetY = MathF.Min(touchXZ.Y - 1.0f, playerPos.Y - 1.5f);
 			_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
 			_movement.UseCustomWalkVector = false;
@@ -655,9 +704,9 @@ public class FollowPath : IDisposable
 				flags |= PathTelemetryRecorder.LandingFlagBits.StallNudge;
 			return flags;
 		}
-		else if (horizDist <= 7.8f && AreAllRemainingWaypointsNearFinalDefault(finalPos))
+		else if (horizDist <= 7.8f && AreWaypointsNearTargetUpTo(targetIdx, targetPos))
 		{
-			bool hasSafeEarlyFloor = TryFindSafeEarlyTouchdownFloor(playerPos, finalPos, landingFloorPos, out var earlyFloorPt);
+			bool hasSafeEarlyFloor = TryFindSafeEarlyTouchdownFloor(playerPos, targetPos, landingFloorPos, out var earlyFloorPt);
 			float earlyFloorY = hasSafeEarlyFloor ? earlyFloorPt.Y : _committedEarlyFloorY;
 			bool canStartEarly = hasSafeEarlyFloor
 				&& horizDist <= Math.Clamp(4.5f + MathF.Max(0f, playerPos.Y - earlyFloorY) * 1.05f, 4.8f, 7.8f);
@@ -670,8 +719,11 @@ public class FollowPath : IDisposable
 				if (hasSafeEarlyFloor)
 					_committedEarlyFloorY = earlyFloorPt.Y;
 
-				while (Waypoints.Count > 1)
-					Waypoints.RemoveAt(0);
+				if (targetIdx > 0)
+				{
+					Waypoints.RemoveRange(0, targetIdx);
+					targetIdx = 0;
+				}
 
 				float diveSlope = horizDist <= 3.5f ? 2.0f : 1.35f;
 				float diveDrop = MathF.Max(3.5f, horizDist * diveSlope);

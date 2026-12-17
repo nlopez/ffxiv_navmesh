@@ -324,6 +324,49 @@ public class NavmeshQuery
 		}
 		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
 
+		if (!reachedGoal && TryBuildHybridGroundTail(targetPos, voxelPath, out int airEndIdx, out var landPos, out var landVoxel, out var groundTail))
+		{
+			var rawAirPts = new List<Vector3>(airEndIdx + 2);
+			for (int i = 0; i <= airEndIdx; ++i)
+				rawAirPts.Add(voxelPath[i].p);
+			rawAirPts.Add(landPos);
+
+			var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
+				? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel)
+				: rawAirPts;
+
+			var hybridWaypoints = new List<Waypoint>(airPts.Count + groundTail.Count);
+			for (int i = 0; i < airPts.Count - 1; ++i)
+				hybridWaypoints.Add(new(airPts[i]));
+			hybridWaypoints.Add(new(landPos, Navmesh.AreaId.LandingTransition));
+			for (int i = 0; i < groundTail.Count; ++i)
+				hybridWaypoints.Add(new(groundTail[i]));
+
+			var rawCombined = new List<Vector3>(rawAirPts.Count + groundTail.Count);
+			rawCombined.AddRange(rawAirPts);
+			rawCombined.AddRange(groundTail);
+
+			var finalCombined = hybridWaypoints.Select(w => w.Position).ToList();
+
+			Service.Telemetry.RecordPathQuery(
+				"query.volume",
+				from,
+				to,
+				targetPos,
+				targetDispersed,
+				flying: true,
+				range,
+				avoidCenter,
+				avoidRadius,
+				timer.Value().TotalMilliseconds,
+				reachedGoal: true,
+				usedFallback,
+				rawCombined,
+				finalCombined);
+
+			return new(hybridWaypoints, targetDispersed);
+		}
+
 		var rawPts = voxelPath.Select(r => r.p).ToList();
 		rawPts.Add(targetPos);
 
@@ -348,6 +391,126 @@ public class NavmeshQuery
 			pts);
 
 		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
+	}
+
+	private bool TryBuildHybridGroundTail(
+		Vector3 targetPos,
+		List<(ulong voxel, Vector3 p)> voxelPath,
+		out int airEndIdx,
+		out Vector3 landPos,
+		out ulong landVoxel,
+		out List<Vector3> groundTail)
+	{
+		airEndIdx = -1;
+		landPos = default;
+		landVoxel = VoxelMap.InvalidVoxel;
+		groundTail = [];
+
+		if (VolumeQuery == null || voxelPath.Count == 0)
+			return false;
+
+		long endMeshRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 2.0f, halfExtentY: 2.5f, allowUnreachable: false);
+		if (endMeshRef == 0)
+			endMeshRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 2.0f, halfExtentY: 2.5f, allowUnreachable: true);
+		if (endMeshRef == 0)
+			return false;
+
+		var volume = VolumeQuery.Volume;
+		var opt = new DtFindPathOption(DtDefaultQueryHeuristic.Default, 0, 0);
+		var corridor = new List<long>(64);
+		var straight = new List<DtStraightPath>(64);
+		int minIdx = Math.Max(0, voxelPath.Count - 5);
+
+		for (int idx = voxelPath.Count - 1; idx >= minIdx; --idx)
+		{
+			var (airVoxel, airPos) = voxelPath[idx];
+			if (Vector3.Distance(airPos, targetPos) > 28.0f)
+				continue;
+
+			var floorOpt = FindPointOnFloor(airPos, halfExtentXZ: 2.0f, allowUnreachable: false);
+			if (!floorOpt.HasValue)
+				continue;
+
+			var candLand = floorOpt.Value;
+			float dropH = airPos.Y - candLand.Y;
+			if (dropH < -0.5f || dropH > 18.0f)
+				continue;
+
+			// Ensure clear vertical flight column from airPos down near candLand (no roof/canopy directly between)
+			var lowPt = new Vector3(candLand.X, candLand.Y + 0.75f, candLand.Z);
+			var lowLeaf = volume.FindLeafVoxel(lowPt);
+			if (lowLeaf.voxel == VoxelMap.InvalidVoxel || !lowLeaf.empty)
+			{
+				lowPt = new Vector3(candLand.X, candLand.Y + 1.25f, candLand.Z);
+				lowLeaf = volume.FindLeafVoxel(lowPt);
+			}
+			if (lowLeaf.voxel == VoxelMap.InvalidVoxel || !lowLeaf.empty)
+				continue;
+
+			bool verticalClear;
+			try
+			{
+				verticalClear = airVoxel == lowLeaf.voxel || VoxelSearch.LineOfSight(volume, airVoxel, lowLeaf.voxel, airPos, lowPt);
+			}
+			catch (PathfindLoopException)
+			{
+				verticalClear = false;
+			}
+			if (!verticalClear)
+				continue;
+
+			long landRef = FindNearestMeshPoly(candLand, halfExtentXZ: 1.5f, halfExtentY: 2.0f, allowUnreachable: false);
+			if (landRef == 0)
+				continue;
+
+			corridor.Clear();
+			MeshQuery.FindPath(landRef, endMeshRef, candLand.SystemToRecast(), targetPos.SystemToRecast(), _reachableFilter, ref corridor, opt);
+			if (corridor.Count == 0 || corridor[^1] != endMeshRef)
+				continue;
+
+			straight.Clear();
+			if (MeshQuery.FindStraightPath(candLand.SystemToRecast(), targetPos.SystemToRecast(), corridor, ref straight, 256, 0).Failed() || straight.Count == 0)
+				continue;
+
+			var tail = new List<Vector3>(straight.Count + 1);
+			var prevPt = candLand;
+			float groundLen = 0f;
+			for (int s = 0; s < straight.Count; ++s)
+			{
+				var pt = straight[s].pos.RecastToSystem();
+				float seg = Vector3.Distance(prevPt, pt);
+				if (seg <= 0.30f)
+					continue;
+				groundLen += seg;
+				tail.Add(pt);
+				prevPt = pt;
+			}
+			float finalSeg = Vector3.Distance(prevPt, targetPos);
+			if (finalSeg > 0.25f)
+			{
+				groundLen += finalSeg;
+				tail.Add(targetPos);
+			}
+			else if (tail.Count > 0)
+			{
+				tail[^1] = targetPos;
+			}
+			else
+			{
+				tail.Add(targetPos);
+			}
+
+			if (groundLen > 35.0f)
+				continue;
+
+			airEndIdx = idx;
+			landPos = candLand;
+			landVoxel = lowLeaf.voxel;
+			groundTail = tail;
+			return true;
+		}
+
+		return false;
 	}
 
 	/// <summary>
