@@ -76,6 +76,9 @@ public static class FlightTrajectorySmoother
                 ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
         }
 
+        if (goalIsGround && esdf != null && esdf.Has3D && work.Count >= 2)
+            TryDetourFinalSegmentObstacle(volume, esdf, work, startAnchor, endAnchor, avoidCenter, avoidRadius);
+
         // Light collinear cleanup preserving curves and flare points
         var cleaned = new List<Vector3>(work.Count) { work[0] };
         for (int i = 1; i < work.Count - 1; ++i)
@@ -395,6 +398,85 @@ public static class FlightTrajectorySmoother
         }
 
         return false;
+    }
+
+    private static void TryDetourFinalSegmentObstacle(
+        VoxelMap volume,
+        Gpu.EsdfField esdf,
+        List<Vector3> pts,
+        Vector3 startAnchor,
+        Vector3 endAnchor,
+        Vector3? avoidCenter,
+        float avoidRadius)
+    {
+        var a = pts[^2];
+        var b = pts[^1];
+        float segXZ = FlatDist(a, b);
+        if (segXZ is < 2.5f or > 16.0f)
+            return;
+
+        int steps = Math.Clamp((int)MathF.Ceiling(segXZ / 1.0f), 3, 12);
+        Vector3 worstPt = default;
+        float worstD = float.MaxValue;
+        bool hasObstacle = false;
+
+        for (int s = 1; s < steps; ++s)
+        {
+            float t = s / (float)steps;
+            var p = Vector3.Lerp(a, b, t);
+            float distToEndXZ = FlatDist(p, b);
+            float heightAboveGoal = p.Y - b.Y;
+            if (distToEndXZ <= 1.2f || FlatDist(p, a) <= 0.5f || heightAboveGoal <= 0.9f)
+                continue;
+
+            if (esdf.Sample3DDistance(p, out float d))
+            {
+                float threshold = MathF.Min(0.75f, heightAboveGoal * 0.45f);
+                if (d < threshold && d < worstD)
+                {
+                    worstD = d;
+                    worstPt = p;
+                    hasObstacle = true;
+                }
+            }
+        }
+
+        if (!hasObstacle)
+            return;
+
+        var dirXZ = new Vector2((b.X - a.X) / segXZ, (b.Z - a.Z) / segXZ);
+        var perpXZ = new Vector2(-dirXZ.Y, dirXZ.X);
+        var aCheck = pts.Count == 2 ? startAnchor : a;
+        float worstDistToEnd = FlatDist(worstPt, b);
+        float candY = MathF.Min(worstPt.Y, b.Y + MathF.Max(1.6f, worstDistToEnd * 0.45f));
+
+        ReadOnlySpan<float> lateralOffsets = [1.8f, -1.8f, 2.6f, -2.6f, 3.5f, -3.5f];
+        Vector3 bestCand = default;
+        float bestD = -1f;
+
+        for (int i = 0; i < lateralOffsets.Length; ++i)
+        {
+            float off = lateralOffsets[i];
+            var cand = new Vector3(worstPt.X + perpXZ.X * off, candY, worstPt.Z + perpXZ.Y * off);
+            if (!esdf.Sample3DDistance(cand, out float candD) || candD < MathF.Max(0.9f, worstD + 0.65f))
+                continue;
+
+            if (candD <= bestD)
+                continue;
+
+            if (IsEmpty(volume, cand)
+                && HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
+                && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
+                && HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
+                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true))
+            {
+                bestD = candD;
+                bestCand = cand;
+            }
+        }
+
+        if (bestD > 0f)
+            pts.Insert(pts.Count - 1, bestCand);
     }
 
     private static float ProbeDownwardClearance(VoxelMap volume, Vector3 pos, float maxDepth = 6f)
