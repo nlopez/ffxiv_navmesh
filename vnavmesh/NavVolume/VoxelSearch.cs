@@ -15,6 +15,9 @@ public class PathfindLoopException(ulong from, ulong to, Vector3 fromP, Vector3 
 
 public static class VoxelSearch
 {
+    public const float DefaultFlightHeadroom = 2.0f;
+    public const float DefaultFlightLateralRadius = 0.55f;
+
     private static readonly (int dx, int dy, int dz)[] CardinalDirections =
     [
         (0, 1, 0),
@@ -196,6 +199,314 @@ public static class VoxelSearch
                 throw new PathfindLoopException(origFrom, toVoxel, fromPos, toPos);
             yield return (nextVoxel, t, nextEmpty);
             fromVoxel = nextVoxel;
+        }
+    }
+
+    public static float ProbeUpwardClearance(VoxelMap volume, Vector3 pos, float maxHeight = 6.0f)
+    {
+        float maxY = pos.Y + maxHeight;
+        var probe = pos;
+
+        for (int step = 0; step < 16 && probe.Y <= maxY; ++step)
+        {
+            var leaf = volume.FindLeafVoxel(probe);
+            if (leaf.voxel == VoxelMap.InvalidVoxel)
+                return MathF.Max(0f, probe.Y - pos.Y);
+
+            var bounds = volume.VoxelBounds(leaf.voxel, 0f);
+            if (!leaf.empty)
+                return step == 0 ? 0f : MathF.Max(0f, bounds.min.Y - pos.Y);
+
+            if (bounds.max.Y >= maxY)
+                return maxHeight;
+
+            probe.Y = bounds.max.Y + 0.1f;
+        }
+
+        return maxHeight;
+    }
+
+    public static bool HasFlightHeadroom(VoxelMap volume, Vector3 pos, float headroom = DefaultFlightHeadroom)
+        => ProbeUpwardClearance(volume, pos, headroom) >= headroom - 1e-3f;
+
+    public static bool FlightLineOfSight(
+        VoxelMap volume,
+        ulong fromVoxel,
+        ulong toVoxel,
+        Vector3 fromPos,
+        Vector3 toPos,
+        float headroom = DefaultFlightHeadroom,
+        float lateralRadius = DefaultFlightLateralRadius,
+        bool requireEndpointLateral = true)
+    {
+        bool checkHead = headroom > 0.05f;
+        bool checkLat = lateralRadius > 0.05f;
+        float padHead = checkHead ? headroom : 0f;
+        float padLat = checkLat ? lateralRadius : 0f;
+
+        var curVoxel = fromVoxel;
+        var (vmin, vmax) = volume.VoxelBounds(curVoxel, 0f);
+        bool needsCapsuleCheck = !IsCoarseOpenVoxel(curVoxel, vmin, vmax, padLat, padHead)
+            || !InCoarseInterior(fromPos, vmin, vmax, padLat, padHead);
+
+        if (fromVoxel != toVoxel)
+        {
+            var ab = toPos - fromPos;
+            float len = ab.Length();
+            if (len >= 1e-6f)
+            {
+                float eps = 0.1f / len;
+                float invAbX = ab.X != 0 ? 1f / ab.X : 0f;
+                float invAbY = ab.Y != 0 ? 1f / ab.Y : 0f;
+                float invAbZ = ab.Z != 0 ? 1f / ab.Z : 0f;
+                float curT = 0f;
+                bool hasPendingYDown = false;
+                float pendingYDownT = 0f;
+                Vector3 yDownMin = default;
+                Vector3 yDownMax = default;
+
+                while (curVoxel != toVoxel)
+                {
+                    var tx = ab.X == 0 ? float.MaxValue : ((ab.X > 0 ? vmax.X : vmin.X) - fromPos.X) * invAbX;
+                    var ty = ab.Y == 0 ? float.MaxValue : ((ab.Y > 0 ? vmax.Y : vmin.Y) - fromPos.Y) * invAbY;
+                    var tz = ab.Z == 0 ? float.MaxValue : ((ab.Z > 0 ? vmax.Z : vmin.Z) - fromPos.Z) * invAbZ;
+                    var t = Math.Min(Math.Min(tx, ty), Math.Min(tz, 1f));
+                    var tAdj = Math.Min(t + eps, 1f);
+                    var proj = fromPos + tAdj * ab;
+                    var (nextVoxel, nextEmpty) = volume.FindLeafVoxel(proj.Floor());
+                    if (nextVoxel == curVoxel)
+                        return false;
+                    if (!nextEmpty)
+                        return false;
+
+                    var (nextMin, nextMax) = volume.VoxelBounds(nextVoxel, 0f);
+                    if (!needsCapsuleCheck)
+                    {
+                        if (!IsCoarseOpenVoxel(nextVoxel, nextMin, nextMax, padLat, padHead))
+                        {
+                            needsCapsuleCheck = true;
+                        }
+                        else
+                        {
+                            if (hasPendingYDown)
+                            {
+                                if (pendingYDownT > t)
+                                {
+                                    needsCapsuleCheck = true;
+                                }
+                                else
+                                {
+                                    var pShift = fromPos + pendingYDownT * ab;
+                                    if (!InCoarseXZ(pShift, vmin, vmax, padLat) || !InCoarseXZ(pShift, yDownMin, yDownMax, padLat))
+                                        needsCapsuleCheck = true;
+                                }
+                                hasPendingYDown = false;
+                            }
+
+                            if (!needsCapsuleCheck)
+                            {
+                                var pCross = fromPos + t * ab;
+                                if (ty <= tx && ty <= tz)
+                                {
+                                    if (!InCoarseXZ(pCross, vmin, vmax, padLat) || !InCoarseXZ(pCross, nextMin, nextMax, padLat))
+                                    {
+                                        needsCapsuleCheck = true;
+                                    }
+                                    else if (checkHead && ab.Y > 0f)
+                                    {
+                                        float tUp = t - padHead * invAbY;
+                                        if (tUp < curT)
+                                        {
+                                            needsCapsuleCheck = true;
+                                        }
+                                        else
+                                        {
+                                            var pUp = fromPos + tUp * ab;
+                                            if (!InCoarseXZ(pUp, vmin, vmax, padLat) || !InCoarseXZ(pUp, nextMin, nextMax, padLat))
+                                                needsCapsuleCheck = true;
+                                        }
+                                    }
+                                    else if (checkHead && ab.Y < 0f)
+                                    {
+                                        pendingYDownT = t - padHead * invAbY;
+                                        hasPendingYDown = true;
+                                        yDownMin = vmin;
+                                        yDownMax = vmax;
+                                    }
+                                }
+                                else if (tx <= tz)
+                                {
+                                    if (!(pCross.Z > vmin.Z + padLat && pCross.Z < vmax.Z - padLat
+                                        && pCross.Y >= vmin.Y && pCross.Y + padHead < vmax.Y
+                                        && pCross.Z > nextMin.Z + padLat && pCross.Z < nextMax.Z - padLat
+                                        && pCross.Y >= nextMin.Y && pCross.Y + padHead < nextMax.Y))
+                                    {
+                                        needsCapsuleCheck = true;
+                                    }
+                                }
+                                else
+                                {
+                                    if (!(pCross.X > vmin.X + padLat && pCross.X < vmax.X - padLat
+                                        && pCross.Y >= vmin.Y && pCross.Y + padHead < vmax.Y
+                                        && pCross.X > nextMin.X + padLat && pCross.X < nextMax.X - padLat
+                                        && pCross.Y >= nextMin.Y && pCross.Y + padHead < nextMax.Y))
+                                    {
+                                        needsCapsuleCheck = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        curT = t;
+                    }
+
+                    vmin = nextMin;
+                    vmax = nextMax;
+                    curVoxel = nextVoxel;
+                }
+
+                if (!needsCapsuleCheck && hasPendingYDown)
+                {
+                    if (pendingYDownT > 1f)
+                    {
+                        needsCapsuleCheck = true;
+                    }
+                    else
+                    {
+                        var pShift = fromPos + pendingYDownT * ab;
+                        if (!InCoarseXZ(pShift, vmin, vmax, padLat) || !InCoarseXZ(pShift, yDownMin, yDownMax, padLat))
+                            needsCapsuleCheck = true;
+                    }
+                }
+            }
+        }
+
+        if (!needsCapsuleCheck && InCoarseInterior(toPos, vmin, vmax, padLat, padHead))
+            return true;
+
+        var head = new Vector3(0f, headroom, 0f);
+        if (checkHead && !SafeRay(volume, fromPos + head, toPos + head))
+            return false;
+
+        if (checkLat)
+        {
+            float dx = toPos.X - fromPos.X;
+            float dz = toPos.Z - fromPos.Z;
+            float horizSq = dx * dx + dz * dz;
+            if (horizSq > 0.0625f)
+            {
+                float invH = 1f / MathF.Sqrt(horizSq);
+                var perp = new Vector3(-dz * invH * lateralRadius, 0f, dx * invH * lateralRadius);
+
+                if (requireEndpointLateral)
+                {
+                    if (!SafeRay(volume, fromPos + perp, toPos + perp) ||
+                        !SafeRay(volume, fromPos - perp, toPos - perp))
+                        return false;
+
+                    if (checkHead && (
+                        !SafeRay(volume, fromPos + perp + head, toPos + perp + head) ||
+                        !SafeRay(volume, fromPos - perp + head, toPos - perp + head)))
+                        return false;
+                }
+                else
+                {
+                    if (!SafeInteriorRay(volume, fromPos + perp, toPos + perp) ||
+                        !SafeInteriorRay(volume, fromPos - perp, toPos - perp))
+                        return false;
+
+                    if (checkHead && (
+                        !SafeInteriorRay(volume, fromPos + perp + head, toPos + perp + head) ||
+                        !SafeInteriorRay(volume, fromPos - perp + head, toPos - perp + head)))
+                        return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static bool FlightLineOfSight(
+        VoxelMap volume,
+        Vector3 fromPos,
+        Vector3 toPos,
+        float headroom = DefaultFlightHeadroom,
+        float lateralRadius = DefaultFlightLateralRadius,
+        bool requireEndpointLateral = true)
+    {
+        var va = volume.FindLeafVoxel(fromPos);
+        if (va.voxel == VoxelMap.InvalidVoxel || !va.empty)
+            return false;
+
+        var vb = volume.FindLeafVoxel(toPos);
+        if (vb.voxel == VoxelMap.InvalidVoxel || !vb.empty)
+            return false;
+
+        return FlightLineOfSight(volume, va.voxel, vb.voxel, fromPos, toPos, headroom, lateralRadius, requireEndpointLateral);
+    }
+
+    private static bool IsCoarseOpenVoxel(ulong voxel, Vector3 vmin, Vector3 vmax, float padLat, float padHead)
+    {
+        if (((voxel >> 32) & VoxelMap.IndexLevelMask) != VoxelMap.IndexLevelMask)
+            return false;
+        float sx = vmax.X - vmin.X;
+        float sy = vmax.Y - vmin.Y;
+        float sz = vmax.Z - vmin.Z;
+        return sx > 4.0f && sy > 4.0f && sz > 4.0f
+            && sx > padLat * 2f && sz > padLat * 2f && sy > padHead;
+    }
+
+    private static bool InCoarseXZ(Vector3 p, Vector3 vmin, Vector3 vmax, float padLat)
+        => p.X > vmin.X + padLat && p.X < vmax.X - padLat
+        && p.Z > vmin.Z + padLat && p.Z < vmax.Z - padLat;
+
+    private static bool InCoarseInterior(Vector3 p, Vector3 vmin, Vector3 vmax, float padLat, float padHead)
+        => InCoarseXZ(p, vmin, vmax, padLat)
+        && p.Y >= vmin.Y && p.Y + padHead < vmax.Y;
+
+    private static bool SafeInteriorRay(VoxelMap volume, Vector3 a, Vector3 b)
+    {
+        var va = volume.FindLeafVoxel(a);
+        if (!va.empty)
+            return true;
+
+        var vb = volume.FindLeafVoxel(b);
+        if (!vb.empty)
+            return true;
+
+        if (va.voxel == vb.voxel)
+            return true;
+
+        try
+        {
+            return LineOfSight(volume, va.voxel, vb.voxel, a, b);
+        }
+        catch (PathfindLoopException)
+        {
+            return false;
+        }
+    }
+
+    private static bool SafeRay(VoxelMap volume, Vector3 a, Vector3 b)
+    {
+        var va = volume.FindLeafVoxel(a);
+        if (va.voxel == VoxelMap.InvalidVoxel || !va.empty)
+            return false;
+
+        var vb = volume.FindLeafVoxel(b);
+        if (vb.voxel == VoxelMap.InvalidVoxel || !vb.empty)
+            return false;
+
+        if (va.voxel == vb.voxel)
+            return true;
+
+        try
+        {
+            return LineOfSight(volume, va.voxel, vb.voxel, a, b);
+        }
+        catch (PathfindLoopException)
+        {
+            return false;
         }
     }
 

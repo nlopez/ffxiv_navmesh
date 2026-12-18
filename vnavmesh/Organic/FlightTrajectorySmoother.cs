@@ -39,6 +39,8 @@ public static class FlightTrajectorySmoother
 
         var startAnchor = ResolveEndpointAnchor(volume, pts[0], startVoxel);
         var endAnchor = ResolveEndpointAnchor(volume, pts[^1], endVoxel);
+        float startDownClear = ProbeDownwardClearance(volume, pts[0], 6f);
+        bool startIsGround = startDownClear <= 2.5f;
         float endDownClear = ProbeDownwardClearance(volume, pts[^1], 6f);
         bool goalIsGround = goalFloorY.HasValue || endDownClear <= 2.5f;
         float floorY = goalFloorY ?? (pts[^1].Y - endDownClear);
@@ -65,12 +67,12 @@ public static class FlightTrajectorySmoother
         }
 
         if (goalIsGround && pts.Count >= 2)
-            TryInsertLandingApproach(volume, esdf, pts, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            TryInsertLandingApproach(volume, esdf, pts, startIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
 
         if (pts.Count < 3)
         {
             if (goalIsGround && pts.Count >= 2)
-                TryDetourFinalApproachGroundObstacle(volume, esdf, pts, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                TryDetourFinalApproachGroundObstacle(volume, esdf, pts, startIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
             return pts;
         }
 
@@ -79,17 +81,18 @@ public static class FlightTrajectorySmoother
 
         for (int pass = 0; pass < 5; ++pass)
         {
-            ApplyBankedTurnPass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
-            ApplyPitchFlarePass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            ApplyBankedTurnPass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            ApplyPitchFlarePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            ApplyHeadroomClearancePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
             if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
-                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
         }
 
         if (goalIsGround && esdf != null && esdf.Has3D && work.Count >= 2)
-            TryDetourFinalSegmentObstacle(volume, esdf, work, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            TryDetourFinalSegmentObstacle(volume, esdf, work, startIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
 
         if (goalIsGround && work.Count >= 2)
-            TryDetourFinalApproachGroundObstacle(volume, esdf, work, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            TryDetourFinalApproachGroundObstacle(volume, esdf, work, startIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
 
         // Light collinear cleanup preserving curves and flare points
         var cleaned = new List<Vector3>(work.Count) { work[0] };
@@ -104,11 +107,17 @@ public static class FlightTrajectorySmoother
 
             var prevCheck = cleaned.Count == 1 ? startAnchor : prev;
             var nextCheck = i + 1 == work.Count - 1 ? endAnchor : next;
+            bool? preservesFlightClear = null;
+            bool PreservesFlightClear() => preservesFlightClear ??=
+                HasFlightClearLine(volume, prevCheck, cur, avoidCenter, avoidRadius)
+                && HasFlightClearLine(volume, cur, nextCheck, avoidCenter, avoidRadius)
+                && !HasFlightClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius);
 
             if (goalIsGround && FlatDist(cur, work[^1]) < 8.0f
                 && cur.Y > MathF.Max(prev.Y, nextCheck.Y) + 0.30f
                 && HasClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius)
-                && HasSafeApproachClearance(esdf, prevCheck, nextCheck, work[^1], goalIsGround)
+                && HasSafeApproachClearance(esdf, prevCheck, nextCheck, work[0], startIsGround, work[^1], goalIsGround)
+                && !PreservesFlightClear()
                 && (!HasLowApproachLandingObstacle(volume, esdf, prev, next, work[^1], floorY, endD2, isWalkableLandingFloor, out _)
                     || HasLowApproachLandingObstacle(volume, esdf, prev, cur, work[^1], floorY, endD2, isWalkableLandingFloor, out _)
                     || HasLowApproachLandingObstacle(volume, esdf, cur, next, work[^1], floorY, endD2, isWalkableLandingFloor, out _)))
@@ -133,7 +142,7 @@ public static class FlightTrajectorySmoother
                         && HasLowApproachLandingObstacle(volume, esdf, prev, next, work[^1], floorY, endD2, isWalkableLandingFloor, out _)
                         && !HasLowApproachLandingObstacle(volume, esdf, prev, cur, work[^1], floorY, endD2, isWalkableLandingFloor, out _)
                         && !HasLowApproachLandingObstacle(volume, esdf, cur, next, work[^1], floorY, endD2, isWalkableLandingFloor, out _);
-                    if (!preserveEsdf && !preserveLanding)
+                    if (!preserveEsdf && !preserveLanding && !PreservesFlightClear())
                         continue;
                 }
             }
@@ -161,9 +170,9 @@ public static class FlightTrajectorySmoother
         var p2 = new Vector3(a.X + (b.X - a.X) * t2, cruiseY, a.Z + (b.Z - a.Z) * t2);
 
         if (IsEmpty(volume, p1) && IsEmpty(volume, p2)
-            && HasClearLine(volume, startAnchor, p1, avoidCenter, avoidRadius)
-            && HasClearLine(volume, p1, p2, avoidCenter, avoidRadius)
-            && HasClearLine(volume, p2, endAnchor, avoidCenter, avoidRadius))
+            && HasFlightClearLine(volume, startAnchor, p1, avoidCenter, avoidRadius)
+            && HasFlightClearLine(volume, p1, p2, avoidCenter, avoidRadius)
+            && HasFlightClearLine(volume, p2, endAnchor, avoidCenter, avoidRadius))
         {
             pts.Insert(1, p1);
             pts.Insert(2, p2);
@@ -204,8 +213,9 @@ public static class FlightTrajectorySmoother
         return outPts;
     }
 
-    private static void ApplyBankedTurnPass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
+    private static void ApplyBankedTurnPass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
     {
+        var startPos = pts[0];
         for (int i = 1; i < pts.Count - 1; ++i)
         {
             var prev = pts[i - 1];
@@ -222,7 +232,7 @@ public static class FlightTrajectorySmoother
                 {
                     var verticalTarget = 0.25f * prev + 0.50f * cur + 0.25f * next;
                     var verticalDesired = Vector3.Lerp(cur, verticalTarget, 0.65f);
-                    TryMovePoint(volume, esdf, pts, i, verticalDesired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                    TryMovePoint(volume, esdf, pts, i, verticalDesired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
                 }
                 continue;
             }
@@ -240,12 +250,13 @@ public static class FlightTrajectorySmoother
             float blend = Math.Clamp(turnAngle / MathF.PI, 0.25f, 0.75f);
             var desired = Vector3.Lerp(cur, bezierTarget, blend);
 
-            TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
         }
     }
 
-    private static void ApplyPitchFlarePass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
+    private static void ApplyPitchFlarePass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
     {
+        var startPos = pts[0];
         var endPos = pts[^1];
         for (int i = 1; i < pts.Count - 1; ++i)
         {
@@ -275,8 +286,42 @@ public static class FlightTrajectorySmoother
             if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ < 22f && cur.Y > glideY))
             {
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
-                TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
             }
+        }
+    }
+
+    private static void ApplyHeadroomClearancePass(
+        VoxelMap volume,
+        Gpu.EsdfField? esdf,
+        List<Vector3> pts,
+        bool startIsGround,
+        bool goalIsGround,
+        Vector3 startAnchor,
+        Vector3 endAnchor,
+        Vector3? avoidCenter,
+        float avoidRadius,
+        float floorY,
+        float endD2,
+        Func<Vector3, float, bool>? isWalkableLandingFloor)
+    {
+        var startPos = pts[0];
+        for (int i = 1; i < pts.Count - 1; ++i)
+        {
+            var cur = pts[i];
+            float upClear = VoxelSearch.ProbeUpwardClearance(volume, cur, VoxelSearch.DefaultFlightHeadroom + 0.25f);
+            if (upClear >= VoxelSearch.DefaultFlightHeadroom)
+                continue;
+
+            float drop = MathF.Min(2.0f, (VoxelSearch.DefaultFlightHeadroom + 0.15f) - upClear);
+            float downClear = ProbeDownwardClearance(volume, cur, drop + 1.0f);
+            float maxDrop = downClear - 0.25f;
+            if (maxDrop <= 0.05f)
+                continue;
+
+            float actualDrop = MathF.Min(drop, maxDrop);
+            var desired = new Vector3(cur.X, cur.Y - actualDrop, cur.Z);
+            TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
         }
     }
 
@@ -285,6 +330,7 @@ public static class FlightTrajectorySmoother
         Gpu.EsdfField esdf,
         List<Vector3> pts,
         in OrganicConfigSnapshot cfg,
+        bool startIsGround,
         bool goalIsGround,
         Vector3 startAnchor,
         Vector3 endAnchor,
@@ -327,9 +373,16 @@ public static class FlightTrajectorySmoother
                     continue;
             }
 
+            if (grad.Y > 0f && !VoxelSearch.HasFlightHeadroom(volume, cur))
+            {
+                grad.Y = 0f;
+                if (grad.LengthSquared() < 1e-6f)
+                    continue;
+            }
+
             float u = 1f - dist / effectiveRadius;
             float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
-            TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
         }
     }
 
@@ -337,6 +390,7 @@ public static class FlightTrajectorySmoother
         VoxelMap volume,
         Gpu.EsdfField? esdf,
         List<Vector3> pts,
+        bool startIsGround,
         Vector3 startAnchor,
         Vector3 endAnchor,
         Vector3? avoidCenter,
@@ -345,6 +399,7 @@ public static class FlightTrajectorySmoother
         float endD2,
         Func<Vector3, float, bool>? isWalkableLandingFloor)
     {
+        var startPos = pts[0];
         var b = pts[^1];
 
         // Collapse redundant overhead drop-in elbows directly above a ground target
@@ -358,14 +413,19 @@ public static class FlightTrajectorySmoother
             var prevCheck = pts.Count == 3 ? startAnchor : prev;
 
             if (FlatDist(prev, b) > 6.0f
-                && TryFindLandingFlarePoint(volume, esdf, prev, prevCheck, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var flareCand))
+                && TryFindLandingFlarePoint(volume, esdf, prev, prevCheck, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var flareCand))
             {
                 pts[^2] = flareCand;
                 return;
             }
 
-            if (HasClearLine(volume, prevCheck, endAnchor, avoidCenter, avoidRadius)
-                && HasSafeApproachClearance(esdf, prevCheck, endAnchor, b, goalIsGround: true)
+            bool preservesFlightClear = HasFlightClearLine(volume, prevCheck, last, avoidCenter, avoidRadius)
+                && HasFlightClearLine(volume, last, endAnchor, avoidCenter, avoidRadius)
+                && !HasFlightClearLine(volume, prevCheck, endAnchor, avoidCenter, avoidRadius);
+
+            if (!preservesFlightClear
+                && HasClearLine(volume, prevCheck, endAnchor, avoidCenter, avoidRadius)
+                && HasSafeApproachClearance(esdf, prevCheck, endAnchor, startPos, startIsGround, b, goalIsGround: true)
                 && (!HasLowApproachLandingObstacle(volume, esdf, prev, b, b, floorY, endD2, isWalkableLandingFloor, out _)
                     || HasLowApproachLandingObstacle(volume, esdf, prev, last, b, floorY, endD2, isWalkableLandingFloor, out _)
                     || HasLowApproachLandingObstacle(volume, esdf, last, b, b, floorY, endD2, isWalkableLandingFloor, out _)))
@@ -379,7 +439,7 @@ public static class FlightTrajectorySmoother
 
         var a = pts[^2];
         var aCheck = pts.Count == 2 ? startAnchor : a;
-        if (TryFindLandingFlarePoint(volume, esdf, a, aCheck, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var cand))
+        if (TryFindLandingFlarePoint(volume, esdf, a, aCheck, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var cand))
             pts.Insert(pts.Count - 1, cand);
     }
 
@@ -388,6 +448,8 @@ public static class FlightTrajectorySmoother
         Gpu.EsdfField? esdf,
         Vector3 a,
         Vector3 aCheck,
+        Vector3 startPos,
+        bool startIsGround,
         Vector3 b,
         Vector3 endAnchor,
         Vector3? avoidCenter,
@@ -424,8 +486,8 @@ public static class FlightTrajectorySmoother
             if (IsEmpty(volume, cand)
                 && HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
                 && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
-                && HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
-                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true)
+                && HasSafeApproachClearance(esdf, aCheck, cand, startPos, startIsGround, b, goalIsGround: true)
+                && HasSafeApproachClearance(esdf, cand, endAnchor, startPos, startIsGround, b, goalIsGround: true)
                 && !HasLowApproachLandingObstacle(volume, esdf, aCheck, cand, b, floorY, endD2, isWalkableLandingFloor, out _)
                 && !HasLowApproachLandingObstacle(volume, esdf, cand, b, b, floorY, endD2, isWalkableLandingFloor, out _))
             {
@@ -525,11 +587,13 @@ public static class FlightTrajectorySmoother
         VoxelMap volume,
         Gpu.EsdfField esdf,
         List<Vector3> pts,
+        bool startIsGround,
         Vector3 startAnchor,
         Vector3 endAnchor,
         Vector3? avoidCenter,
         float avoidRadius)
     {
+        var startPos = pts[0];
         var a = pts[^2];
         var b = pts[^1];
         float segXZ = FlatDist(a, b);
@@ -580,8 +644,8 @@ public static class FlightTrajectorySmoother
 
             if (HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
                 && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
-                && HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
-                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true)
+                && HasSafeApproachClearance(esdf, aCheck, cand, startPos, startIsGround, b, goalIsGround: true)
+                && HasSafeApproachClearance(esdf, cand, endAnchor, startPos, startIsGround, b, goalIsGround: true)
                 && !HasFinalDescentObstacle(volume, esdf, aCheck, cand)
                 && !HasFinalDescentObstacle(volume, esdf, cand, b))
             {
@@ -734,6 +798,7 @@ public static class FlightTrajectorySmoother
         VoxelMap volume,
         Gpu.EsdfField? esdf,
         List<Vector3> work,
+        bool startIsGround,
         Vector3 startAnchor,
         Vector3 endAnchor,
         Vector3? avoidCenter,
@@ -742,6 +807,7 @@ public static class FlightTrajectorySmoother
         float endD2,
         Func<Vector3, float, bool>? isWalkableLandingFloor)
     {
+        var startPos = work[0];
         var endPos = work[^1];
         int minSegIdx = Math.Max(0, work.Count - 5);
         int firstBadIdx = -1;
@@ -835,8 +901,8 @@ public static class FlightTrajectorySmoother
 
                     if (!HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
                         || !HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
-                        || !HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
-                        || !HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true)
+                        || !HasSafeApproachClearance(esdf, aCheck, cand, startPos, startIsGround, b, goalIsGround: true)
+                        || !HasSafeApproachClearance(esdf, cand, endAnchor, startPos, startIsGround, b, goalIsGround: true)
                         || HasFinalDescentObstacle(volume, esdf, aCheck, cand)
                         || HasFinalDescentObstacle(volume, esdf, cand, b)
                         || HasLowApproachLandingObstacle(volume, esdf, a, cand, b, floorY, endD2, isWalkableLandingFloor, out _)
@@ -943,7 +1009,7 @@ public static class FlightTrajectorySmoother
             : pos;
     }
 
-    private static bool HasSafeApproachClearance(Gpu.EsdfField? esdf, Vector3 a, Vector3 b, Vector3 endPos, bool goalIsGround)
+    private static bool HasSafeApproachClearance(Gpu.EsdfField? esdf, Vector3 a, Vector3 b, Vector3 startPos, bool startIsGround, Vector3 endPos, bool goalIsGround)
     {
         if (esdf == null || !esdf.Has3D)
             return true;
@@ -955,13 +1021,21 @@ public static class FlightTrajectorySmoother
             float t = s / (float)steps;
             var p = Vector3.Lerp(a, b, t);
             float requiredClearance = MinApproachEsdfClearance;
+            if (startIsGround)
+            {
+                float startDistXZ = FlatDist(p, startPos);
+                if (startDistXZ <= 2.5f)
+                    continue;
+                if (startDistXZ < 8.0f)
+                    requiredClearance = MathF.Min(requiredClearance, Math.Clamp(startDistXZ * 0.17f, 0.45f, MinApproachEsdfClearance));
+            }
             if (goalIsGround)
             {
                 float distXZ = FlatDist(p, endPos);
                 if (distXZ <= 2.5f)
                     continue;
                 if (distXZ < 8.0f)
-                    requiredClearance = Math.Clamp(distXZ * 0.17f, 0.45f, MinApproachEsdfClearance);
+                    requiredClearance = MathF.Min(requiredClearance, Math.Clamp(distXZ * 0.17f, 0.45f, MinApproachEsdfClearance));
             }
             if (esdf.Sample3DDistance(p, out float d) && d < requiredClearance)
                 return false;
@@ -969,7 +1043,7 @@ public static class FlightTrajectorySmoother
         return true;
     }
 
-    private static void TryMovePoint(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, int index, Vector3 desired, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
+    private static void TryMovePoint(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, int index, Vector3 desired, Vector3 startPos, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
     {
         var orig = pts[index];
         var prev = index - 1 == 0 ? startAnchor : pts[index - 1];
@@ -978,6 +1052,10 @@ public static class FlightTrajectorySmoother
         var nextPos = pts[index + 1];
         var endPos = pts[^1];
         bool? origHasLandingObstacle = null;
+        bool origHadHeadroom = VoxelSearch.HasFlightHeadroom(volume, orig);
+        bool origHadFlightClear = HasFlightClearLine(volume, prev, orig, avoidCenter, avoidRadius)
+            && HasFlightClearLine(volume, orig, next, avoidCenter, avoidRadius);
+        bool? origHasSafeApproach = null;
 
         for (int scaleStep = 0; scaleStep < 3; ++scaleStep)
         {
@@ -1015,12 +1093,35 @@ public static class FlightTrajectorySmoother
                 }
             }
 
+            bool candHasHeadroom = VoxelSearch.HasFlightHeadroom(volume, cand);
+            if (origHadHeadroom && !candHasHeadroom)
+                continue;
+
+            if (origHadFlightClear
+                && (!HasFlightClearLine(volume, prev, cand, avoidCenter, avoidRadius)
+                    || !HasFlightClearLine(volume, cand, next, avoidCenter, avoidRadius)))
+            {
+                continue;
+            }
+
             if (cand.Y < orig.Y - 0.05f && esdf != null && esdf.Has3D)
             {
-                if (!HasSafeApproachClearance(esdf, prev, cand, endPos, goalIsGround)
-                    || !HasSafeApproachClearance(esdf, cand, next, endPos, goalIsGround))
+                bool fixesHeadroom = !origHadHeadroom && candHasHeadroom;
+                if (!fixesHeadroom)
                 {
-                    continue;
+                    origHasSafeApproach ??= HasSafeApproachClearance(esdf, prev, orig, startPos, startIsGround, endPos, goalIsGround)
+                        && HasSafeApproachClearance(esdf, orig, next, startPos, startIsGround, endPos, goalIsGround);
+                    bool worsensEsdf = esdf.Sample3DDistance(cand, out float candD)
+                        && esdf.Sample3DDistance(orig, out float origD)
+                        && candD < origD - 0.05f;
+                    if (origHasSafeApproach.Value || worsensEsdf)
+                    {
+                        if (!HasSafeApproachClearance(esdf, prev, cand, startPos, startIsGround, endPos, goalIsGround)
+                            || !HasSafeApproachClearance(esdf, cand, next, startPos, startIsGround, endPos, goalIsGround))
+                        {
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -1050,6 +1151,14 @@ public static class FlightTrajectorySmoother
     {
         var leaf = volume.FindLeafVoxel(p);
         return leaf.voxel != VoxelMap.InvalidVoxel && leaf.empty;
+    }
+
+    private static bool HasFlightClearLine(VoxelMap volume, Vector3 a, Vector3 b, Vector3? avoidCenter, float avoidRadius)
+    {
+        if (avoidRadius > 0f && avoidCenter.HasValue && NavmeshQuery.SegmentEntersAvoid(a, b, avoidCenter.Value, avoidRadius))
+            return false;
+
+        return VoxelSearch.FlightLineOfSight(volume, a, b);
     }
 
     private static bool HasClearLine(VoxelMap volume, Vector3 a, Vector3 b, Vector3? avoidCenter, float avoidRadius)

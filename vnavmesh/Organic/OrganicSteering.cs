@@ -1,5 +1,6 @@
 using DotRecast.Detour;
 using Navmesh.Movement;
+using Navmesh.NavVolume;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
@@ -73,7 +74,8 @@ public sealed class OrganicSteering
         Gpu.DynamicEntityCostField? dynamicCostField = null,
         Gpu.EsdfField? esdf = null,
         DtNavMeshQuery? navQuery = null,
-        IDtQueryFilter? navFilter = null)
+        IDtQueryFilter? navFilter = null,
+        VoxelMap? volume = null)
     {
         dt = Math.Clamp(dt, 1f / 240f, 0.1f);
         _jumpCooldown = MathF.Max(0f, _jumpCooldown - dt);
@@ -101,10 +103,20 @@ public sealed class OrganicSteering
         if (isFlying)
         {
             lookahead = Math.Clamp(_speedEma * 0.62f * turnAtten, 3.5f, 13.5f);
-            if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(playerPos, out float airClearance))
-                maxChordSagitta = Math.Clamp(airClearance * 0.45f, 0.85f, 2.40f);
+            float airClearance = 0f;
+            bool hasAirClearance = esdf != null && esdf.Has3D && esdf.Sample3DDistance(playerPos, out airClearance);
+            float upClear = volume != null ? VoxelSearch.ProbeUpwardClearance(volume, playerPos, 6.0f) : 6.0f;
+            if (hasAirClearance)
+                maxChordSagitta = Math.Clamp(airClearance * 0.35f, 0.25f, 2.40f);
             else
                 maxChordSagitta = 1.65f;
+
+            if ((hasAirClearance && airClearance < 3.5f) || upClear < 4.0f)
+            {
+                maxChordSagitta = MathF.Min(maxChordSagitta, upClear < 4.0f ? 0.30f : 0.45f);
+                float tightCap = upClear < 4.0f ? 3.5f : Math.Clamp(airClearance * 1.8f, 2.5f, 7.0f);
+                lookahead = Math.Clamp(_speedEma * 0.45f * turnAtten, 1.5f, tightCap);
+            }
 
             if (waypoints.Count > 0)
             {
@@ -122,6 +134,16 @@ public sealed class OrganicSteering
         }
 
         var (rawTarget, distToForcedOrEnd) = SamplePathTarget(playerPos, waypoints, lookahead, isFlying, applyChordSafety: true, maxChordSagitta);
+
+        if (isFlying && volume != null && waypoints.Count > 0 && Vector3.DistanceSquared(rawTarget, waypoints[0].Position) > 0.04f)
+        {
+            var playerLeaf = volume.FindLeafVoxel(playerPos);
+            if (playerLeaf.voxel == VoxelMap.InvalidVoxel || !playerLeaf.empty
+                || !VoxelSearch.FlightLineOfSight(volume, playerPos, rawTarget))
+            {
+                rawTarget = waypoints[0].Position;
+            }
+        }
 
         long playerPolyRef = 0;
         if (!isFlying && navQuery != null && navFilter != null)

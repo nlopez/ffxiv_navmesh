@@ -7,6 +7,7 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Navmesh.Debug;
+using Navmesh.NavVolume;
 using System;
 using System.Collections.Generic;
 using System.Numerics;
@@ -220,13 +221,22 @@ public class FollowPath : IDisposable
 
 				float baseHandoffRadius = MathF.Max(Tolerance, 0.85f);
 				float handoffRadius = baseHandoffRadius;
+				VoxelMap? flightVolume = null;
 				if (!IgnoreDeltaY)
 				{
+					flightVolume = _manager.Navmesh?.Volume;
 					var esdf = _manager.Navmesh?.Esdf;
-					if (esdf != null && esdf.Has3D && esdf.Sample3DDistance(player.Position, out float airClear) && airClear > 4.0f)
-						handoffRadius = MathF.Max(handoffRadius, 2.20f);
-					else
-						handoffRadius = MathF.Max(handoffRadius, 1.45f);
+					float airClear = 0f;
+					bool hasAirClear = esdf != null && esdf.Has3D && esdf.Sample3DDistance(player.Position, out airClear);
+					float upClear = flightVolume != null ? VoxelSearch.ProbeUpwardClearance(flightVolume, player.Position, 6.0f) : 6.0f;
+					bool flightConstrained = (hasAirClear && airClear <= 2.5f) || upClear < 4.0f;
+					if (!flightConstrained)
+					{
+						if (hasAirClear && airClear > 4.0f)
+							handoffRadius = MathF.Max(handoffRadius, 2.20f);
+						else
+							handoffRadius = MathF.Max(handoffRadius, 1.45f);
+					}
 				}
 				else
 				{
@@ -242,7 +252,9 @@ public class FollowPath : IDisposable
 					&& MathF.Abs(Waypoints[1].Position.Y - Waypoints[0].Position.Y) < 4.0f
 					&& Vector3.Dot(b - a, seg) > 0f
 					&& distToWp <= handoffRadius
-					&& (!IgnoreDeltaY || distToWp <= baseHandoffRadius || HasClearGroundLosToNext(player.Position, Waypoints[1].Position, isJumping));
+					&& (IgnoreDeltaY
+						? (distToWp <= baseHandoffRadius || HasClearGroundLosToNext(player.Position, Waypoints[1].Position, isJumping))
+						: (!inFlight || HasClearFlightLosToNext(flightVolume, player.Position, Waypoints[1].Position)));
 
 				bool droppedPastLedgeWp = false;
 				if (!standardHandoff && IgnoreDeltaY && segLenSq is > 0.01f and < 40f * 40f)
@@ -391,7 +403,8 @@ public class FollowPath : IDisposable
 					!isAerial && cfg.EnableDynamicEntityAvoidance ? _dynamicCostField : null,
 					_manager.Navmesh?.Esdf,
 					_steeringNavQuery,
-					_steeringNavFilter);
+					_steeringNavFilter,
+					_manager.Navmesh?.Volume);
 
 				_movement.DesiredPosition = steer.SteeringTarget;
 				if (!isAerial && steer.UseCustomWalkVector)
@@ -500,6 +513,18 @@ public class FollowPath : IDisposable
 		_touchedDownForFinalLanding = false;
 		_earlyTouchdownCommitted = false;
 		_committedEarlyFloorY = 0f;
+	}
+
+	private static bool HasClearFlightLosToNext(VoxelMap? volume, Vector3 from, Vector3 to)
+	{
+		if (volume == null)
+			return true;
+
+		var playerLeaf = volume.FindLeafVoxel(from);
+		if (playerLeaf.voxel == VoxelMap.InvalidVoxel || !playerLeaf.empty)
+			return true;
+
+		return VoxelSearch.FlightLineOfSight(volume, from, to);
 	}
 
 	private bool HasClearGroundLosToNext(Vector3 from, Vector3 to, bool isJumping = false)

@@ -84,6 +84,30 @@ public sealed class FlightProfile
         var mid = 0.5f * (fromPos + toPos);
         float mult = 1.0f;
 
+        float midEsdfDist = 0f;
+        bool hasMidEsdf = _esdfEnabled && _esdf!.Sample3DDistanceFast(mid, out midEsdfDist);
+        float toUpClear;
+        if (_esdfEnabled && _esdf!.Sample3DDistanceFast(toPos, out float toEsdfDist) && toEsdfDist >= 6.0f)
+            toUpClear = 6.0f;
+        else
+            toUpClear = VoxelSearch.ProbeUpwardClearance(_volume, toPos, 6.0f);
+
+        float upClear = toUpClear;
+        if (baseDistance > 4f)
+        {
+            float midUpClear = (hasMidEsdf && midEsdfDist >= 6.0f)
+                ? 6.0f
+                : VoxelSearch.ProbeUpwardClearance(_volume, mid, 6.0f);
+            upClear = MathF.Min(toUpClear, midUpClear);
+        }
+        float headroomPenalty = 0f;
+        if (upClear < 2.2f)
+        {
+            float deficit = 1f - Math.Clamp(upClear / 2.2f, 0f, 1f);
+            headroomPenalty = 2.5f + 3.5f * deficit;
+        }
+        mult += headroomPenalty;
+
         if (_cfg.EnableSimplexPheromone)
         {
             float simplex01 = 0.5f * (_simplex.Sample(mid) + 1f);
@@ -117,8 +141,9 @@ public sealed class FlightProfile
             float endFade = MathF.Min(takeoffFade, landingFade);
 
             // Cruise potential well: repel from ground/treetops in cruise, relax near takeoff/landing
+            float ceilingGroundScale = upClear < 6.0f ? Math.Clamp((upClear - 2.5f) / 3.5f, 0.1f, 1f) : 1f;
             float groundPenalty = endFade > 0f && hClear < _maxGroundPenaltyClearance
-                ? endFade * _cfg.FlightGroundPenaltyWeight * MathF.Exp(-hClear * _invScaleH)
+                ? endFade * ceilingGroundScale * _cfg.FlightGroundPenaltyWeight * MathF.Exp(-hClear * _invScaleH)
                 : 0f;
 
             // Mild ceiling penalty to settle into a bounded cruise band
@@ -157,12 +182,12 @@ public sealed class FlightProfile
 
         if (_esdfEnabled)
         {
-            if (_esdf!.Sample3DDistanceFast(mid, out float dist3D) && dist3D < _cfg.EsdfFlightRepulsionRadius)
+            if (hasMidEsdf && midEsdfDist < _cfg.EsdfFlightRepulsionRadius)
             {
                 float esdfStartFade = Math.Clamp((FlatDist(mid, _startPos) - 2.5f) * (1f / 5.0f), 0f, 1f);
                 float esdfGoalFade = _goalIsGround ? Math.Clamp((FlatDist(mid, _goalPos) - 10f) * (1f / 14f), 0f, 1f) : Math.Clamp((FlatDist(mid, _goalPos) - 2.5f) * (1f / 5.0f), 0f, 1f);
                 float esdfEndFade = MathF.Min(esdfStartFade, esdfGoalFade);
-                float u = 1f - dist3D * _invEsdfRadius;
+                float u = 1f - midEsdfDist * _invEsdfRadius;
                 mult += esdfEndFade * 0.65f * _cfg.EsdfFlightRepulsionWeight * u * u;
             }
         }

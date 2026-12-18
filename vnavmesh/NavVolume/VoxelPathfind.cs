@@ -117,7 +117,7 @@ public class VoxelPathfind
 
             // prefer LoS along the geometric corridor, otherwise pathfind and make sure it still clears
             List<(ulong voxel, Vector3 p)> leg;
-            if (!SegmentViolatesAvoid(curPos, nextPos) && VoxelSearch.LineOfSight(_volume, curVoxel, nextVoxel, curPos, nextPos))
+            if (!SegmentViolatesAvoid(curPos, nextPos) && VoxelSearch.FlightLineOfSight(_volume, curVoxel, nextVoxel, curPos, nextPos))
             {
                 leg = [(nextVoxel, nextPos)];
             }
@@ -603,7 +603,7 @@ public class VoxelPathfind
             if (grandParentIndex != parentIndex
                 && distanceSquared <= _raycastLimitSq
                 && !(existingG < float.MaxValue && grandParentNode.GScore + MathF.Sqrt(distanceSquared) >= existingG)
-                && VoxelSearch.LineOfSight(_volume, grandParentNode.Voxel, destVoxel, grandParentNode.Position, losDestPos)
+                && VoxelSearch.FlightLineOfSight(_volume, grandParentNode.Voxel, destVoxel, grandParentNode.Position, losDestPos, requireEndpointLateral: false)
                 && !RaycastViolatesAvoid(grandParentNode.Position, destPos))
             {
                 parentIndex = grandParentIndex;
@@ -1315,7 +1315,7 @@ public class VoxelPathfind
     {
         try
         {
-            return VoxelSearch.LineOfSight(_volume, fromV, toV, a, b);
+            return VoxelSearch.FlightLineOfSight(_volume, fromV, toV, a, b, requireEndpointLateral: false);
         }
         catch (PathfindLoopException)
         {
