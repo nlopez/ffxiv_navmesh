@@ -15,6 +15,123 @@ public class PathfindLoopException(ulong from, ulong to, Vector3 fromP, Vector3 
 
 public static class VoxelSearch
 {
+    private static readonly (int dx, int dy, int dz)[] CardinalDirections =
+    [
+        (0, 1, 0),
+        (0, -1, 0),
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ];
+
+    public static bool IsIsolatedVoxelPocket(VoxelMap volume, ulong startVoxel, int maxVoxels = 64)
+    {
+        if (startVoxel == VoxelMap.InvalidVoxel || !volume.IsEmpty(startVoxel))
+            return true;
+
+        if (volume.Levels.Length < 3)
+            return false;
+
+        var tmp = startVoxel;
+        var l0 = VoxelMap.DecodeIndex(ref tmp);
+        var l1 = VoxelMap.DecodeIndex(ref tmp);
+        var l2 = VoxelMap.DecodeIndex(ref tmp);
+        if (l0 == VoxelMap.IndexLevelMask || l1 == VoxelMap.IndexLevelMask || l2 == VoxelMap.IndexLevelMask)
+            return false;
+
+        if (maxVoxels <= 1)
+            return false;
+
+        var l0Desc = volume.Levels[0];
+        var l1Desc = volume.Levels[1];
+        var l2Desc = volume.Levels[2];
+
+        var visited = new HashSet<ulong>(maxVoxels);
+        var queue = new Queue<ulong>(maxVoxels);
+        visited.Add(startVoxel);
+        queue.Enqueue(startVoxel);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            var curTmp = cur;
+            var cl0 = VoxelMap.DecodeIndex(ref curTmp);
+            var cl1 = VoxelMap.DecodeIndex(ref curTmp);
+            var cl2 = VoxelMap.DecodeIndex(ref curTmp);
+            var l0Coords = l0Desc.IndexToVoxel(cl0);
+            var l1Coords = l1Desc.IndexToVoxel(cl1);
+            var l2Coords = l2Desc.IndexToVoxel(cl2);
+
+            foreach (var (dx, dy, dz) in CardinalDirections)
+            {
+                var nl2 = (l2Coords.x + dx, l2Coords.y + dy, l2Coords.z + dz);
+                if (l2Desc.InBounds(nl2))
+                {
+                    var nb = VoxelMap.EncodeIndex(l2Desc.VoxelToIndex(nl2));
+                    nb = VoxelMap.EncodeIndex(cl1, nb);
+                    nb = VoxelMap.EncodeIndex(cl0, nb);
+                    if (volume.IsEmpty(nb) && visited.Add(nb))
+                    {
+                        if (visited.Count >= maxVoxels)
+                            return false;
+                        queue.Enqueue(nb);
+                    }
+                    continue;
+                }
+
+                var nl1 = (l1Coords.x + dx, l1Coords.y + dy, l1Coords.z + dz);
+                if (l1Desc.InBounds(nl1))
+                {
+                    var nbL1 = VoxelMap.EncodeIndex(l1Desc.VoxelToIndex(nl1));
+                    nbL1 = VoxelMap.EncodeIndex(cl0, nbL1);
+                    if (volume.IsEmpty(nbL1))
+                        return false;
+
+                    int l2X = dx == 0 ? l2Coords.x : dx > 0 ? 0 : l2Desc.NumCellsX - 1;
+                    int l2Y = dy == 0 ? l2Coords.y : dy > 0 ? 0 : l2Desc.NumCellsY - 1;
+                    int l2Z = dz == 0 ? l2Coords.z : dz > 0 ? 0 : l2Desc.NumCellsZ - 1;
+                    var nb = VoxelMap.EncodeSubIndex(nbL1, l2Desc.VoxelToIndex(l2X, l2Y, l2Z), 2);
+                    if (volume.IsEmpty(nb) && visited.Add(nb))
+                    {
+                        if (visited.Count >= maxVoxels)
+                            return false;
+                        queue.Enqueue(nb);
+                    }
+                    continue;
+                }
+
+                var nl0 = (l0Coords.x + dx, l0Coords.y + dy, l0Coords.z + dz);
+                if (l0Desc.InBounds(nl0))
+                {
+                    var nbL0 = VoxelMap.EncodeIndex(l0Desc.VoxelToIndex(nl0));
+                    if (volume.IsEmpty(nbL0))
+                        return false;
+
+                    int l1X = dx == 0 ? l1Coords.x : dx > 0 ? 0 : l1Desc.NumCellsX - 1;
+                    int l1Y = dy == 0 ? l1Coords.y : dy > 0 ? 0 : l1Desc.NumCellsY - 1;
+                    int l1Z = dz == 0 ? l1Coords.z : dz > 0 ? 0 : l1Desc.NumCellsZ - 1;
+                    var nbL1 = VoxelMap.EncodeSubIndex(nbL0, l1Desc.VoxelToIndex(l1X, l1Y, l1Z), 1);
+                    if (volume.IsEmpty(nbL1))
+                        return false;
+
+                    int l2X = dx == 0 ? l2Coords.x : dx > 0 ? 0 : l2Desc.NumCellsX - 1;
+                    int l2Y = dy == 0 ? l2Coords.y : dy > 0 ? 0 : l2Desc.NumCellsY - 1;
+                    int l2Z = dz == 0 ? l2Coords.z : dz > 0 ? 0 : l2Desc.NumCellsZ - 1;
+                    var nb = VoxelMap.EncodeSubIndex(nbL1, l2Desc.VoxelToIndex(l2X, l2Y, l2Z), 2);
+                    if (volume.IsEmpty(nb) && visited.Add(nb))
+                    {
+                        if (visited.Count >= maxVoxels)
+                            return false;
+                        queue.Enqueue(nb);
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
     public static IEnumerable<(ulong index, bool empty)> EnumerateLeafVoxels(VoxelMap volume, Vector3 center, Vector3 halfExtent)
         => volume.RootTile.EnumerateLeafVoxels(center - halfExtent, center + halfExtent);
 
