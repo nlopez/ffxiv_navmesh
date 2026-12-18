@@ -760,4 +760,605 @@ public class VoxelPathfind
         else
             return nodeL.GScore > nodeR.GScore; // tie-break towards larger g-values
     }
+
+    private static readonly (int dx, int dy, int dz)[] CoarseCardinalDirections =
+    [
+        (0, 1, 0),
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+        (0, -1, 0),
+    ];
+
+    public List<(ulong voxel, Vector3 p)>? TryFindCoarsePath(
+        ulong fromVoxel,
+        ulong toVoxel,
+        Vector3 fromPos,
+        Vector3 toPos,
+        bool useRaycast,
+        CancellationToken cancel,
+        Vector3? avoidCenter = null,
+        float avoidRadius = 0,
+        Organic.FlightProfile? flightProfile = null)
+    {
+        if (fromVoxel == VoxelMap.InvalidVoxel
+            || toVoxel == VoxelMap.InvalidVoxel
+            || _volume.Levels.Length < 3
+            || !_volume.IsEmpty(fromVoxel)
+            || !_volume.IsEmpty(toVoxel))
+            return null;
+
+        if (fromVoxel == toVoxel)
+            return [(fromVoxel, fromPos)];
+
+        Vector3 avoidC = avoidCenter ?? default;
+        float avoidR = avoidRadius > 0 && avoidCenter.HasValue ? avoidRadius : 0f;
+        float avoidRSq = avoidR * avoidR;
+        float minAvoidSq = avoidR > 0f ? MathF.Min(avoidRSq, FlatDistSqXZ(fromPos, avoidC)) : 0f;
+
+        var goalLosPos = SafeLosPoint(toVoxel, toPos);
+
+        var startPortals = FindCoarsePortals(fromVoxel, fromPos, avoidC, avoidR, minAvoidSq, cancel);
+        if (startPortals.Count == 0)
+            return null;
+
+        var endPortals = FindCoarsePortals(toVoxel, toPos, avoidC, avoidR, minAvoidSq, cancel);
+        if (endPortals.Count == 0)
+            return null;
+
+        float hWeight = flightProfile != null ? flightProfile.HeuristicWeight : 1.15f;
+        float rayLimitSq = flightProfile != null && flightProfile.UseAnisotropicLimits ? 48f * 48f : 96f * 96f;
+
+        int initialCap = startPortals.Count * 4 + 64;
+        var gScore = new Dictionary<ulong, float>(initialCap);
+        var parent = new Dictionary<ulong, ulong>(initialCap);
+        var pos = new Dictionary<ulong, Vector3>(initialCap);
+        var closed = new HashSet<ulong>();
+        var open = new PriorityQueue<ulong, float>();
+        float bestH = float.MaxValue;
+
+        foreach (var (pv, portal) in startPortals)
+        {
+            var pPos = portal.path[^1].p;
+            if (gScore.TryGetValue(pv, out var existing) && portal.cost >= existing)
+                continue;
+            gScore[pv] = portal.cost;
+            parent[pv] = pv;
+            pos[pv] = pPos;
+            float h = Vector3.Distance(pPos, goalLosPos) * hWeight;
+            if (h < bestH)
+                bestH = h;
+            open.Enqueue(pv, portal.cost + h);
+        }
+
+        ulong bestEndPortal = VoxelMap.InvalidVoxel;
+        float bestTotalCost = float.MaxValue;
+        float minImproveH = 2.0f * hWeight;
+        int stepsSinceImprove = 0;
+        int expanded = 0;
+        var neighbours = new List<ulong>(64);
+
+        while (open.TryDequeue(out var cur, out var curF) && expanded < 32000)
+        {
+            if (curF >= bestTotalCost)
+                break;
+
+            if (!closed.Add(cur))
+                continue;
+
+            var curG = gScore[cur];
+            var curPos = pos[cur];
+
+            if (endPortals.TryGetValue(cur, out var ep))
+            {
+                float total = curG + ep.cost;
+                if (total < bestTotalCost)
+                {
+                    bestTotalCost = total;
+                    bestEndPortal = cur;
+                }
+                continue;
+            }
+
+            if ((++expanded & 0xff) == 0)
+                cancel.ThrowIfCancellationRequested();
+
+            float curH = Vector3.Distance(curPos, goalLosPos) * hWeight;
+            if (curH + minImproveH < bestH)
+            {
+                bestH = curH;
+                stepsSinceImprove = 0;
+            }
+            else if (++stepsSinceImprove >= 12000)
+            {
+                break;
+            }
+
+            neighbours.Clear();
+            CollectCoarseNeighbours(cur, neighbours);
+
+            var gp = parent[cur];
+            var gpPos = pos[gp];
+            var gpG = gScore[gp];
+
+            for (int i = 0; i < neighbours.Count; ++i)
+            {
+                var nb = neighbours[i];
+                if (closed.Contains(nb))
+                    continue;
+
+                var np = VoxelSearch.FindClosestVoxelPoint(_volume, nb, curPos);
+                if (avoidR > 0f && (FlatDistSqXZ(np, avoidC) + 1e-3f < minAvoidSq || SegmentViolatesAvoid(curPos, np, avoidC, avoidR, minAvoidSq)))
+                    continue;
+
+                float existingG = gScore.GetValueOrDefault(nb, float.MaxValue);
+                ulong chosenParent = cur;
+                Vector3 fromP = curPos;
+                float baseG = curG;
+                float baseDist;
+
+                if (useRaycast && gp != cur)
+                {
+                    float gpDistSq = Vector3.DistanceSquared(gpPos, np);
+                    if (gpDistSq <= rayLimitSq)
+                    {
+                        float gpDist = MathF.Sqrt(gpDistSq);
+                        if (!(existingG < float.MaxValue && gpG + gpDist >= existingG)
+                            && !SegmentViolatesAvoid(gpPos, np, avoidC, avoidR, minAvoidSq)
+                            && SafeLineOfSight(gp, nb, gpPos, np))
+                        {
+                            chosenParent = gp;
+                            fromP = gpPos;
+                            baseG = gpG;
+                            baseDist = gpDist;
+                        }
+                        else
+                        {
+                            baseDist = Vector3.Distance(curPos, np);
+                        }
+                    }
+                    else
+                    {
+                        baseDist = Vector3.Distance(curPos, np);
+                    }
+                }
+                else
+                {
+                    baseDist = Vector3.Distance(curPos, np);
+                }
+
+                if (existingG < float.MaxValue && baseG + baseDist >= existingG)
+                    continue;
+
+                float edgeCost = flightProfile != null
+                    ? flightProfile.EvaluateEdgeCost(fromP, np, baseDist)
+                    : baseDist + 0.2f * MathF.Abs(np.Y - fromP.Y);
+                float newG = baseG + edgeCost;
+                if (newG + 1e-5f < existingG)
+                {
+                    gScore[nb] = newG;
+                    parent[nb] = chosenParent;
+                    pos[nb] = np;
+                    float h = Vector3.Distance(np, goalLosPos) * hWeight;
+                    open.Enqueue(nb, newG + h);
+                }
+            }
+        }
+
+        if (bestEndPortal == VoxelMap.InvalidVoxel)
+            return null;
+
+        var coarseChain = new List<(ulong voxel, Vector3 p)>();
+        var walk = bestEndPortal;
+        while (true)
+        {
+            coarseChain.Add((walk, pos[walk]));
+            var p = parent[walk];
+            if (p == walk)
+                break;
+            walk = p;
+        }
+        coarseChain.Reverse();
+        var startPortalUsed = coarseChain[0].voxel;
+
+        var full = new List<(ulong voxel, Vector3 p)>();
+        var startPath = startPortals[startPortalUsed].path;
+        for (int i = 0; i < startPath.Count; ++i)
+        {
+            var item = startPath[i];
+            if (full.Count == 0 || full[^1].voxel != item.voxel)
+                full.Add(item);
+        }
+        for (int i = 1; i < coarseChain.Count; ++i)
+        {
+            var item = coarseChain[i];
+            if (full.Count == 0 || full[^1].voxel != item.voxel)
+                full.Add(item);
+        }
+        var endPath = endPortals[bestEndPortal].path;
+        for (int i = endPath.Count - 2; i >= 0; --i)
+        {
+            var item = endPath[i];
+            if (full.Count == 0 || full[^1].voxel != item.voxel)
+                full.Add(item);
+        }
+
+        if (full.Count > 0)
+        {
+            full[0] = (fromVoxel, fromPos);
+            if (full.Count > 1)
+                full[^1] = (toVoxel, toPos);
+        }
+
+        List<(ulong voxel, Vector3 p)> result;
+        if (useRaycast && full.Count > 2)
+        {
+            float maxPullSq = flightProfile != null && flightProfile.UseAnisotropicLimits ? 48f * 48f : float.MaxValue;
+            result = new List<(ulong voxel, Vector3 p)>(full.Count) { full[0] };
+            int anchor = 0;
+            while (anchor < full.Count - 1)
+            {
+                int furthest = anchor + 1;
+                var anchorNode = full[anchor];
+                var anchorLos = SafeLosPoint(anchorNode.voxel, anchorNode.p);
+                for (int probe = full.Count - 1; probe > anchor + 1; --probe)
+                {
+                    var probeNode = full[probe];
+                    if (Vector3.DistanceSquared(anchorNode.p, probeNode.p) > maxPullSq)
+                        continue;
+                    if (SegmentViolatesAvoid(anchorNode.p, probeNode.p, avoidC, avoidR, minAvoidSq))
+                        continue;
+                    var probeLos = SafeLosPoint(probeNode.voxel, probeNode.p);
+                    if (SafeLineOfSight(anchorNode.voxel, probeNode.voxel, anchorLos, probeLos))
+                    {
+                        furthest = probe;
+                        break;
+                    }
+                }
+                result.Add(full[furthest]);
+                anchor = furthest;
+            }
+        }
+        else
+        {
+            result = full;
+        }
+
+        result[0] = (fromVoxel, fromPos);
+        if (result.Count == 1)
+            result.Add((toVoxel, toPos));
+        else
+            result[^1] = (toVoxel, toPos);
+
+        return result;
+    }
+
+    private Dictionary<ulong, (float cost, List<(ulong voxel, Vector3 p)> path)> FindCoarsePortals(
+        ulong seedVoxel,
+        Vector3 seedPos,
+        Vector3 avoidC,
+        float avoidR,
+        float minAvoidSq,
+        CancellationToken cancel,
+        int maxNodes = 2048)
+    {
+        var seedLosPos = SafeLosPoint(seedVoxel, seedPos);
+        var portals = new Dictionary<ulong, (float cost, List<(ulong voxel, Vector3 p)> path)>();
+
+        if (IsCoarseVoxel(seedVoxel))
+        {
+            portals[seedVoxel] = (0f, [(seedVoxel, seedLosPos)]);
+            return portals;
+        }
+
+        // Step A: direct vertical upward column probe
+        var probePath = new List<(ulong voxel, Vector3 p)> { (seedVoxel, seedLosPos) };
+        var probeV = seedVoxel;
+        var probeP = seedLosPos;
+        float probeCost = 0f;
+        for (int i = 0; i < 64; ++i)
+        {
+            var (_, vmax) = _volume.VoxelBounds(probeV, 0);
+            var leaf = _volume.FindLeafVoxel(new Vector3(probeP.X, vmax.Y + 0.1f, probeP.Z));
+            if (leaf.voxel == VoxelMap.InvalidVoxel || !leaf.empty || leaf.voxel == probeV)
+                break;
+
+            var np = VoxelSearch.FindClosestVoxelPoint(_volume, leaf.voxel, probeP);
+            if (ViolatesPortalAvoid(probeP, np, avoidC, avoidR, minAvoidSq))
+                break;
+
+            probeCost += Vector3.Distance(probeP, np) * 0.85f;
+            probePath.Add((leaf.voxel, np));
+            probeV = leaf.voxel;
+            probeP = np;
+
+            if (IsCoarseVoxel(leaf.voxel))
+            {
+                portals[leaf.voxel] = (probeCost, probePath);
+                break;
+            }
+        }
+
+        // Step B: bounded upward-biased L2 Dijkstra
+        var bestG = new Dictionary<ulong, float> { [seedVoxel] = 0f };
+        var parentMap = new Dictionary<ulong, ulong> { [seedVoxel] = seedVoxel };
+        var posMap = new Dictionary<ulong, Vector3> { [seedVoxel] = seedLosPos };
+        var pq = new PriorityQueue<ulong, float>();
+        pq.Enqueue(seedVoxel, 0f);
+
+        int expanded = 0;
+        int extraAfterPortal = 0;
+        int iter = 0;
+        bool foundAbovePortal = portals.Count > 0;
+
+        while (pq.TryDequeue(out var cur, out var dequeuedG) && expanded < maxNodes)
+        {
+            if ((++iter & 0xff) == 0)
+                cancel.ThrowIfCancellationRequested();
+
+            if (!bestG.TryGetValue(cur, out var curG) || dequeuedG > curG + 1e-4f)
+                continue;
+
+            ++expanded;
+            if (foundAbovePortal && ++extraAfterPortal >= 128)
+                break;
+
+            var tmp = cur;
+            var l0Index = VoxelMap.DecodeIndex(ref tmp);
+            var l1Index = VoxelMap.DecodeIndex(ref tmp);
+            var l2Index = VoxelMap.DecodeIndex(ref tmp);
+            if (l2Index == VoxelMap.IndexLevelMask)
+                continue;
+
+            var l0Coords = _l0Desc.IndexToVoxel(l0Index);
+            var l1Coords = _l1Desc.IndexToVoxel(l1Index);
+            var l2Coords = _l2Desc.IndexToVoxel(l2Index);
+            var curPos = posMap[cur];
+
+            foreach (var (dx, dy, dz) in CoarseCardinalDirections)
+            {
+                ulong nb = VoxelMap.InvalidVoxel;
+                bool isCoarse = false;
+
+                var l2Neighbour = (l2Coords.x + dx, l2Coords.y + dy, l2Coords.z + dz);
+                if (_l2Desc.InBounds(l2Neighbour))
+                {
+                    var candidate = VoxelMap.EncodeIndex(_l2Desc.VoxelToIndex(l2Neighbour));
+                    candidate = VoxelMap.EncodeIndex(l1Index, candidate);
+                    candidate = VoxelMap.EncodeIndex(l0Index, candidate);
+                    if (_volume.IsEmpty(candidate))
+                        nb = candidate;
+                }
+                else
+                {
+                    var l1Neighbour = (l1Coords.x + dx, l1Coords.y + dy, l1Coords.z + dz);
+                    if (_l1Desc.InBounds(l1Neighbour))
+                    {
+                        var l1V = VoxelMap.EncodeIndex(_l1Desc.VoxelToIndex(l1Neighbour));
+                        l1V = VoxelMap.EncodeIndex(l0Index, l1V);
+                        if (_volume.IsEmpty(l1V))
+                        {
+                            nb = l1V;
+                            isCoarse = true;
+                        }
+                        else
+                        {
+                            int l2X = dx == 0 ? l2Coords.x : dx > 0 ? 0 : _l2Desc.NumCellsX - 1;
+                            int l2Y = dy == 0 ? l2Coords.y : dy > 0 ? 0 : _l2Desc.NumCellsY - 1;
+                            int l2Z = dz == 0 ? l2Coords.z : dz > 0 ? 0 : _l2Desc.NumCellsZ - 1;
+                            var l2V = VoxelMap.EncodeSubIndex(l1V, _l2Desc.VoxelToIndex(l2X, l2Y, l2Z), 2);
+                            if (_volume.IsEmpty(l2V))
+                                nb = l2V;
+                        }
+                    }
+                    else
+                    {
+                        var l0Neighbour = (l0Coords.x + dx, l0Coords.y + dy, l0Coords.z + dz);
+                        if (_l0Desc.InBounds(l0Neighbour))
+                        {
+                            var l0V = VoxelMap.EncodeIndex(_l0Desc.VoxelToIndex(l0Neighbour));
+                            if (_volume.IsEmpty(l0V))
+                            {
+                                nb = l0V;
+                                isCoarse = true;
+                            }
+                            else
+                            {
+                                int l1X = dx == 0 ? l1Coords.x : dx > 0 ? 0 : _l1Desc.NumCellsX - 1;
+                                int l1Y = dy == 0 ? l1Coords.y : dy > 0 ? 0 : _l1Desc.NumCellsY - 1;
+                                int l1Z = dz == 0 ? l1Coords.z : dz > 0 ? 0 : _l1Desc.NumCellsZ - 1;
+                                var l1V = VoxelMap.EncodeSubIndex(l0V, _l1Desc.VoxelToIndex(l1X, l1Y, l1Z), 1);
+                                if (_volume.IsEmpty(l1V))
+                                {
+                                    nb = l1V;
+                                    isCoarse = true;
+                                }
+                                else
+                                {
+                                    int l2X = dx == 0 ? l2Coords.x : dx > 0 ? 0 : _l2Desc.NumCellsX - 1;
+                                    int l2Y = dy == 0 ? l2Coords.y : dy > 0 ? 0 : _l2Desc.NumCellsY - 1;
+                                    int l2Z = dz == 0 ? l2Coords.z : dz > 0 ? 0 : _l2Desc.NumCellsZ - 1;
+                                    var l2V = VoxelMap.EncodeSubIndex(l1V, _l2Desc.VoxelToIndex(l2X, l2Y, l2Z), 2);
+                                    if (_volume.IsEmpty(l2V))
+                                        nb = l2V;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (nb == VoxelMap.InvalidVoxel)
+                    continue;
+
+                var np = VoxelSearch.FindClosestVoxelPoint(_volume, nb, curPos);
+                if (ViolatesPortalAvoid(curPos, np, avoidC, avoidR, minAvoidSq))
+                    continue;
+
+                float stepMult = dy > 0 ? 0.85f : dy < 0 ? 1.8f : 1.15f;
+                float newG = curG + Vector3.Distance(curPos, np) * stepMult;
+
+                if (isCoarse)
+                {
+                    if (!portals.TryGetValue(nb, out var existing) || newG + 1e-4f < existing.cost)
+                    {
+                        var path = new List<(ulong voxel, Vector3 p)>();
+                        var walk = cur;
+                        while (true)
+                        {
+                            path.Add((walk, posMap[walk]));
+                            var p = parentMap[walk];
+                            if (p == walk)
+                                break;
+                            walk = p;
+                        }
+                        path.Reverse();
+                        path.Add((nb, np));
+                        portals[nb] = (newG, path);
+                    }
+                    if (np.Y >= seedLosPos.Y - 1e-3f)
+                        foundAbovePortal = true;
+                }
+                else if (!bestG.TryGetValue(nb, out var oldG) || newG + 1e-4f < oldG)
+                {
+                    bestG[nb] = newG;
+                    parentMap[nb] = cur;
+                    posMap[nb] = np;
+                    pq.Enqueue(nb, newG);
+                }
+            }
+        }
+
+        return portals;
+    }
+
+    private void CollectCoarseNeighbours(ulong voxel, List<ulong> outNeighbours)
+    {
+        var tmp = voxel;
+        var l0Index = VoxelMap.DecodeIndex(ref tmp);
+        var l1Index = VoxelMap.DecodeIndex(ref tmp);
+        var l0Coords = _l0Desc.IndexToVoxel(l0Index);
+        var l1Coords = _l1Desc.IndexToVoxel(l1Index);
+
+        foreach (var (dx, dy, dz) in CoarseCardinalDirections)
+        {
+            if (l1Index != VoxelMap.IndexLevelMask)
+            {
+                var l1Neighbour = (l1Coords.x + dx, l1Coords.y + dy, l1Coords.z + dz);
+                if (_l1Desc.InBounds(l1Neighbour))
+                {
+                    var nb = VoxelMap.EncodeIndex(_l1Desc.VoxelToIndex(l1Neighbour));
+                    nb = VoxelMap.EncodeIndex(l0Index, nb);
+                    if (_volume.IsEmpty(nb))
+                        outNeighbours.Add(nb);
+                    continue;
+                }
+            }
+
+            var l0Neighbour = (l0Coords.x + dx, l0Coords.y + dy, l0Coords.z + dz);
+            if (_l0Desc.InBounds(l0Neighbour))
+            {
+                var l0V = VoxelMap.EncodeIndex(_l0Desc.VoxelToIndex(l0Neighbour));
+                if (_volume.IsEmpty(l0V))
+                {
+                    outNeighbours.Add(l0V);
+                }
+                else if (l1Index != VoxelMap.IndexLevelMask)
+                {
+                    int l1X = dx == 0 ? l1Coords.x : dx > 0 ? 0 : _l1Desc.NumCellsX - 1;
+                    int l1Y = dy == 0 ? l1Coords.y : dy > 0 ? 0 : _l1Desc.NumCellsY - 1;
+                    int l1Z = dz == 0 ? l1Coords.z : dz > 0 ? 0 : _l1Desc.NumCellsZ - 1;
+                    var l1V = VoxelMap.EncodeSubIndex(l0V, _l1Desc.VoxelToIndex(l1X, l1Y, l1Z), 1);
+                    if (_volume.IsEmpty(l1V))
+                        outNeighbours.Add(l1V);
+                }
+                else
+                {
+                    var (xmin, xmax) = dx == 0 ? (0, _l1Desc.NumCellsX - 1) : dx > 0 ? (0, 0) : (_l1Desc.NumCellsX - 1, _l1Desc.NumCellsX - 1);
+                    var (ymin, ymax) = dy == 0 ? (0, _l1Desc.NumCellsY - 1) : dy > 0 ? (0, 0) : (_l1Desc.NumCellsY - 1, _l1Desc.NumCellsY - 1);
+                    var (zmin, zmax) = dz == 0 ? (0, _l1Desc.NumCellsZ - 1) : dz > 0 ? (0, 0) : (_l1Desc.NumCellsZ - 1, _l1Desc.NumCellsZ - 1);
+                    for (int z = zmin; z <= zmax; ++z)
+                    {
+                        for (int x = xmin; x <= xmax; ++x)
+                        {
+                            for (int y = ymin; y <= ymax; ++y)
+                            {
+                                var v1 = VoxelMap.EncodeSubIndex(l0V, _l1Desc.VoxelToIndex(x, y, z), 1);
+                                if (_volume.IsEmpty(v1))
+                                    outNeighbours.Add(v1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool IsCoarseVoxel(ulong voxel)
+    {
+        var tmp = voxel;
+        VoxelMap.DecodeIndex(ref tmp);
+        VoxelMap.DecodeIndex(ref tmp);
+        var l2 = VoxelMap.DecodeIndex(ref tmp);
+        return l2 == VoxelMap.IndexLevelMask;
+    }
+
+    private Vector3 SafeLosPoint(ulong voxel, Vector3 pos)
+    {
+        var leaf = _volume.FindLeafVoxel(pos);
+        return leaf.voxel == voxel && leaf.empty
+            ? pos
+            : VoxelSearch.FindClosestVoxelPoint(_volume, voxel, pos, 0.1f);
+    }
+
+    private bool SafeLineOfSight(ulong fromV, ulong toV, Vector3 a, Vector3 b)
+    {
+        try
+        {
+            return VoxelSearch.LineOfSight(_volume, fromV, toV, a, b);
+        }
+        catch (PathfindLoopException)
+        {
+            return false;
+        }
+    }
+
+    private static float FlatDistSqXZ(Vector3 p, Vector3 c)
+    {
+        var dx = p.X - c.X;
+        var dz = p.Z - c.Z;
+        return dx * dx + dz * dz;
+    }
+
+    private static float SegmentMinDistSqXZ(Vector3 a, Vector3 b, Vector3 c)
+    {
+        var abx = b.X - a.X;
+        var abz = b.Z - a.Z;
+        var lenSq = abx * abx + abz * abz;
+        float t;
+        if (lenSq < 1e-6f)
+            t = 0;
+        else
+        {
+            t = ((c.X - a.X) * abx + (c.Z - a.Z) * abz) / lenSq;
+            t = Math.Clamp(t, 0f, 1f);
+        }
+        var dx = a.X + abx * t - c.X;
+        var dz = a.Z + abz * t - c.Z;
+        return dx * dx + dz * dz;
+    }
+
+    private static bool SegmentViolatesAvoid(Vector3 a, Vector3 b, Vector3 avoidC, float avoidR, float minAvoidSq)
+        => avoidR > 0f && SegmentMinDistSqXZ(a, b, avoidC) + 1e-3f < minAvoidSq;
+
+    private static bool ViolatesPortalAvoid(Vector3 curPos, Vector3 np, Vector3 avoidC, float avoidR, float minAvoidSq)
+    {
+        if (avoidR <= 0f)
+            return false;
+        float npDistSq = FlatDistSqXZ(np, avoidC);
+        float curDistSq = FlatDistSqXZ(curPos, avoidC);
+        if (curDistSq < minAvoidSq)
+            return npDistSq < curDistSq;
+        return npDistSq + 1e-3f < minAvoidSq || SegmentViolatesAvoid(curPos, np, avoidC, avoidR, minAvoidSq);
+    }
 }

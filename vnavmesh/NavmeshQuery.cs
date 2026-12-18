@@ -309,21 +309,7 @@ public class NavmeshQuery
 			return coveredResult;
 		}
 
-		var voxelPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
-		bool usedFallback = false;
-		bool nodeSpanUsedFallback = false;
-		if (flightProfile != null && !VolumeQuery.ReachedGoal)
-		{
-			Service.Log.Debug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
-			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
-			nodeSpanUsedFallback = true;
-			if (fallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || voxelPath.Count == 0))
-			{
-				voxelPath = fallbackPath;
-				usedFallback = true;
-			}
-		}
-		bool reachedGoal = VolumeQuery.ReachedGoal;
+		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback);
 		if (!reachedGoal && VolumeQuery.NodeSpan.Length <= 256)
 		{
 			var trappedVoxels = new HashSet<ulong>(VolumeQuery.NodeSpan.Length + 1) { startVoxel };
@@ -334,24 +320,13 @@ public class NavmeshQuery
 			if (retryStartVoxel != VoxelMap.InvalidVoxel)
 			{
 				Service.Log.Debug($"[pathfind] volume search from {startVoxel:X} stalled ({VolumeQuery.NodeSpan.Length} nodes); retrying from wider start voxel {retryStartVoxel:X}");
-				var retryPath = VolumeQuery.FindPath(retryStartVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
-				bool retryUsedFallback = false;
-				nodeSpanUsedFallback = false;
-				if (flightProfile != null && !VolumeQuery.ReachedGoal)
-				{
-					var retryFallbackPath = VolumeQuery.FindPath(retryStartVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
-					nodeSpanUsedFallback = true;
-					if (retryFallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || retryPath.Count == 0))
-					{
-						retryPath = retryFallbackPath;
-						retryUsedFallback = true;
-					}
-				}
-				if (retryPath.Count > 0 && (VolumeQuery.ReachedGoal || voxelPath.Count == 0 || Vector3.DistanceSquared(retryPath[^1].p, targetPos) < Vector3.DistanceSquared(voxelPath[^1].p, targetPos)))
+				var retryPath = FindVolumePathWithFallback(retryStartVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool retryReachedGoal, out bool retryUsedFallback, out bool retryNodeSpanUsedFallback);
+				nodeSpanUsedFallback = retryNodeSpanUsedFallback;
+				if (retryPath.Count > 0 && (retryReachedGoal || voxelPath.Count == 0 || Vector3.DistanceSquared(retryPath[^1].p, targetPos) < Vector3.DistanceSquared(voxelPath[^1].p, targetPos)))
 				{
 					startVoxel = retryStartVoxel;
 					voxelPath = retryPath;
-					reachedGoal = VolumeQuery.ReachedGoal;
+					reachedGoal = retryReachedGoal;
 					usedFallback = retryUsedFallback;
 				}
 			}
@@ -504,6 +479,55 @@ public class NavmeshQuery
 			pts);
 
 		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
+	}
+
+	private List<(ulong voxel, Vector3 p)> FindVolumePathWithFallback(
+		ulong startVoxel,
+		ulong endVoxel,
+		Vector3 from,
+		Vector3 targetPos,
+		bool useRaycast,
+		CancellationToken cancel,
+		Vector3? avoidCenter,
+		float avoidRadius,
+		Organic.FlightProfile? flightProfile,
+		out bool reachedGoal,
+		out bool usedFallback,
+		out bool nodeSpanUsedFallback)
+	{
+		var voxelPath = VolumeQuery!.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
+		reachedGoal = VolumeQuery.ReachedGoal;
+		usedFallback = false;
+		nodeSpanUsedFallback = false;
+
+		if (!reachedGoal && VolumeQuery.NodeSpan.Length > 256)
+		{
+			var coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile);
+			if ((coarsePath == null || coarsePath.Count == 0) && flightProfile != null)
+				coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null);
+			if (coarsePath is { Count: > 0 })
+			{
+				Service.Log.Debug($"[pathfind] coarse L0/L1 volume fallback reached goal voxel {endVoxel:X} ({coarsePath.Count} pts)");
+				reachedGoal = true;
+				usedFallback = true;
+				return coarsePath;
+			}
+		}
+
+		if (!reachedGoal && flightProfile != null)
+		{
+			Service.Log.Debug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
+			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
+			nodeSpanUsedFallback = true;
+			reachedGoal = VolumeQuery.ReachedGoal;
+			if (fallbackPath.Count > 0 && (reachedGoal || voxelPath.Count == 0))
+			{
+				voxelPath = fallbackPath;
+				usedFallback = true;
+			}
+		}
+
+		return voxelPath;
 	}
 
 	private bool TryRecoverSolidGoalFromVisitedNodes(
@@ -880,19 +904,9 @@ public class NavmeshQuery
 			if (landVoxel == VoxelMap.InvalidVoxel)
 				continue;
 
-			var airVoxelPath = VolumeQuery.FindPath(startVoxel, landVoxel, from, cand.AirPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
-			bool usedFallback = false;
-			if (flightProfile != null && !VolumeQuery.ReachedGoal)
-			{
-				var fallbackPath = VolumeQuery.FindPath(startVoxel, landVoxel, from, cand.AirPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
-				if (fallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || airVoxelPath.Count == 0))
-				{
-					airVoxelPath = fallbackPath;
-					usedFallback = true;
-				}
-			}
+			var airVoxelPath = FindVolumePathWithFallback(startVoxel, landVoxel, from, cand.AirPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool airReachedGoal, out bool usedFallback, out _);
 
-			if (!VolumeQuery.ReachedGoal || airVoxelPath.Count == 0)
+			if (!airReachedGoal || airVoxelPath.Count == 0)
 			{
 				failedLandPositions.Add(cand.LandPos);
 				continue;
