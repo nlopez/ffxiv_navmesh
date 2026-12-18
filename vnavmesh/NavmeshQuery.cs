@@ -420,11 +420,17 @@ public class NavmeshQuery
 				goalFloorY = directFloor.Value.Y;
 		}
 
+		Func<Vector3, float, bool>? isWalkableLandingFloor = goalFloorY.HasValue
+			? CreateWalkableLandingFloorCheck(targetPos, goalFloorY.Value)
+			: null;
+
 		var pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY)
+			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor)
 			: rawPts;
 
-		if (reachedGoal && pts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1]))
+		if (reachedGoal && pts.Count >= 2
+			&& (Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1])
+				|| (goalFloorY.HasValue && HasUnlandableFinalApproach(pts, targetPos, goalFloorY.Value))))
 		{
 			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior))
 			{
@@ -511,6 +517,15 @@ public class NavmeshQuery
 				reachedGoal = true;
 				usedFallback = true;
 				return coarsePath;
+			}
+
+			var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius);
+			if (octreePath.Count > 0)
+			{
+				Service.Log.Debug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
+				reachedGoal = true;
+				usedFallback = true;
+				return octreePath;
 			}
 		}
 
@@ -960,6 +975,113 @@ public class NavmeshQuery
 		return false;
 	}
 
+	private bool IsConnectedWalkableFloor(Vector3 p, float floorY, Vector3 goalPos, Vector3 goalOnMesh, RcVec3f goalRc, List<long> rayScratch)
+	{
+		MeshQuery.FindNearestPoly(new Vector3(p.X, floorY, p.Z).SystemToRecast(), new(0.45f, 3.5f, 0.45f), _reachableFilter, out long pr, out var nr, out bool isOver);
+		if (pr == 0 || !isOver || MathF.Abs(nr.Y - floorY) > 2.5f)
+			return false;
+
+		rayScratch.Clear();
+		var hit = new DtRaycastHit { path = rayScratch };
+		var status = MeshQuery.Raycast(pr, nr, goalRc, _reachableFilter, 0, ref hit, 0);
+		if (!status.Succeeded())
+			return false;
+		if (hit.t < 0.999f)
+		{
+			var hitPos = Vector3.Lerp(nr.RecastToSystem(), goalOnMesh, Math.Clamp(hit.t, 0f, 1f));
+			if (FlatDistXZ(hitPos, goalPos) > 2.0f || MathF.Abs(nr.Y - goalOnMesh.Y) > 1.5f)
+				return false;
+		}
+		return true;
+	}
+
+	private Func<Vector3, float, bool>? CreateWalkableLandingFloorCheck(Vector3 goalPos, float goalFloorY)
+	{
+		long goalPolyRef = FindNearestMeshPoly(goalPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: false);
+		if (goalPolyRef == 0)
+			return null;
+
+		var goalOnMesh = FindNearestPointOnMeshPoly(goalPos, goalPolyRef) ?? goalPos;
+		var goalRc = goalOnMesh.SystemToRecast();
+		var rayScratch = new List<long>(16);
+
+		return (Vector3 p, float floorY) => IsConnectedWalkableFloor(p, floorY, goalPos, goalOnMesh, goalRc, rayScratch);
+	}
+
+	private bool HasUnlandableFinalApproach(List<Vector3> pts, Vector3 targetPos, float goalFloorY)
+	{
+		if (pts.Count < 2)
+			return false;
+
+		long goalPolyRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: false);
+		if (goalPolyRef == 0)
+			return false;
+
+		var goalOnMesh = FindNearestPointOnMeshPoly(targetPos, goalPolyRef) ?? targetPos;
+		var goalRc = goalOnMesh.SystemToRecast();
+		var rayScratch = new List<long>(16);
+
+		const float stepSize = 0.5f;
+		const float maxPolyDist = 8.0f;
+		bool highNearGoal = false;
+		int runwayTotal = 0;
+		int runwayWalkable = 0;
+
+		float polyDist = 0f;
+		float prevCarry = 0f;
+		bool done = false;
+
+		for (int i = pts.Count - 1; i > 0 && !done; --i)
+		{
+			var segEnd = pts[i];
+			var segStart = pts[i - 1];
+			float segLen = Vector3.Distance(segEnd, segStart);
+			if (segLen < 1e-4f)
+				continue;
+
+			float along = stepSize - prevCarry;
+			while (along <= segLen)
+			{
+				if (polyDist + along > maxPolyDist)
+				{
+					done = true;
+					break;
+				}
+
+				var sample = Vector3.Lerp(segEnd, segStart, along / segLen);
+				float distXZ = FlatDistXZ(sample, targetPos);
+				if (distXZ > 6.0f)
+				{
+					done = true;
+					break;
+				}
+
+				if (distXZ >= 1.2f && distXZ <= 2.6f && sample.Y > goalFloorY + 1.8f)
+					highNearGoal = true;
+
+				if (distXZ >= 2.3f && distXZ <= 5.5f)
+				{
+					++runwayTotal;
+					if (IsConnectedWalkableFloor(sample, goalFloorY, targetPos, goalOnMesh, goalRc, rayScratch))
+						++runwayWalkable;
+				}
+
+				along += stepSize;
+			}
+
+			if (!done)
+			{
+				float lastSampleAlong = along - stepSize;
+				prevCarry = lastSampleAlong > 0f ? segLen - lastSampleAlong : prevCarry + segLen;
+				polyDist += segLen;
+				if (polyDist >= maxPolyDist)
+					break;
+			}
+		}
+
+		return highNearGoal && runwayTotal > 0 && runwayWalkable == 0;
+	}
+
 	private bool TryBuildObstructedLandingTail(
 		Vector3 targetPos,
 		float range,
@@ -1077,6 +1199,18 @@ public class NavmeshQuery
 			float probeHoverFly = float.MaxValue;
 			Vector3 probeHoverPt = default;
 
+			bool checkTargetLow = FlatDistXZ(flr, targetPos) >= 3.2f;
+			bool SegmentClearsTargetLow(Vector3 a, Vector3 b)
+			{
+				for (int s = 1; s < 16; ++s)
+				{
+					var p = Vector3.Lerp(a, b, s / 16f);
+					if (p.Y > walkGoalPos.Y + 0.8f && Vector3.Distance(p, targetPos) < 3.2f)
+						return false;
+				}
+				return true;
+			}
+
 			for (int idx = maxAnchorIdx; idx >= minIdx; --idx)
 			{
 				var ap = airPts[idx];
@@ -1086,9 +1220,23 @@ public class NavmeshQuery
 				float prefix = airPrefixDist[idx - minIdx];
 
 				bool directAvoidOk = avoidRadius <= 0f || !avoidCenter.HasValue || !SegmentEntersAvoid(ap, flr, avoidCenter.Value, avoidRadius);
-				if (directAvoidOk
+				bool directTargetClear = !checkTargetLow || SegmentClearsTargetLow(ap, flr);
+				bool directOk = directAvoidOk
+					&& directTargetClear
 					&& HasClearVoxelLine(volume, ap, candAir)
-					&& !Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, ap, flr))
+					&& !Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, ap, flr);
+				if (directOk)
+				{
+					float segXZ = FlatDistXZ(ap, flr);
+					if (segXZ > 2.5f)
+					{
+						float bt = 2.2f / segXZ;
+						var backPt = new Vector3(flr.X + (ap.X - flr.X) * bt, flr.Y, flr.Z + (ap.Z - flr.Z) * bt);
+						MeshQuery.FindNearestPoly(backPt.SystemToRecast(), new(0.45f, 3.5f, 0.45f), _reachableFilter, out long backRef, out var backRc, out bool backOver);
+						directOk = backRef != 0 && backOver && MathF.Abs(backRc.Y - flr.Y) <= 2.0f;
+					}
+				}
+				if (directOk)
 				{
 					float flyCost = prefix + Vector3.Distance(ap, flr);
 					if (flyCost < probeDirectFly)
@@ -1105,7 +1253,9 @@ public class NavmeshQuery
 						bool hoverAvoidOk = avoidRadius <= 0f || !avoidCenter.HasValue
 							|| (!SegmentEntersAvoid(ap, candHover, avoidCenter.Value, avoidRadius)
 								&& !SegmentEntersAvoid(candHover, flr, avoidCenter.Value, avoidRadius));
+						bool hoverTargetClear = !checkTargetLow || SegmentClearsTargetLow(ap, candHover);
 						if (hoverAvoidOk
+							&& hoverTargetClear
 							&& HasClearVoxelLine(volume, ap, candHover)
 							&& HasClearVoxelLine(volume, candHover, candAir)
 							&& !Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, ap, candHover))

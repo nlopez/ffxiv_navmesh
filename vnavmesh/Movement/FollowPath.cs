@@ -658,15 +658,16 @@ public class FollowPath : IDisposable
 
 		if (FlatDist(playerPos, floorPt) > 0.35f)
 		{
-			_steeringNavQuery.FindNearestPoly(playerPos.SystemToRecast(), new(0.6f, 5.0f, 0.6f), filter, out var underRef, out var underRc, out var underOver);
-			if (underRef != 0 && underOver && MathF.Abs(underRc.Y - floorPt.Y) <= 1.5f)
-			{
-				_landingRaycastScratch.Clear();
-				var underHit = new DtRaycastHit { path = _landingRaycastScratch };
-				var underStatus = _steeringNavQuery.Raycast(underRef, underRc, floorPt.SystemToRecast(), filter, 0, ref underHit, 0);
-				if (!underStatus.Succeeded() || underHit.t < 0.999f)
-					return false;
-			}
+			var underProbe = new Vector3(playerPos.X, MathF.Min(playerPos.Y, floorPt.Y), playerPos.Z);
+			_steeringNavQuery.FindNearestPoly(underProbe.SystemToRecast(), new(0.6f, 12.0f, 0.6f), filter, out var underRef, out var underRc, out var underOver);
+			if (underRef == 0 || !underOver || MathF.Abs(underRc.Y - floorPt.Y) > 2.5f)
+				return false;
+
+			_landingRaycastScratch.Clear();
+			var underHit = new DtRaycastHit { path = _landingRaycastScratch };
+			var underStatus = _steeringNavQuery.Raycast(underRef, underRc, floorPt.SystemToRecast(), filter, 0, ref underHit, 0);
+			if (!underStatus.Succeeded() || underHit.t < 0.999f)
+				return false;
 		}
 
 		var fwk = Framework.Instance();

@@ -1361,4 +1361,614 @@ public class VoxelPathfind
             return npDistSq < curDistSq;
         return npDistSq + 1e-3f < minAvoidSq || SegmentViolatesAvoid(curPos, np, avoidC, avoidR, minAvoidSq);
     }
+
+    private struct L2Summary
+    {
+        public byte Empty4;
+        public byte Solid4;
+        public ulong Empty2;
+        public ulong Solid2;
+    }
+
+    private readonly struct OctreeNode(ulong key, int parent, float g, Vector3 pos)
+    {
+        public readonly ulong Key = key;
+        public readonly int Parent = parent;
+        public readonly float G = g;
+        public readonly Vector3 Pos = pos;
+    }
+
+    public List<(ulong voxel, Vector3 p)> FindPathOctreeFallback(
+        ulong fromVoxel,
+        ulong toVoxel,
+        Vector3 fromPos,
+        Vector3 toPos,
+        CancellationToken cancel,
+        Vector3? avoidCenter = null,
+        float avoidRadius = 0,
+        int maxPops = 250000)
+    {
+        if (fromVoxel == VoxelMap.InvalidVoxel || toVoxel == VoxelMap.InvalidVoxel)
+            return [];
+
+        if (_volume.Levels.Length != 3
+            || _l1Desc.NumCellsX != 8 || _l1Desc.NumCellsY != 8 || _l1Desc.NumCellsZ != 8
+            || _l2Desc.NumCellsX != 8 || _l2Desc.NumCellsY != 8 || _l2Desc.NumCellsZ != 8)
+            return [];
+
+        if (fromVoxel == toVoxel)
+            return (fromPos - toPos).LengthSquared() <= 1e-6f
+                ? [(fromVoxel, fromPos)]
+                : [(fromVoxel, fromPos), (toVoxel, toPos)];
+
+        var avoidCenterVal = avoidCenter ?? default;
+        var avoidRad = avoidRadius > 0 && avoidCenter.HasValue ? avoidRadius : 0f;
+        var minAvoidDistSq = avoidRad > 0f ? MathF.Min(avoidRad * avoidRad, FlatDistSqXZ(fromPos, avoidCenterVal)) : 0f;
+
+        var l2Cache = new Dictionary<ulong, L2Summary>();
+        var startKey = LiftVoxel(fromVoxel, l2Cache);
+        var endKey = LiftVoxel(toVoxel, l2Cache);
+
+        const float hWeight = 1.35f;
+        var nodesF = new List<OctreeNode>(1024) { new(startKey, 0, 0f, fromPos) };
+        var nodesB = new List<OctreeNode>(1024) { new(endKey, 0, 0f, toPos) };
+        var idxF = new Dictionary<ulong, int>(1024) { [startKey] = 0 };
+        var idxB = new Dictionary<ulong, int>(1024) { [endKey] = 0 };
+        var closedF = new HashSet<ulong>(1024);
+        var closedB = new HashSet<ulong>(1024);
+        var openF = new PriorityQueue<int, float>(1024);
+        var openB = new PriorityQueue<int, float>(1024);
+
+        var initH = Vector3.Distance(fromPos, toPos) * hWeight;
+        openF.Enqueue(0, initH);
+        openB.Enqueue(0, initH);
+
+        bool found = false;
+        int meetF = 0;
+        int meetB = 0;
+
+        if (startKey == endKey)
+        {
+            found = true;
+        }
+        else
+        {
+            var neighbours = new List<ulong>(64);
+            var eps3 = new Vector3(0.1f);
+            int pops = 0;
+
+            while (openF.Count > 0 && openB.Count > 0 && pops < maxPops)
+            {
+                bool expandForward = (pops & 1) == 0;
+                var open = expandForward ? openF : openB;
+                var nodes = expandForward ? nodesF : nodesB;
+                var idx = expandForward ? idxF : idxB;
+                var closed = expandForward ? closedF : closedB;
+                var otherClosed = expandForward ? closedB : closedF;
+                var otherIdx = expandForward ? idxB : idxF;
+                var targetK = expandForward ? endKey : startKey;
+                var targetPos = expandForward ? toPos : fromPos;
+
+                if (!open.TryDequeue(out var ci, out _))
+                    continue;
+
+                var cn = nodes[ci];
+                if (!closed.Add(cn.Key))
+                    continue;
+
+                if ((pops & 0x3ff) == 0)
+                    cancel.ThrowIfCancellationRequested();
+                ++pops;
+
+                if (otherClosed.Contains(cn.Key))
+                {
+                    meetF = expandForward ? ci : otherIdx[cn.Key];
+                    meetB = expandForward ? otherIdx[cn.Key] : ci;
+                    found = true;
+                    break;
+                }
+
+                neighbours.Clear();
+                CollectOctreeNeighbours(cn.Key, l2Cache, neighbours);
+
+                for (int i = 0; i < neighbours.Count; ++i)
+                {
+                    var nk = neighbours[i];
+                    if (closed.Contains(nk))
+                        continue;
+
+                    var (bmin, bmax) = OctreeNodeBounds(nk);
+                    var ep = nk == targetK ? targetPos : Vector3.Clamp(cn.Pos, bmin + eps3, bmax - eps3);
+
+                    if (avoidRad > 0f && nk != targetK && FlatDistSqXZ(ep, avoidCenterVal) + 1e-3f < minAvoidDistSq)
+                        continue;
+
+                    var ng = cn.G + Vector3.Distance(cn.Pos, ep) + 0.2f * MathF.Abs(ep.Y - cn.Pos.Y);
+                    if (idx.TryGetValue(nk, out var ni))
+                    {
+                        if (ng + 1e-4f < nodes[ni].G)
+                        {
+                            nodes[ni] = new(nk, ci, ng, ep);
+                            open.Enqueue(ni, ng + Vector3.Distance(ep, targetPos) * hWeight);
+                        }
+                    }
+                    else
+                    {
+                        ni = nodes.Count;
+                        nodes.Add(new(nk, ci, ng, ep));
+                        idx[nk] = ni;
+                        open.Enqueue(ni, ng + Vector3.Distance(ep, targetPos) * hWeight);
+                    }
+
+                    if (otherClosed.Contains(nk))
+                    {
+                        meetF = expandForward ? ni : otherIdx[nk];
+                        meetB = expandForward ? otherIdx[nk] : ni;
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (found)
+                    break;
+            }
+        }
+
+        if (!found)
+            return [];
+
+        var raw = new List<Vector3>();
+        for (int i = meetF; ; i = nodesF[i].Parent)
+        {
+            raw.Add(nodesF[i].Pos);
+            if (nodesF[i].Parent == i)
+                break;
+        }
+        raw.Reverse();
+
+        int bi = meetB;
+        if (raw.Count == 0 || (nodesB[bi].Pos - raw[^1]).LengthSquared() > 1e-4f)
+            raw.Add(nodesB[bi].Pos);
+        while (nodesB[bi].Parent != bi)
+        {
+            bi = nodesB[bi].Parent;
+            if ((nodesB[bi].Pos - raw[^1]).LengthSquared() > 1e-4f)
+                raw.Add(nodesB[bi].Pos);
+        }
+        if ((raw[^1] - toPos).LengthSquared() > 1e-4f)
+            raw.Add(toPos);
+        if (raw.Count == 1)
+            raw.Add(toPos);
+
+        var fromLeaf = _volume.FindLeafVoxel(fromPos);
+        var startLosPos = fromLeaf.voxel == fromVoxel && fromLeaf.empty
+            ? fromPos
+            : VoxelSearch.FindClosestVoxelPoint(_volume, fromVoxel, fromPos);
+        var toLeaf = _volume.FindLeafVoxel(toPos);
+        var endLosPos = toLeaf.voxel == toVoxel && toLeaf.empty
+            ? toPos
+            : VoxelSearch.FindClosestVoxelPoint(_volume, toVoxel, toPos);
+
+        var rawVox = new ulong[raw.Count];
+        rawVox[0] = fromVoxel;
+        rawVox[^1] = toVoxel;
+        for (int i = 1; i < raw.Count - 1; ++i)
+            rawVox[i] = _volume.FindLeafVoxel(raw[i]).voxel;
+
+        var result = new List<(ulong voxel, Vector3 p)> { (fromVoxel, fromPos) };
+        int anchor = 0;
+        while (anchor < raw.Count - 1)
+        {
+            var aPos = raw[anchor];
+            var aLos = anchor == 0 ? startLosPos : aPos;
+            var av = rawVox[anchor];
+            int next = anchor + 1;
+
+            if (av != VoxelMap.InvalidVoxel)
+            {
+                for (int j = raw.Count - 1; j > anchor + 1; --j)
+                {
+                    var bPos = raw[j];
+                    if (avoidRad > 0f && SegmentMinDistSqXZ(aPos, bPos, avoidCenterVal) + 1e-3f < minAvoidDistSq)
+                        continue;
+                    var jv = rawVox[j];
+                    if (jv == VoxelMap.InvalidVoxel)
+                        continue;
+                    var bLos = j == raw.Count - 1 ? endLosPos : bPos;
+                    if (SafeLineOfSight(av, jv, aLos, bLos))
+                    {
+                        next = j;
+                        break;
+                    }
+                }
+            }
+
+            if (next == raw.Count - 1)
+                result.Add((toVoxel, toPos));
+            else
+                result.Add((rawVox[next] != VoxelMap.InvalidVoxel ? rawVox[next] : toVoxel, raw[next]));
+            anchor = next;
+        }
+
+        return result;
+    }
+
+    private static ulong PackOctreeNode(ushort l0, ushort l1, int subLevel, int x, int y, int z)
+        => l0 | ((ulong)l1 << 16) | ((ulong)subLevel << 32) | ((ulong)x << 35) | ((ulong)y << 38) | ((ulong)z << 41);
+
+    private static void UnpackOctreeNode(ulong key, out ushort l0, out ushort l1, out int subLevel, out int x, out int y, out int z)
+    {
+        l0 = (ushort)(key & 0xFFFF);
+        l1 = (ushort)((key >> 16) & 0xFFFF);
+        subLevel = (int)((key >> 32) & 0x7);
+        x = (int)((key >> 35) & 0x7);
+        y = (int)((key >> 38) & 0x7);
+        z = (int)((key >> 41) & 0x7);
+    }
+
+    private ulong LiftVoxel(ulong vox, Dictionary<ulong, L2Summary> l2Cache)
+    {
+        var tmp = vox;
+        var l0 = VoxelMap.DecodeIndex(ref tmp);
+        var l1 = VoxelMap.DecodeIndex(ref tmp);
+        var l2 = VoxelMap.DecodeIndex(ref tmp);
+
+        if (l1 == VoxelMap.IndexLevelMask)
+            return PackOctreeNode(l0, VoxelMap.IndexLevelMask, 0, 0, 0, 0);
+        if (l2 == VoxelMap.IndexLevelMask)
+            return PackOctreeNode(l0, l1, 1, 0, 0, 0);
+
+        var (x, y, z) = _l2Desc.IndexToVoxel(l2);
+        var l2Tile = GetL2Tile(l0, l1);
+        if (l2Tile != null)
+        {
+            var summary = GetL2Summary(l0, l1, l2Tile, l2Cache);
+            int b4 = (((z >> 2) << 1) + (x >> 2)) * 2 + (y >> 2);
+            if (((summary.Empty4 >> b4) & 1) != 0)
+                return PackOctreeNode(l0, l1, 2, x & ~3, y & ~3, z & ~3);
+            int b2 = (((z >> 1) << 2) + (x >> 1)) * 4 + (y >> 1);
+            if (((summary.Empty2 >> b2) & 1UL) != 0)
+                return PackOctreeNode(l0, l1, 3, x & ~1, y & ~1, z & ~1);
+        }
+
+        return PackOctreeNode(l0, l1, 4, x, y, z);
+    }
+
+    private (Vector3 min, Vector3 max) OctreeNodeBounds(ulong key)
+    {
+        UnpackOctreeNode(key, out var l0, out var l1, out var subLevel, out var x, out var y, out var z);
+        var l0Coords = _l0Desc.IndexToVoxel(l0);
+        var l0Min = _volume.RootTile.BoundsMin + new Vector3(l0Coords.x, l0Coords.y, l0Coords.z) * _l0Desc.CellSize;
+        if (subLevel == 0)
+            return (l0Min, l0Min + _l0Desc.CellSize);
+
+        var l1Coords = _l1Desc.IndexToVoxel(l1);
+        var l1Min = l0Min + new Vector3(l1Coords.x, l1Coords.y, l1Coords.z) * _l1Desc.CellSize;
+        if (subLevel == 1)
+            return (l1Min, l1Min + _l1Desc.CellSize);
+
+        int size = 1 << (4 - subLevel);
+        var bMin = l1Min + new Vector3(x, y, z) * _l2Desc.CellSize;
+        return (bMin, bMin + new Vector3(size) * _l2Desc.CellSize);
+    }
+
+    private VoxelMap.Tile? GetL2Tile(ushort l0, ushort l1)
+    {
+        var d0 = _volume.RootTile.Contents[l0];
+        if ((d0 & VoxelMap.VoxelOccupiedBit) == 0)
+            return null;
+        var id0 = d0 & VoxelMap.VoxelIdMask;
+        if (id0 == VoxelMap.VoxelIdMask)
+            return null;
+        var l1Tile = _volume.RootTile.Subdivision[id0];
+        var d1 = l1Tile.Contents[l1];
+        if ((d1 & VoxelMap.VoxelOccupiedBit) == 0)
+            return null;
+        var id1 = d1 & VoxelMap.VoxelIdMask;
+        if (id1 == VoxelMap.VoxelIdMask)
+            return null;
+        return l1Tile.Subdivision[id1];
+    }
+
+    private L2Summary GetL2Summary(ushort l0, ushort l1, VoxelMap.Tile l2Tile, Dictionary<ulong, L2Summary> cache)
+    {
+        var key = ((ulong)l0 << 16) | l1;
+        if (cache.TryGetValue(key, out var summary))
+            return summary;
+
+        var contents = l2Tile.Contents;
+        ulong empty2 = 0;
+        ulong solid2 = 0;
+        for (int oz = 0; oz < 4; ++oz)
+        {
+            for (int ox = 0; ox < 4; ++ox)
+            {
+                for (int oy = 0; oy < 4; ++oy)
+                {
+                    int bx = ox << 1, by = oy << 1, bz = oz << 1;
+                    bool allEmpty = true;
+                    bool allSolid = true;
+                    for (int dz = 0; dz < 2; ++dz)
+                    {
+                        for (int dx = 0; dx < 2; ++dx)
+                        {
+                            for (int dy = 0; dy < 2; ++dy)
+                            {
+                                bool occ = (contents[_l2Desc.VoxelToIndex(bx + dx, by + dy, bz + dz)] & VoxelMap.VoxelOccupiedBit) != 0;
+                                if (occ)
+                                    allEmpty = false;
+                                else
+                                    allSolid = false;
+                            }
+                        }
+                    }
+
+                    var bit = 1UL << ((oz * 4 + ox) * 4 + oy);
+                    if (allEmpty)
+                        empty2 |= bit;
+                    else if (allSolid)
+                        solid2 |= bit;
+                }
+            }
+        }
+
+        byte empty4 = 0;
+        byte solid4 = 0;
+        for (int qz = 0; qz < 2; ++qz)
+        {
+            for (int qx = 0; qx < 2; ++qx)
+            {
+                for (int qy = 0; qy < 2; ++qy)
+                {
+                    bool allEmpty = true;
+                    bool allSolid = true;
+                    for (int dz = 0; dz < 2; ++dz)
+                    {
+                        for (int dx = 0; dx < 2; ++dx)
+                        {
+                            for (int dy = 0; dy < 2; ++dy)
+                            {
+                                var bit2 = 1UL << (((qz * 2 + dz) * 4 + (qx * 2 + dx)) * 4 + (qy * 2 + dy));
+                                if ((empty2 & bit2) == 0)
+                                    allEmpty = false;
+                                if ((solid2 & bit2) == 0)
+                                    allSolid = false;
+                            }
+                        }
+                    }
+
+                    var bit4 = 1 << ((qz * 2 + qx) * 2 + qy);
+                    if (allEmpty)
+                        empty4 |= (byte)bit4;
+                    else if (allSolid)
+                        solid4 |= (byte)bit4;
+                }
+            }
+        }
+
+        summary = new L2Summary { Empty4 = empty4, Solid4 = solid4, Empty2 = empty2, Solid2 = solid2 };
+        cache[key] = summary;
+        return summary;
+    }
+
+    private void CollectOctreeNeighbours(ulong key, Dictionary<ulong, L2Summary> l2Cache, List<ulong> outNeighbours)
+    {
+        UnpackOctreeNode(key, out var l0, out var l1, out var subLevel, out var x, out var y, out var z);
+        var l0Coords = _l0Desc.IndexToVoxel(l0);
+        var rootContents = _volume.RootTile.Contents;
+
+        if (subLevel == 0)
+        {
+            foreach (var (dx, dy, dz) in CoarseCardinalDirections)
+            {
+                var nl0Coords = (l0Coords.x + dx, l0Coords.y + dy, l0Coords.z + dz);
+                if (!_l0Desc.InBounds(nl0Coords))
+                    continue;
+                var nl0 = _l0Desc.VoxelToIndex(nl0Coords);
+                var d0 = rootContents[nl0];
+                if ((d0 & VoxelMap.VoxelOccupiedBit) == 0)
+                {
+                    outNeighbours.Add(PackOctreeNode(nl0, VoxelMap.IndexLevelMask, 0, 0, 0, 0));
+                    continue;
+                }
+                var id0 = d0 & VoxelMap.VoxelIdMask;
+                if (id0 == VoxelMap.VoxelIdMask)
+                    continue;
+
+                var l1Tile = _volume.RootTile.Subdivision[id0];
+                var (lx0, lx1) = dx == 0 ? (0, 7) : dx > 0 ? (0, 0) : (7, 7);
+                var (ly0, ly1) = dy == 0 ? (0, 7) : dy > 0 ? (0, 0) : (7, 7);
+                var (lz0, lz1) = dz == 0 ? (0, 7) : dz > 0 ? (0, 0) : (7, 7);
+                for (int lz = lz0; lz <= lz1; ++lz)
+                {
+                    for (int lx = lx0; lx <= lx1; ++lx)
+                    {
+                        for (int ly = ly0; ly <= ly1; ++ly)
+                        {
+                            var nl1 = _l1Desc.VoxelToIndex(lx, ly, lz);
+                            var d1 = l1Tile.Contents[nl1];
+                            if ((d1 & VoxelMap.VoxelOccupiedBit) == 0)
+                            {
+                                outNeighbours.Add(PackOctreeNode(nl0, nl1, 1, 0, 0, 0));
+                                continue;
+                            }
+                            var id1 = d1 & VoxelMap.VoxelIdMask;
+                            if (id1 == VoxelMap.VoxelIdMask)
+                                continue;
+
+                            var l2Tile = l1Tile.Subdivision[id1];
+                            var summary = GetL2Summary(nl0, nl1, l2Tile, l2Cache);
+                            EmitFaceInL2(nl0, nl1, l2Tile, summary,
+                                dx == 0 ? 0 : dx > 0 ? 0 : 7,
+                                dy == 0 ? 0 : dy > 0 ? 0 : 7,
+                                dz == 0 ? 0 : dz > 0 ? 0 : 7,
+                                dx == 0 ? 7 : dx > 0 ? 0 : 7,
+                                dy == 0 ? 7 : dy > 0 ? 0 : 7,
+                                dz == 0 ? 7 : dz > 0 ? 0 : 7,
+                                outNeighbours);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        var l1Coords = _l1Desc.IndexToVoxel(l1);
+        int size = subLevel == 1 ? 8 : 1 << (4 - subLevel);
+
+        foreach (var (dx, dy, dz) in CoarseCardinalDirections)
+        {
+            if (subLevel >= 2)
+            {
+                int nx = x + (dx > 0 ? size : dx < 0 ? -1 : 0);
+                int ny = y + (dy > 0 ? size : dy < 0 ? -1 : 0);
+                int nz = z + (dz > 0 ? size : dz < 0 ? -1 : 0);
+                if (nx >= 0 && nx < 8 && ny >= 0 && ny < 8 && nz >= 0 && nz < 8)
+                {
+                    var l2Tile = GetL2Tile(l0, l1);
+                    if (l2Tile != null)
+                    {
+                        var summary = GetL2Summary(l0, l1, l2Tile, l2Cache);
+                        EmitFaceInL2(l0, l1, l2Tile, summary,
+                            dx == 0 ? x : nx,
+                            dy == 0 ? y : ny,
+                            dz == 0 ? z : nz,
+                            dx == 0 ? x + size - 1 : nx,
+                            dy == 0 ? y + size - 1 : ny,
+                            dz == 0 ? z + size - 1 : nz,
+                            outNeighbours);
+                    }
+                    continue;
+                }
+            }
+
+            var nl1Coords = (l1Coords.x + dx, l1Coords.y + dy, l1Coords.z + dz);
+            ushort nl0;
+            ushort nl1;
+            if (_l1Desc.InBounds(nl1Coords))
+            {
+                nl0 = l0;
+                nl1 = _l1Desc.VoxelToIndex(nl1Coords);
+            }
+            else
+            {
+                var nl0Coords = (l0Coords.x + dx, l0Coords.y + dy, l0Coords.z + dz);
+                if (!_l0Desc.InBounds(nl0Coords))
+                    continue;
+                nl0 = _l0Desc.VoxelToIndex(nl0Coords);
+                int nl1X = dx == 0 ? l1Coords.x : dx > 0 ? 0 : 7;
+                int nl1Y = dy == 0 ? l1Coords.y : dy > 0 ? 0 : 7;
+                int nl1Z = dz == 0 ? l1Coords.z : dz > 0 ? 0 : 7;
+                nl1 = _l1Desc.VoxelToIndex(nl1X, nl1Y, nl1Z);
+            }
+
+            var d0 = rootContents[nl0];
+            if ((d0 & VoxelMap.VoxelOccupiedBit) == 0)
+            {
+                outNeighbours.Add(PackOctreeNode(nl0, VoxelMap.IndexLevelMask, 0, 0, 0, 0));
+                continue;
+            }
+            var id0 = d0 & VoxelMap.VoxelIdMask;
+            if (id0 == VoxelMap.VoxelIdMask)
+                continue;
+
+            var nl1Tile = _volume.RootTile.Subdivision[id0];
+            var d1 = nl1Tile.Contents[nl1];
+            if ((d1 & VoxelMap.VoxelOccupiedBit) == 0)
+            {
+                outNeighbours.Add(PackOctreeNode(nl0, nl1, 1, 0, 0, 0));
+                continue;
+            }
+            var id1 = d1 & VoxelMap.VoxelIdMask;
+            if (id1 == VoxelMap.VoxelIdMask)
+                continue;
+
+            var nl2Tile = nl1Tile.Subdivision[id1];
+            var nSummary = GetL2Summary(nl0, nl1, nl2Tile, l2Cache);
+            int rx0 = dx == 0 ? (subLevel == 1 ? 0 : x) : (dx > 0 ? 0 : 7);
+            int ry0 = dy == 0 ? (subLevel == 1 ? 0 : y) : (dy > 0 ? 0 : 7);
+            int rz0 = dz == 0 ? (subLevel == 1 ? 0 : z) : (dz > 0 ? 0 : 7);
+            int rx1 = dx == 0 ? (subLevel == 1 ? 7 : x + size - 1) : rx0;
+            int ry1 = dy == 0 ? (subLevel == 1 ? 7 : y + size - 1) : ry0;
+            int rz1 = dz == 0 ? (subLevel == 1 ? 7 : z + size - 1) : rz0;
+            EmitFaceInL2(nl0, nl1, nl2Tile, nSummary, rx0, ry0, rz0, rx1, ry1, rz1, outNeighbours);
+        }
+    }
+
+    private void EmitFaceInL2(
+        ushort l0,
+        ushort l1,
+        VoxelMap.Tile l2Tile,
+        L2Summary summary,
+        int rx0, int ry0, int rz0,
+        int rx1, int ry1, int rz1,
+        List<ulong> outNeighbours)
+    {
+        var contents = l2Tile.Contents;
+        int qx0 = rx0 >> 2, qx1 = rx1 >> 2;
+        int qy0 = ry0 >> 2, qy1 = ry1 >> 2;
+        int qz0 = rz0 >> 2, qz1 = rz1 >> 2;
+
+        for (int qz = qz0; qz <= qz1; ++qz)
+        {
+            for (int qx = qx0; qx <= qx1; ++qx)
+            {
+                for (int qy = qy0; qy <= qy1; ++qy)
+                {
+                    int b4 = ((qz << 1) + qx) * 2 + qy;
+                    if (((summary.Solid4 >> b4) & 1) != 0)
+                        continue;
+
+                    int oxBase = qx << 2, oyBase = qy << 2, ozBase = qz << 2;
+                    if (((summary.Empty4 >> b4) & 1) != 0)
+                    {
+                        outNeighbours.Add(PackOctreeNode(l0, l1, 2, oxBase, oyBase, ozBase));
+                        continue;
+                    }
+
+                    int ix0 = Math.Max(rx0, oxBase), ix1 = Math.Min(rx1, oxBase + 3);
+                    int iy0 = Math.Max(ry0, oyBase), iy1 = Math.Min(ry1, oyBase + 3);
+                    int iz0 = Math.Max(rz0, ozBase), iz1 = Math.Min(rz1, ozBase + 3);
+
+                    int bx0 = ix0 >> 1, bx1 = ix1 >> 1;
+                    int by0 = iy0 >> 1, by1 = iy1 >> 1;
+                    int bz0 = iz0 >> 1, bz1 = iz1 >> 1;
+                    for (int bz = bz0; bz <= bz1; ++bz)
+                    {
+                        for (int bx = bx0; bx <= bx1; ++bx)
+                        {
+                            for (int by = by0; by <= by1; ++by)
+                            {
+                                int b2 = ((bz << 2) + bx) * 4 + by;
+                                if (((summary.Solid2 >> b2) & 1UL) != 0)
+                                    continue;
+
+                                int lxBase = bx << 1, lyBase = by << 1, lzBase = bz << 1;
+                                if (((summary.Empty2 >> b2) & 1UL) != 0)
+                                {
+                                    outNeighbours.Add(PackOctreeNode(l0, l1, 3, lxBase, lyBase, lzBase));
+                                    continue;
+                                }
+
+                                int fx0 = Math.Max(ix0, lxBase), fx1 = Math.Min(ix1, lxBase + 1);
+                                int fy0 = Math.Max(iy0, lyBase), fy1 = Math.Min(iy1, lyBase + 1);
+                                int fz0 = Math.Max(iz0, lzBase), fz1 = Math.Min(iz1, lzBase + 1);
+                                for (int fz = fz0; fz <= fz1; ++fz)
+                                {
+                                    for (int fx = fx0; fx <= fx1; ++fx)
+                                    {
+                                        for (int fy = fy0; fy <= fy1; ++fy)
+                                        {
+                                            if ((contents[_l2Desc.VoxelToIndex(fx, fy, fz)] & VoxelMap.VoxelOccupiedBit) == 0)
+                                                outNeighbours.Add(PackOctreeNode(l0, l1, 4, fx, fy, fz));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
