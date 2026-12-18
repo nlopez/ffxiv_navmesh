@@ -373,7 +373,7 @@ public class NavmeshQuery
 				rawAirPts.Add(landPos);
 
 				var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel)
+					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: landPos.Y)
 					: rawAirPts;
 
 				if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, airPts[^2], airPts[^1]))
@@ -423,8 +423,17 @@ public class NavmeshQuery
 		var rawPts = voxelPath.Select(r => r.p).ToList();
 		rawPts.Add(targetPos);
 
+		float? goalFloorY = null;
+		var directFloor = FindNearestPointOnMesh(targetPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: true);
+		if (directFloor.HasValue)
+		{
+			float dy = targetPos.Y - directFloor.Value.Y;
+			if (FlatDistXZ(targetPos, directFloor.Value) <= 1.5f && dy is >= -0.75f and <= 3.5f)
+				goalFloorY = directFloor.Value.Y;
+		}
+
 		var pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel)
+			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY)
 			: rawPts;
 
 		if (reachedGoal && pts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1]))
@@ -521,9 +530,9 @@ public class NavmeshQuery
 		walkGoalPos = targetPos;
 		snappedToExterior = false;
 
-		long endMeshRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 2.0f, halfExtentY: 2.5f, allowUnreachable: false);
+		long endMeshRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 2.0f, halfExtentY: 3.5f, allowUnreachable: false);
 		if (endMeshRef == 0)
-			endMeshRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 2.0f, halfExtentY: 2.5f, allowUnreachable: true);
+			endMeshRef = FindNearestMeshPoly(targetPos, halfExtentXZ: 2.0f, halfExtentY: 3.5f, allowUnreachable: true);
 		if (endMeshRef == 0)
 			return false;
 
@@ -532,7 +541,8 @@ public class NavmeshQuery
 			return false;
 
 		var endMeshPos = endMeshPosOpt.Value;
-		if (FlatDistXZ(targetPos, endMeshPos) > 2.0f || MathF.Abs(targetPos.Y - endMeshPos.Y) > 2.5f)
+		float dy = targetPos.Y - endMeshPos.Y;
+		if (FlatDistXZ(targetPos, endMeshPos) > 2.0f || dy < -2.0f || dy > 3.5f)
 			return false;
 
 		var island = TryFindSmallNavIsland(endMeshRef, maxPolys: 64);
@@ -560,7 +570,7 @@ public class NavmeshQuery
 				continue;
 
 			var closest = closestOpt.Value;
-			if (MathF.Abs(closest.Y - targetPos.Y) > 2.5f)
+			if (MathF.Abs(closest.Y - endMeshPos.Y) > 2.5f)
 				continue;
 
 			float d = Vector3.Distance(closest, targetPos);
@@ -819,7 +829,7 @@ public class NavmeshQuery
 			rawAirPts.Add(cand.LandPos);
 
 			var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel)
+				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y)
 				: rawAirPts;
 
 			if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, airPts[^2], airPts[^1]))

@@ -19,7 +19,8 @@ public static class FlightTrajectorySmoother
         float avoidRadius = 0f,
         Gpu.EsdfField? esdf = null,
         ulong startVoxel = VoxelMap.InvalidVoxel,
-        ulong endVoxel = VoxelMap.InvalidVoxel)
+        ulong endVoxel = VoxelMap.InvalidVoxel,
+        float? goalFloorY = null)
     {
         if (rawPoints.Count <= 1 || !cfg.EnableFlightSmoothing)
             return rawPoints;
@@ -37,7 +38,10 @@ public static class FlightTrajectorySmoother
 
         var startAnchor = ResolveEndpointAnchor(volume, pts[0], startVoxel);
         var endAnchor = ResolveEndpointAnchor(volume, pts[^1], endVoxel);
-        bool goalIsGround = ProbeDownwardClearance(volume, pts[^1], 6f) <= 2.5f;
+        float endDownClear = ProbeDownwardClearance(volume, pts[^1], 6f);
+        bool goalIsGround = goalFloorY.HasValue || endDownClear <= 2.5f;
+        float floorY = goalFloorY ?? (pts[^1].Y - endDownClear);
+        float endD2 = (esdf != null && esdf.Has2D && esdf.Sample2D(pts[^1], out float sampledEndD2, out _)) ? sampledEndD2 : 1.0f;
 
         // If A* collapsed to 2 endpoints over a long distance, seed a gentle liftoff-cruise-flare arc when unobstructed
         if (pts.Count == 2 && cfg.EnableAnisotropicFlight)
@@ -60,24 +64,31 @@ public static class FlightTrajectorySmoother
         }
 
         if (goalIsGround && pts.Count >= 2)
-            TryInsertLandingApproach(volume, esdf, pts, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            TryInsertLandingApproach(volume, esdf, pts, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
 
         if (pts.Count < 3)
+        {
+            if (goalIsGround && pts.Count >= 2)
+                TryDetourFinalApproachGroundObstacle(volume, esdf, pts, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
             return pts;
+        }
 
         // Subdivide sharp corners with pre- and post-corner bevels so banked arcs have room to curve
         var work = SubdivideCorners(pts);
 
         for (int pass = 0; pass < 5; ++pass)
         {
-            ApplyBankedTurnPass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
-            ApplyPitchFlarePass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            ApplyBankedTurnPass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
+            ApplyPitchFlarePass(volume, esdf, work, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
             if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
-                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
         }
 
         if (goalIsGround && esdf != null && esdf.Has3D && work.Count >= 2)
             TryDetourFinalSegmentObstacle(volume, esdf, work, startAnchor, endAnchor, avoidCenter, avoidRadius);
+
+        if (goalIsGround && work.Count >= 2)
+            TryDetourFinalApproachGroundObstacle(volume, esdf, work, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
 
         // Light collinear cleanup preserving curves and flare points
         var cleaned = new List<Vector3>(work.Count) { work[0] };
@@ -96,7 +107,10 @@ public static class FlightTrajectorySmoother
             if (goalIsGround && FlatDist(cur, work[^1]) < 8.0f
                 && cur.Y > MathF.Max(prev.Y, nextCheck.Y) + 0.30f
                 && HasClearLine(volume, prevCheck, nextCheck, avoidCenter, avoidRadius)
-                && HasSafeApproachClearance(esdf, prevCheck, nextCheck, work[^1], goalIsGround))
+                && HasSafeApproachClearance(esdf, prevCheck, nextCheck, work[^1], goalIsGround)
+                && (!HasLowApproachLandingObstacle(volume, esdf, prev, next, work[^1], floorY, endD2, out _)
+                    || HasLowApproachLandingObstacle(volume, esdf, prev, cur, work[^1], floorY, endD2, out _)
+                    || HasLowApproachLandingObstacle(volume, esdf, cur, next, work[^1], floorY, endD2, out _)))
             {
                 continue;
             }
@@ -114,7 +128,11 @@ public static class FlightTrajectorySmoother
                         && curD < cfg.EsdfFlightRepulsionRadius
                         && esdf.Sample3DDistance(proj, out float projD)
                         && curD - projD > 0.25f;
-                    if (!preserveEsdf)
+                    bool preserveLanding = goalIsGround
+                        && HasLowApproachLandingObstacle(volume, esdf, prev, next, work[^1], floorY, endD2, out _)
+                        && !HasLowApproachLandingObstacle(volume, esdf, prev, cur, work[^1], floorY, endD2, out _)
+                        && !HasLowApproachLandingObstacle(volume, esdf, cur, next, work[^1], floorY, endD2, out _);
+                    if (!preserveEsdf && !preserveLanding)
                         continue;
                 }
             }
@@ -185,7 +203,7 @@ public static class FlightTrajectorySmoother
         return outPts;
     }
 
-    private static void ApplyBankedTurnPass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
+    private static void ApplyBankedTurnPass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2)
     {
         for (int i = 1; i < pts.Count - 1; ++i)
         {
@@ -203,7 +221,7 @@ public static class FlightTrajectorySmoother
                 {
                     var verticalTarget = 0.25f * prev + 0.50f * cur + 0.25f * next;
                     var verticalDesired = Vector3.Lerp(cur, verticalTarget, 0.65f);
-                    TryMovePoint(volume, esdf, pts, i, verticalDesired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+                    TryMovePoint(volume, esdf, pts, i, verticalDesired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
                 }
                 continue;
             }
@@ -221,11 +239,11 @@ public static class FlightTrajectorySmoother
             float blend = Math.Clamp(turnAngle / MathF.PI, 0.25f, 0.75f);
             var desired = Vector3.Lerp(cur, bezierTarget, blend);
 
-            TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
         }
     }
 
-    private static void ApplyPitchFlarePass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
+    private static void ApplyPitchFlarePass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2)
     {
         var endPos = pts[^1];
         for (int i = 1; i < pts.Count - 1; ++i)
@@ -247,12 +265,16 @@ public static class FlightTrajectorySmoother
             float distToEndXZ = FlatDist(cur, endPos);
             float glideY = endPos.Y + MathF.Max(1.40f, distToEndXZ * 0.28f);
             if (goalIsGround && distToEndXZ < 22f && cur.Y > glideY)
+            {
+                if (IsOverLandingObstacleColumn(volume, esdf, cur, endPos, floorY, endD2, out _))
+                    glideY = MathF.Max(glideY, endPos.Y + 2.65f);
                 targetY = MathF.Min(targetY, glideY);
+            }
 
             if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ < 22f && cur.Y > glideY))
             {
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
-                TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+                TryMovePoint(volume, esdf, pts, i, desired, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
             }
         }
     }
@@ -266,7 +288,9 @@ public static class FlightTrajectorySmoother
         Vector3 startAnchor,
         Vector3 endAnchor,
         Vector3? avoidCenter,
-        float avoidRadius)
+        float avoidRadius,
+        float floorY,
+        float endD2)
     {
         var startPos = pts[0];
         var endPos = pts[^1];
@@ -303,7 +327,7 @@ public static class FlightTrajectorySmoother
 
             float u = 1f - dist / effectiveRadius;
             float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
-            TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius);
+            TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2);
         }
     }
 
@@ -314,7 +338,9 @@ public static class FlightTrajectorySmoother
         Vector3 startAnchor,
         Vector3 endAnchor,
         Vector3? avoidCenter,
-        float avoidRadius)
+        float avoidRadius,
+        float floorY,
+        float endD2)
     {
         var b = pts[^1];
 
@@ -329,14 +355,17 @@ public static class FlightTrajectorySmoother
             var prevCheck = pts.Count == 3 ? startAnchor : prev;
 
             if (FlatDist(prev, b) > 6.0f
-                && TryFindLandingFlarePoint(volume, esdf, prev, prevCheck, b, endAnchor, avoidCenter, avoidRadius, out var flareCand))
+                && TryFindLandingFlarePoint(volume, esdf, prev, prevCheck, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, out var flareCand))
             {
                 pts[^2] = flareCand;
                 return;
             }
 
             if (HasClearLine(volume, prevCheck, endAnchor, avoidCenter, avoidRadius)
-                && HasSafeApproachClearance(esdf, prevCheck, endAnchor, b, goalIsGround: true))
+                && HasSafeApproachClearance(esdf, prevCheck, endAnchor, b, goalIsGround: true)
+                && (!HasLowApproachLandingObstacle(volume, esdf, prev, b, b, floorY, endD2, out _)
+                    || HasLowApproachLandingObstacle(volume, esdf, prev, last, b, floorY, endD2, out _)
+                    || HasLowApproachLandingObstacle(volume, esdf, last, b, b, floorY, endD2, out _)))
             {
                 pts.RemoveAt(pts.Count - 2);
                 continue;
@@ -347,7 +376,7 @@ public static class FlightTrajectorySmoother
 
         var a = pts[^2];
         var aCheck = pts.Count == 2 ? startAnchor : a;
-        if (TryFindLandingFlarePoint(volume, esdf, a, aCheck, b, endAnchor, avoidCenter, avoidRadius, out var cand))
+        if (TryFindLandingFlarePoint(volume, esdf, a, aCheck, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, out var cand))
             pts.Insert(pts.Count - 1, cand);
     }
 
@@ -360,6 +389,8 @@ public static class FlightTrajectorySmoother
         Vector3 endAnchor,
         Vector3? avoidCenter,
         float avoidRadius,
+        float floorY,
+        float endD2,
         out Vector3 flarePoint)
     {
         flarePoint = default;
@@ -390,7 +421,9 @@ public static class FlightTrajectorySmoother
                 && HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
                 && HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
                 && HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
-                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true))
+                && HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true)
+                && !HasLowApproachLandingObstacle(volume, esdf, aCheck, cand, b, floorY, endD2, out _)
+                && !HasLowApproachLandingObstacle(volume, esdf, cand, b, b, floorY, endD2, out _))
             {
                 flarePoint = cand;
                 return true;
@@ -557,12 +590,308 @@ public static class FlightTrajectorySmoother
             pts.Insert(pts.Count - 1, bestCand);
     }
 
+    private static bool IsOverLandingObstacleColumn(
+        VoxelMap volume,
+        Gpu.EsdfField? esdf,
+        Vector3 p,
+        Vector3 endPos,
+        float goalFloorY,
+        float endD2,
+        out float sampleScore)
+    {
+        sampleScore = 0f;
+        float distXZ = FlatDist(p, endPos);
+        if (distXZ <= 0.65f || distXZ > 5.5f)
+            return false;
+
+        bool obstructed = false;
+        float score = 0f;
+
+        float d2 = 0f;
+        bool hasD2 = esdf != null && esdf.Has2D && esdf.Sample2D(p, out d2, out _);
+        float minD2 = endD2 >= 0.50f ? 0.40f : 0.20f;
+        if (hasD2 && d2 < minD2)
+        {
+            obstructed = true;
+            score = d2 - 2.0f;
+        }
+
+        var probeStart = new Vector3(p.X, MathF.Max(p.Y, endPos.Y + 0.5f), p.Z);
+        float probeDepth = MathF.Max(6f, probeStart.Y - goalFloorY + 2f);
+        float downClear = ProbeDownwardClearance(volume, probeStart, probeDepth);
+        float solidTopY = probeStart.Y - downClear;
+        float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
+        float slopeAllowance = (!hasD2 || d2 >= 0.45f) ? distXZ * 0.35f : 0f;
+        if (solidTopY > goalFloorY + cellY + 0.35f + slopeAllowance)
+        {
+            obstructed = true;
+            score = MathF.Min(score, -(solidTopY - goalFloorY));
+        }
+
+        sampleScore = score;
+        return obstructed;
+    }
+
+    private static bool IsLowOverLandingObstacle(
+        VoxelMap volume,
+        Gpu.EsdfField? esdf,
+        Vector3 p,
+        Vector3 endPos,
+        float goalFloorY,
+        float endD2,
+        out float score)
+    {
+        score = 0f;
+        if (p.Y > endPos.Y + 2.45f)
+            return false;
+
+        return IsOverLandingObstacleColumn(volume, esdf, p, endPos, goalFloorY, endD2, out score);
+    }
+
+    private static bool HasLowApproachLandingObstacle(
+        VoxelMap volume,
+        Gpu.EsdfField? esdf,
+        Vector3 a,
+        Vector3 b,
+        Vector3 endPos,
+        float goalFloorY,
+        float endD2,
+        out Vector3 worstPt)
+    {
+        worstPt = default;
+
+        if (MathF.Min(a.Y, b.Y) > endPos.Y + 2.45f)
+            return false;
+
+        if (FlatDist(a, endPos) > 5.5f && FlatDist(b, endPos) > 5.5f)
+        {
+            float abX = b.X - a.X;
+            float abZ = b.Z - a.Z;
+            float abLenSq = abX * abX + abZ * abZ;
+            float closestDistXZ;
+            if (abLenSq > 1e-6f)
+            {
+                float tClosest = Math.Clamp(((endPos.X - a.X) * abX + (endPos.Z - a.Z) * abZ) / abLenSq, 0f, 1f);
+                float cx = a.X + abX * tClosest;
+                float cz = a.Z + abZ * tClosest;
+                closestDistXZ = MathF.Sqrt((cx - endPos.X) * (cx - endPos.X) + (cz - endPos.Z) * (cz - endPos.Z));
+            }
+            else
+            {
+                closestDistXZ = FlatDist(a, endPos);
+            }
+
+            if (closestDistXZ > 5.5f)
+                return false;
+        }
+
+        float segLen = Vector3.Distance(a, b);
+        int steps = Math.Clamp((int)MathF.Ceiling(segLen / 0.65f), 4, 24);
+        bool found = false;
+        float bestScore = float.MaxValue;
+        float bestDistXZ = float.MaxValue;
+
+        for (int s = 0; s <= steps; ++s)
+        {
+            var p = Vector3.Lerp(a, b, s / (float)steps);
+            if (s == steps && (b == endPos || FlatDist(p, endPos) <= 0.65f))
+                continue;
+
+            if (IsLowOverLandingObstacle(volume, esdf, p, endPos, goalFloorY, endD2, out float score))
+            {
+                float distXZ = FlatDist(p, endPos);
+                if (!found || score < bestScore - 1e-4f || (MathF.Abs(score - bestScore) <= 1e-4f && distXZ < bestDistXZ))
+                {
+                    found = true;
+                    bestScore = score;
+                    bestDistXZ = distXZ;
+                    worstPt = p;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private static void TryDetourFinalApproachGroundObstacle(
+        VoxelMap volume,
+        Gpu.EsdfField? esdf,
+        List<Vector3> work,
+        Vector3 startAnchor,
+        Vector3 endAnchor,
+        Vector3? avoidCenter,
+        float avoidRadius,
+        float floorY,
+        float endD2)
+    {
+        var endPos = work[^1];
+        int minSegIdx = Math.Max(0, work.Count - 5);
+        int firstBadIdx = -1;
+        Vector3 worstPt = default;
+
+        for (int segIdx = work.Count - 2; segIdx >= minSegIdx; --segIdx)
+        {
+            if (HasLowApproachLandingObstacle(volume, esdf, work[segIdx], work[segIdx + 1], endPos, floorY, endD2, out var segWorstPt))
+            {
+                firstBadIdx = segIdx;
+                worstPt = segWorstPt;
+            }
+        }
+
+        if (firstBadIdx < 0)
+            return;
+
+        int anchorIdx = firstBadIdx;
+        while (anchorIdx > 0
+            && (IsOverLandingObstacleColumn(volume, esdf, work[anchorIdx], endPos, floorY, endD2, out _)
+                || FlatDist(work[anchorIdx], endPos) < 6.0f)
+            && FlatDist(work[anchorIdx - 1], endPos) <= 24.0f
+            && firstBadIdx - anchorIdx < 3)
+        {
+            --anchorIdx;
+        }
+
+        var a = work[anchorIdx];
+        var aCheck = anchorIdx == 0 ? startAnchor : a;
+        var b = work[^1];
+        float cellY = volume.Levels.Length > 0 ? volume.Levels[^1].CellSize.Y : 2.0f;
+
+        // Primary fix: lateral detour around the obstacle onto open walkable ground
+        float segXZ = FlatDist(a, b);
+        if (segXZ >= 2.0f)
+        {
+            var dirXZ = new Vector2((b.X - a.X) / segXZ, (b.Z - a.Z) / segXZ);
+            var perpXZ = new Vector2(-dirXZ.Y, dirXZ.X);
+            ReadOnlySpan<float> lateralOffsets = [2.0f, -2.0f, 3.0f, -3.0f, 4.0f, -4.0f, 5.0f, -5.0f, 6.0f, -6.0f];
+            float worstDistToEnd = FlatDist(worstPt, b);
+            int shiftCount = worstDistToEnd > 2.2f ? 2 : 1;
+
+            Vector3 bestCand = default;
+            float bestCost = float.MaxValue;
+
+            for (int shiftIdx = 0; shiftIdx < shiftCount; ++shiftIdx)
+            {
+                float forwardShift = shiftIdx == 0 ? 0f : 1.0f;
+                float baseX = worstPt.X + dirXZ.X * forwardShift;
+                float baseZ = worstPt.Z + dirXZ.Y * forwardShift;
+
+                for (int i = 0; i < lateralOffsets.Length; ++i)
+                {
+                    float off = lateralOffsets[i];
+                    float candX = baseX + perpXZ.X * off;
+                    float candZ = baseZ + perpXZ.Y * off;
+                    float projDist = (candX - a.X) * dirXZ.X + (candZ - a.Z) * dirXZ.Y;
+                    float t = Math.Clamp(projDist / segXZ, 0.25f, 0.85f);
+                    float minCandY = MathF.Max(b.Y + 0.5f, floorY + cellY + 0.35f);
+                    float maxCandY = MathF.Max(minCandY, MathF.Max(a.Y, b.Y + 4.0f));
+                    float candY = Math.Clamp(MathHelperLerp(a.Y, b.Y, t), minCandY, maxCandY);
+
+                    var cand = new Vector3(candX, candY, candZ);
+                    if (!IsEmpty(volume, cand))
+                    {
+                        var leaf = volume.FindLeafVoxel(cand);
+                        if (leaf.voxel == VoxelMap.InvalidVoxel || leaf.empty)
+                            continue;
+
+                        float raisedY = volume.VoxelBounds(leaf.voxel, 0f).max.Y + 0.35f;
+                        float maxLiftY = MathF.Max(a.Y + 1.0f, b.Y + cellY + 2.5f);
+                        if (raisedY > maxLiftY)
+                            continue;
+
+                        cand.Y = raisedY;
+                    }
+
+                    if (!IsEmpty(volume, cand))
+                        continue;
+
+                    float candD2 = 2.5f;
+                    if (esdf != null && esdf.Has2D && (!esdf.Sample2D(cand, out candD2, out _) || candD2 < 0.45f))
+                        continue;
+
+                    float candD3 = 3.0f;
+                    if (esdf != null && esdf.Has3D && (!esdf.Sample3DDistance(cand, out candD3) || candD3 < 0.9f))
+                        continue;
+
+                    if (!HasClearLine(volume, aCheck, cand, avoidCenter, avoidRadius)
+                        || !HasClearLine(volume, cand, endAnchor, avoidCenter, avoidRadius)
+                        || !HasSafeApproachClearance(esdf, aCheck, cand, b, goalIsGround: true)
+                        || !HasSafeApproachClearance(esdf, cand, endAnchor, b, goalIsGround: true)
+                        || HasFinalDescentObstacle(volume, esdf, aCheck, cand)
+                        || HasFinalDescentObstacle(volume, esdf, cand, b)
+                        || HasLowApproachLandingObstacle(volume, esdf, a, cand, b, floorY, endD2, out _)
+                        || HasLowApproachLandingObstacle(volume, esdf, cand, b, b, floorY, endD2, out _))
+                    {
+                        continue;
+                    }
+
+                    float cost = Vector3.Distance(a, cand) + Vector3.Distance(cand, b)
+                        - MathF.Min(candD2, 2.5f) * 0.4f
+                        - MathF.Min(candD3, 3.0f) * 0.25f;
+                    if (cost < bestCost)
+                    {
+                        bestCost = cost;
+                        bestCand = cand;
+                    }
+                }
+
+                if (bestCost < float.MaxValue)
+                {
+                    int removeCount = work.Count - 1 - (anchorIdx + 1);
+                    if (removeCount > 0)
+                        work.RemoveRange(anchorIdx + 1, removeCount);
+                    work.Insert(anchorIdx + 1, bestCand);
+                    return;
+                }
+            }
+        }
+
+        // Fallback: elevated clear-and-drop knee past the obstacle
+        Vector3 dropXZ = b;
+        ReadOnlySpan<float> dropFracs = [0.35f, 0.55f, 0.75f, 1.0f];
+        for (int i = 0; i < dropFracs.Length; ++i)
+        {
+            var candDrop = Vector3.Lerp(worstPt, b, dropFracs[i]);
+            if (!IsOverLandingObstacleColumn(volume, esdf, candDrop, endPos, floorY, endD2, out _))
+            {
+                dropXZ = candDrop;
+                break;
+            }
+        }
+
+        ReadOnlySpan<float> kneeHeights =
+        [
+            MathF.Max(b.Y + 2.75f, worstPt.Y + 1.5f),
+            MathF.Max(b.Y + 3.5f, worstPt.Y + 2.5f),
+            MathF.Max(b.Y + 4.5f, a.Y)
+        ];
+        for (int i = 0; i < kneeHeights.Length; ++i)
+        {
+            var knee = new Vector3(dropXZ.X, kneeHeights[i], dropXZ.Z);
+            if (!IsEmpty(volume, knee))
+                continue;
+
+            if (HasClearLine(volume, aCheck, knee, avoidCenter, avoidRadius)
+                && HasClearLine(volume, knee, endAnchor, avoidCenter, avoidRadius)
+                && !HasFinalDescentObstacle(volume, esdf, aCheck, knee)
+                && !HasFinalDescentObstacle(volume, esdf, knee, b)
+                && !HasLowApproachLandingObstacle(volume, esdf, a, knee, b, floorY, endD2, out _)
+                && !HasLowApproachLandingObstacle(volume, esdf, knee, b, b, floorY, endD2, out _))
+            {
+                int removeCount = work.Count - 1 - (anchorIdx + 1);
+                if (removeCount > 0)
+                    work.RemoveRange(anchorIdx + 1, removeCount);
+                work.Insert(anchorIdx + 1, knee);
+                return;
+            }
+        }
+    }
+
     private static float ProbeDownwardClearance(VoxelMap volume, Vector3 pos, float maxDepth = 6f)
     {
         float minY = pos.Y - maxDepth;
         var probe = pos;
 
-        for (int step = 0; step < 8 && probe.Y >= minY; ++step)
+        for (int step = 0; step < 16 && probe.Y >= minY; ++step)
         {
             var leaf = volume.FindLeafVoxel(probe);
             if (leaf.voxel == VoxelMap.InvalidVoxel)
@@ -619,11 +948,15 @@ public static class FlightTrajectorySmoother
         return true;
     }
 
-    private static void TryMovePoint(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, int index, Vector3 desired, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius)
+    private static void TryMovePoint(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, int index, Vector3 desired, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2)
     {
         var orig = pts[index];
         var prev = index - 1 == 0 ? startAnchor : pts[index - 1];
         var next = index + 1 == pts.Count - 1 ? endAnchor : pts[index + 1];
+        var prevPos = pts[index - 1];
+        var nextPos = pts[index + 1];
+        var endPos = pts[^1];
+        bool? origHasLandingObstacle = null;
 
         for (int scaleStep = 0; scaleStep < 3; ++scaleStep)
         {
@@ -663,11 +996,23 @@ public static class FlightTrajectorySmoother
 
             if (cand.Y < orig.Y - 0.05f && esdf != null && esdf.Has3D)
             {
-                var endPos = pts[^1];
                 if (!HasSafeApproachClearance(esdf, prev, cand, endPos, goalIsGround)
                     || !HasSafeApproachClearance(esdf, cand, next, endPos, goalIsGround))
                 {
                     continue;
+                }
+            }
+
+            if (goalIsGround && (cand.Y < orig.Y - 0.05f || FlatDist(cand, endPos) <= 6.5f || FlatDist(orig, endPos) <= 6.5f))
+            {
+                bool candHasLandingObstacle = HasLowApproachLandingObstacle(volume, esdf, prevPos, cand, endPos, floorY, endD2, out _)
+                    || HasLowApproachLandingObstacle(volume, esdf, cand, nextPos, endPos, floorY, endD2, out _);
+                if (candHasLandingObstacle)
+                {
+                    origHasLandingObstacle ??= HasLowApproachLandingObstacle(volume, esdf, prevPos, orig, endPos, floorY, endD2, out _)
+                        || HasLowApproachLandingObstacle(volume, esdf, orig, nextPos, endPos, floorY, endD2, out _);
+                    if (!origHasLandingObstacle.Value)
+                        continue;
                 }
             }
 
