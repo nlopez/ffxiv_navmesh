@@ -366,6 +366,9 @@ public class VoxelPathfind
         return true;
     }
 
+    public List<(ulong voxel, Vector3 p)> BuildPathToNode(int nodeIndex, bool returnIntermediatePoints = false)
+        => BuildPathToVisitedNode(nodeIndex, returnIntermediatePoints);
+
     private List<(ulong voxel, Vector3 p)> BuildPathToVisitedNode(int nodeIndex, bool returnIntermediatePoints)
     {
         var res = new List<(ulong voxel, Vector3 p)>();

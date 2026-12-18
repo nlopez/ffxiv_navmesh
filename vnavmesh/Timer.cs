@@ -9,6 +9,8 @@ public struct Timer
 
     public static Timer Create() => new() { Start = DateTime.Now };
 
+    public TimeSpan Elapsed() => DateTime.Now - Start;
+
     public TimeSpan Value()
     {
         var now = DateTime.Now;

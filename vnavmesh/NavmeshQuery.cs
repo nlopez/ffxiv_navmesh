@@ -202,7 +202,7 @@ public class NavmeshQuery
 			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find path on mesh");
 			return new([], false);
 		}
-		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
+		Service.Log.Debug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
 
 		cancel.ThrowIfCancellationRequested();
 
@@ -243,7 +243,7 @@ public class NavmeshQuery
 			range,
 			avoidCenter,
 			avoidRadius,
-			timer.Value().TotalMilliseconds,
+			timer.Elapsed().TotalMilliseconds,
 			reachedGoal: _lastPath.Count > 0,
 			usedFallback: false,
 			rawPoints: null,
@@ -311,10 +311,12 @@ public class NavmeshQuery
 
 		var voxelPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
 		bool usedFallback = false;
+		bool nodeSpanUsedFallback = false;
 		if (flightProfile != null && !VolumeQuery.ReachedGoal)
 		{
 			Service.Log.Debug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
 			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
+			nodeSpanUsedFallback = true;
 			if (fallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || voxelPath.Count == 0))
 			{
 				voxelPath = fallbackPath;
@@ -334,9 +336,11 @@ public class NavmeshQuery
 				Service.Log.Debug($"[pathfind] volume search from {startVoxel:X} stalled ({VolumeQuery.NodeSpan.Length} nodes); retrying from wider start voxel {retryStartVoxel:X}");
 				var retryPath = VolumeQuery.FindPath(retryStartVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
 				bool retryUsedFallback = false;
+				nodeSpanUsedFallback = false;
 				if (flightProfile != null && !VolumeQuery.ReachedGoal)
 				{
 					var retryFallbackPath = VolumeQuery.FindPath(retryStartVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
+					nodeSpanUsedFallback = true;
 					if (retryFallbackPath.Count > 0 && (VolumeQuery.ReachedGoal || retryPath.Count == 0))
 					{
 						retryPath = retryFallbackPath;
@@ -355,10 +359,10 @@ public class NavmeshQuery
 		if (voxelPath.Count == 0)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
-			Service.Telemetry.RecordPathQuery("query.volume", from, to, targetPos, targetDispersed, flying: true, range, avoidCenter, avoidRadius, timer.Value().TotalMilliseconds, reachedGoal: false, usedFallback, rawPoints: null, finalPoints: []);
+			Service.Telemetry.RecordPathQuery("query.volume", from, to, targetPos, targetDispersed, flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, reachedGoal: false, usedFallback, rawPoints: null, finalPoints: []);
 			return new([], false);
 		}
-		Service.Log.Debug($"Pathfind took {timer.Value().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
+		Service.Log.Debug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
 
 		if (!reachedGoal)
 		{
@@ -403,7 +407,7 @@ public class NavmeshQuery
 					range,
 					avoidCenter,
 					avoidRadius,
-					timer.Value().TotalMilliseconds,
+					timer.Elapsed().TotalMilliseconds,
 					reachedGoal: true,
 					usedFallback,
 					rawCombined,
@@ -413,10 +417,19 @@ public class NavmeshQuery
 			}
 		}
 
+		if (!reachedGoal && TryRecoverSolidGoalFromVisitedNodes(targetPos, endVoxel, out ulong recoveredEndVoxel, out var recoveredPath, out float recoveredDist))
+		{
+			Service.Log.Debug($"[pathfind] goal voxel {endVoxel:X} around solid target {targetPos} was unreachable; using visited reachable neighbor {recoveredEndVoxel:X} (dist={recoveredDist:f2}m)");
+			endVoxel = recoveredEndVoxel;
+			voxelPath = recoveredPath;
+			reachedGoal = true;
+			usedFallback = nodeSpanUsedFallback;
+		}
+
 		if (!reachedGoal)
 		{
 			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): volume pathfind did not reach goal (nodes={VolumeQuery.NodeSpan.Length}, waypoints={voxelPath.Count})");
-			Service.Telemetry.RecordPathQuery("query.volume", from, to, targetPos, targetDispersed, flying: true, range, avoidCenter, avoidRadius, timer.Value().TotalMilliseconds, reachedGoal: false, usedFallback, rawPoints: voxelPath.Select(r => r.p).ToList(), finalPoints: []);
+			Service.Telemetry.RecordPathQuery("query.volume", from, to, targetPos, targetDispersed, flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, reachedGoal: false, usedFallback, rawPoints: voxelPath.Select(r => r.p).ToList(), finalPoints: []);
 			return new([], false);
 		}
 
@@ -461,7 +474,7 @@ public class NavmeshQuery
 					range,
 					avoidCenter,
 					avoidRadius,
-					timer.Value().TotalMilliseconds,
+					timer.Elapsed().TotalMilliseconds,
 					reachedGoal: true,
 					usedFallback,
 					rawPts,
@@ -484,13 +497,75 @@ public class NavmeshQuery
 			range,
 			avoidCenter,
 			avoidRadius,
-			timer.Value().TotalMilliseconds,
+			timer.Elapsed().TotalMilliseconds,
 			reachedGoal,
 			usedFallback,
 			rawPts,
 			pts);
 
 		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
+	}
+
+	private bool TryRecoverSolidGoalFromVisitedNodes(
+		Vector3 targetPos,
+		ulong endVoxel,
+		out ulong recoveredEndVoxel,
+		out List<(ulong voxel, Vector3 p)> recoveredPath,
+		out float recoveredDist)
+	{
+		recoveredEndVoxel = VoxelMap.InvalidVoxel;
+		recoveredPath = [];
+		recoveredDist = 0f;
+
+		if (VolumeQuery == null || VolumeQuery.NodeSpan.Length == 0)
+			return false;
+
+		var volume = VolumeQuery.Volume;
+		var targetLeaf = volume.FindLeafVoxel(targetPos);
+		if (targetLeaf.voxel == VoxelMap.InvalidVoxel || targetLeaf.empty)
+			return false;
+
+		float endSnapDist = Vector3.Distance(VoxelSearch.FindClosestVoxelPoint(volume, endVoxel, targetPos, 0f), targetPos);
+		float maxAcceptDist = MathF.Min(MathF.Max(endSnapDist + 2.5f, 3.5f), 5.0f);
+		float maxAcceptDistSq = maxAcceptDist * maxAcceptDist;
+
+		Vector3? targetFloor = FindNearestPointOnMesh(targetPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: true);
+		float floorGuardY = targetFloor.HasValue ? MathF.Min(targetPos.Y, targetFloor.Value.Y) - 0.5f : float.NegativeInfinity;
+
+		var nodes = VolumeQuery.NodeSpan;
+		var nearby = new List<(float DistSq, int NodeIdx, ulong Voxel)>();
+		for (int i = 0; i < nodes.Length; ++i)
+		{
+			ref readonly var node = ref nodes[i];
+			var closest = VoxelSearch.FindClosestVoxelPoint(volume, node.Voxel, targetPos, 0f);
+			if (closest.Y < floorGuardY)
+				continue;
+
+			float distSq = Vector3.DistanceSquared(closest, targetPos);
+			if (distSq <= maxAcceptDistSq && volume.IsEmpty(node.Voxel))
+				nearby.Add((distSq, i, node.Voxel));
+		}
+
+		if (nearby.Count == 0)
+			return false;
+
+		nearby.Sort((a, b) => a.DistSq.CompareTo(b.DistSq));
+		foreach (var cand in nearby)
+		{
+			if (VoxelSearch.IsIsolatedVoxelPocket(volume, cand.Voxel))
+				continue;
+
+			var path = VolumeQuery.BuildPathToNode(cand.NodeIdx, returnIntermediatePoints: false);
+			if (path.Count > 0)
+			{
+				recoveredEndVoxel = cand.Voxel;
+				recoveredPath = path;
+				recoveredDist = MathF.Sqrt(cand.DistSq);
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	private HashSet<long>? TryFindSmallNavIsland(long startPoly, int maxPolys)
@@ -705,7 +780,7 @@ public class NavmeshQuery
 							range,
 							avoidCenter,
 							avoidRadius,
-							timer.Value().TotalMilliseconds,
+							timer.Elapsed().TotalMilliseconds,
 							reachedGoal: true,
 							usedFallback: false,
 							directPositions,
@@ -858,7 +933,7 @@ public class NavmeshQuery
 				range,
 				avoidCenter,
 				avoidRadius,
-				timer.Value().TotalMilliseconds,
+				timer.Elapsed().TotalMilliseconds,
 				reachedGoal: true,
 				usedFallback,
 				rawCombined,
@@ -1347,17 +1422,18 @@ public class NavmeshQuery
 			return VoxelMap.InvalidVoxel;
 
 		const float isolatedPocketPenalty = 5000f;
+		const float smallIslandPenalty = 2500f;
 		var volume = VolumeQuery.Volume;
 		var cv = volume.FindLeafVoxel(p);
 		bool centerAllowed = cv.empty && (excludedVoxels == null || !excludedVoxels.Contains(cv.voxel));
 		if (centerAllowed && !VoxelSearch.IsIsolatedVoxelPocket(volume, cv.voxel))
 			return cv.voxel;
 
-		var candidates = new List<(float BaseScore, ulong Voxel, bool KnownIsolated)>();
+		var candidates = new List<(float BaseScore, ulong Voxel, bool KnownIsolated, bool MovedXZ)>();
 		bool addedCenter = false;
 		if (centerAllowed && isolatedPocketPenalty < maxScore)
 		{
-			candidates.Add((0f, cv.voxel, true));
+			candidates.Add((0f, cv.voxel, true, false));
 			addedCenter = true;
 		}
 
@@ -1420,13 +1496,14 @@ public class NavmeshQuery
 			}
 
 			if (dist < maxScore)
-				candidates.Add((dist, v.index, false));
+				candidates.Add((dist, v.index, false, movedXZ));
 		}
 
 		candidates.Sort((a, b) => a.BaseScore.CompareTo(b.BaseScore));
 
 		float bestScore = maxScore;
 		ulong bestVoxel = VoxelMap.InvalidVoxel;
+		Dictionary<long, bool>? smallIslandCache = null;
 		foreach (var cand in candidates)
 		{
 			if (cand.BaseScore >= bestScore)
@@ -1434,6 +1511,23 @@ public class NavmeshQuery
 
 			bool isolated = cand.KnownIsolated || VoxelSearch.IsIsolatedVoxelPocket(volume, cand.Voxel);
 			float adjScore = cand.BaseScore + (isolated ? isolatedPocketPenalty : 0f);
+			if (cand.MovedXZ && adjScore < bestScore)
+			{
+				var (min, max) = volume.VoxelBounds(cand.Voxel, 0f);
+				var center = (min + max) * 0.5f;
+				MeshQuery.FindNearestPoly(center.SystemToRecast(), new(0.5f, 12.0f, 0.5f), _reachableFilter, out long floorRef, out var floorRc, out _);
+				if (floorRef != 0 && center.Y >= floorRc.Y - 1.0f && FlatDistXZ(center, floorRc.RecastToSystem()) <= 2.0f)
+				{
+					smallIslandCache ??= new();
+					if (!smallIslandCache.TryGetValue(floorRef, out bool isSmallIsland))
+					{
+						isSmallIsland = TryFindSmallNavIsland(floorRef, maxPolys: 64) != null;
+						smallIslandCache[floorRef] = isSmallIsland;
+					}
+					if (isSmallIsland)
+						adjScore += smallIslandPenalty;
+				}
+			}
 			if (adjScore < bestScore)
 			{
 				bestScore = adjScore;
