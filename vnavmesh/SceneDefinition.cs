@@ -1,4 +1,5 @@
-﻿using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
+﻿using FFXIVClientStructs.FFXIV.Client.Game;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Layer;
 using Lumina.Excel.Sheets;
 using System.Collections.Generic;
@@ -12,6 +13,7 @@ public class SceneDefinition
 {
 	public uint TerritoryID;
 	public uint CFCID;
+	public byte HousingDivision;
 	public SortedSet<uint> FestivalLayers = new();
 	public List<uint> ZoneSGs = new();
 	public List<string> Terrains = new();
@@ -37,7 +39,19 @@ public class SceneDefinition
 		CFCID = filter != null ? filter->CfcId : layout->CfcId;
 		ZoneSGs.AddRange(LayoutUtils.GetZoneSharedGroupsEnabled(TerritoryID));
 
-		var isDeepDungeon = Service.LuminaRow<TerritoryType>(TerritoryID)?.TerritoryIntendedUse.RowId == 31;
+		var intendedUse = Service.LuminaRow<TerritoryType>(TerritoryID)?.TerritoryIntendedUse.RowId;
+		var isDeepDungeon = intendedUse == 31;
+		var isHousingArea = intendedUse == 13;
+		if (isHousingArea)
+		{
+			var hm = HousingManager.Instance();
+			HousingDivision = hm != null ? hm->GetCurrentDivision() : (byte)0;
+		}
+
+		int bgAdded = 0;
+		float bgMinX = float.PositiveInfinity, bgMaxX = float.NegativeInfinity;
+		float bgMinZ = float.PositiveInfinity, bgMaxZ = float.NegativeInfinity;
+		int collAdded = 0;
 
 		foreach (var (k, v) in layout->Layers)
 		{
@@ -73,13 +87,31 @@ public class SceneDefinition
 
 				if (cast->AnalyticShapeDataCrc != 0)
 				{
-					BgParts.Add((k, *v.Value->GetTransformImpl(), cast->AnalyticShapeDataCrc, ((ulong)cast->CollisionMaterialIdHigh << 32) | cast->CollisionMaterialIdLow, ((ulong)cast->CollisionMaterialMaskHigh << 32) | cast->CollisionMaterialMaskLow, true));
+					var transform = *v.Value->GetTransformImpl();
+					BgParts.Add((k, transform, cast->AnalyticShapeDataCrc, ((ulong)cast->CollisionMaterialIdHigh << 32) | cast->CollisionMaterialIdLow, ((ulong)cast->CollisionMaterialMaskHigh << 32) | cast->CollisionMaterialMaskLow, true));
+					if (isHousingArea)
+					{
+						bgAdded++;
+						if (transform.Translation.X < bgMinX) bgMinX = transform.Translation.X;
+						if (transform.Translation.X > bgMaxX) bgMaxX = transform.Translation.X;
+						if (transform.Translation.Z < bgMinZ) bgMinZ = transform.Translation.Z;
+						if (transform.Translation.Z > bgMaxZ) bgMaxZ = transform.Translation.Z;
+					}
 				}
 				else if (cast->CollisionMeshPathCrc != 0)
 				{
 					if (!MeshPaths.ContainsKey(cast->CollisionMeshPathCrc))
 						MeshPaths[cast->CollisionMeshPathCrc] = LayoutUtils.ReadString(LayoutUtils.FindPtr(ref layout->CrcToPath, cast->CollisionMeshPathCrc));
-					BgParts.Add((k, *v.Value->GetTransformImpl(), cast->CollisionMeshPathCrc, ((ulong)cast->CollisionMaterialIdHigh << 32) | cast->CollisionMaterialIdLow, ((ulong)cast->CollisionMaterialMaskHigh << 32) | cast->CollisionMaterialMaskLow, false));
+					var transform = *v.Value->GetTransformImpl();
+					BgParts.Add((k, transform, cast->CollisionMeshPathCrc, ((ulong)cast->CollisionMaterialIdHigh << 32) | cast->CollisionMaterialIdLow, ((ulong)cast->CollisionMaterialMaskHigh << 32) | cast->CollisionMaterialMaskLow, false));
+					if (isHousingArea)
+					{
+						bgAdded++;
+						if (transform.Translation.X < bgMinX) bgMinX = transform.Translation.X;
+						if (transform.Translation.X > bgMaxX) bgMaxX = transform.Translation.X;
+						if (transform.Translation.Z < bgMinZ) bgMinZ = transform.Translation.Z;
+						if (transform.Translation.Z > bgMaxZ) bgMaxZ = transform.Translation.Z;
+					}
 				}
 			}
 		}
@@ -96,6 +128,10 @@ public class SceneDefinition
 				if (cast->PcbPathCrc != 0 && !MeshPaths.ContainsKey(cast->PcbPathCrc))
 					MeshPaths[cast->PcbPathCrc] = LayoutUtils.ReadString(LayoutUtils.FindPtr(ref layout->CrcToPath, cast->PcbPathCrc));
 				Colliders.Add((k, cast->Transform, cast->PcbPathCrc, ((ulong)cast->MaterialIdHigh << 32) | cast->MaterialIdLow, ((ulong)cast->MaterialMaskHigh << 32) | cast->MaterialMaskLow, cast->TriggerBoxLayoutInstance.Type));
+				if (isHousingArea)
+				{
+					collAdded++;
+				}
 			}
 		}
 
@@ -106,6 +142,12 @@ public class SceneDefinition
 			{
 				ExitRanges.Add((k, *v.Value->GetTransformImpl()));
 			}
+		}
+
+		if (isHousingArea)
+		{
+			var bounds = bgAdded > 0 ? $"X=[{bgMinX:F1}..{bgMaxX:F1}] Z=[{bgMinZ:F1}..{bgMaxZ:F1}]" : "none";
+			Service.Log.Debug($"[HousingScene] Territory {TerritoryID} div={HousingDivision}: BgParts={bgAdded} {bounds}, Colliders={collAdded}");
 		}
 	}
 }

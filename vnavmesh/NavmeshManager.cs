@@ -322,6 +322,14 @@ public sealed class NavmeshManager : IDisposable
 		ImGui.SetClipboardText(mw.GetBuffer());
 	}
 
+	private static unsafe byte GetHousingDivision(Lumina.Excel.Sheets.TerritoryType? terrRow)
+	{
+		if (terrRow?.TerritoryIntendedUse.RowId != 13)
+			return 0;
+		var hm = FFXIVClientStructs.FFXIV.Client.Game.HousingManager.Instance();
+		return hm != null ? hm->GetCurrentDivision() : (byte)0;
+	}
+
 	// if non-empty string is returned, active layout is ready
 	private unsafe string GetCurrentKey()
 	{
@@ -342,9 +350,24 @@ public sealed class NavmeshManager : IDisposable
 				return "";
 		}
 
+		byte div = 0;
+		if (terrRow?.TerritoryIntendedUse.RowId == 13)
+		{
+			if (Service.Condition[ConditionFlag.BetweenAreas] || Service.Condition[ConditionFlag.BetweenAreas51])
+				return ""; // wait until the division transition fade completes
+
+			div = GetHousingDivision(terrRow);
+			if (div == 0)
+				return "";
+
+			// wait until ActiveLayout finishes swapping to the player's division (Main vs Subdivision are ~700-1000m apart)
+			if (Service.ObjectTable.LocalPlayer is { } player && layout->LastUpdatedStreamingOrigin != Vector3.Zero && Vector3.DistanceSquared(layout->LastUpdatedStreamingOrigin, player.Position) > 400f * 400f)
+				return "";
+		}
+
 		var sgs = LayoutUtils.GetZoneSharedGroupsEnabled(filter != null ? filter->TerritoryTypeId : layout->TerritoryTypeId);
 
-		return $"{terrRow?.Bg}//{filterKey:X}//{LayoutUtils.FestivalsString(layout->ActiveFestivals)}//{string.Join('.', sgs)}";
+		return $"{terrRow?.Bg}//{filterKey:X}//{LayoutUtils.FestivalsString(layout->ActiveFestivals)}//{string.Join('.', sgs)}{(div != 0 ? $"//div{div}" : "")}";
 	}
 
 	internal static unsafe string GetCacheKey(SceneDefinition scene)
@@ -358,7 +381,9 @@ public sealed class NavmeshManager : IDisposable
 
 		static string numbers<T>(IEnumerable<T> nums) where T : INumber<T> => string.Join('.', nums.Select(n => n.ToString("X", CultureInfo.InvariantCulture)));
 
-		return $"{terrRow?.Bg.ToString().Replace('/', '_')}__{filterKey:X}__{numbers(scene.FestivalLayers)}__{numbers(scene.ZoneSGs)}";
+		var div = scene.HousingDivision != 0 ? scene.HousingDivision : GetHousingDivision(terrRow);
+
+		return $"{terrRow?.Bg.ToString().Replace('/', '_')}__{filterKey:X}__{numbers(scene.FestivalLayers)}__{numbers(scene.ZoneSGs)}{(div != 0 ? $"__div{div}" : "")}";
 	}
 
 	private void ClearState()
