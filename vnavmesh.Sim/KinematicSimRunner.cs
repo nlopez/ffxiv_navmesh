@@ -274,14 +274,14 @@ public static class KinematicSimRunner
                     committingTouchdown = true;
                     result.UsedCloseTouchdown = true;
                 }
-                else if (horizDist <= 7.8f && AreWaypointsNearTargetUpTo(remaining, targetIdx, targetPos))
+                else if (horizDist <= 9.5f && AreWaypointsNearTargetUpTo(remaining, targetIdx, targetPos))
                 {
                     bool hasSafeEarlyFloor = TryFindSafeEarlyTouchdownFloor(
                         navQuery, volume, reachableFilter, pathFilter, rayScratch,
                         pos, targetPos, landingFloorPos, callerStopRadius, out var earlyFloorPt);
                     float earlyFloorY = hasSafeEarlyFloor ? earlyFloorPt.Y : committedEarlyFloorY;
                     bool canStartEarly = hasSafeEarlyFloor
-                        && horizDist <= Math.Clamp(4.5f + MathF.Max(0f, pos.Y - earlyFloorY) * 1.05f, 4.8f, 7.8f);
+                        && horizDist <= Math.Clamp(5.5f + MathF.Max(0f, pos.Y - earlyFloorY) * 1.35f, 5.8f, 9.5f);
                     bool canContinueCommitted = earlyTouchdownCommitted
                         && (hasSafeEarlyFloor || (pos.Y - committedEarlyFloorY <= 2.5f && pos.Y >= committedEarlyFloorY - 0.5f));
 
@@ -296,8 +296,8 @@ public static class KinematicSimRunner
                             remaining.RemoveRange(0, targetIdx);
                             targetIdx = 0;
                         }
-                        float diveSlope = horizDist <= 3.5f ? 2.0f : 1.35f;
-                        float diveDrop = MathF.Max(3.5f, horizDist * diveSlope);
+                        float diveSlope = horizDist <= 3.5f ? 2.4f : 1.85f;
+                        float diveDrop = MathF.Max(4.0f, horizDist * diveSlope);
                         float targetY = MathF.Min(earlyFloorY - 1.5f, pos.Y - diveDrop);
                         desiredTarget = new Vector3(touchXZ.X, targetY, touchXZ.Z);
                         committingTouchdown = true;
@@ -607,12 +607,19 @@ public static class KinematicSimRunner
         if (endIndex < 0 || endIndex >= waypoints.Count)
             return false;
 
+        float prevDist = float.MaxValue;
         for (int i = 0; i <= endIndex; ++i)
         {
             var wp = waypoints[i];
             bool validType = wp.Type == Navmesh.Navmesh.AreaId.Default || (i == endIndex && wp.Type == Navmesh.Navmesh.AreaId.LandingTransition);
-            if (!validType || FlatDist(wp.Position, targetPos) > 8.0f)
+            if (!validType)
                 return false;
+            float d = FlatDist(wp.Position, targetPos);
+            if (d > 9.0f)
+                return false;
+            if (d > 8.0f && d > prevDist + 0.05f)
+                return false;
+            prevDist = d;
         }
         return true;
     }

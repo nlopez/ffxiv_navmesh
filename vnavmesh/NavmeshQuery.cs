@@ -4,6 +4,7 @@ using Navmesh.Movement;
 using Navmesh.NavVolume;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
@@ -266,8 +267,15 @@ public class NavmeshQuery
 	public List<Waypoint> PathfindVolume(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
 		=> PathfindVolumeWithMeta(from, to, useRaycast, useStringPulling, cancel, avoidCenter, avoidRadius, range).Waypoints;
 
+	private static long CapDeadline(long globalDeadline, double stageSeconds)
+	{
+		long stageDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * stageSeconds);
+		return globalDeadline > 0 ? Math.Min(globalDeadline, stageDeadline) : stageDeadline;
+	}
+
 	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
 	{
+		long globalDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.1);
 		LastVolumeStage = "";
 		LastStartVoxel = VoxelMap.InvalidVoxel;
 		LastEndVoxel = VoxelMap.InvalidVoxel;
@@ -319,28 +327,52 @@ public class NavmeshQuery
 
 		var timer = Timer.Create();
 		if (!IsGroundGoalVoxelDirectlyAccessible(targetPos, endVoxel)
-			&& TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult))
+			&& TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult, globalDeadline))
 		{
 			return coveredResult;
 		}
 
-		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback);
+		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback, globalDeadline);
 		string primaryStage = LastVolumeStage;
-		if (!reachedGoal && VolumeQuery.NodeSpan.Length <= 256)
+		Vector3 activeStartPos = from;
+		bool startOctreeDisconnected = VolumeQuery.LastOctreeStartDisconnected;
+		bool endOctreeDisconnected = VolumeQuery.LastOctreeEndDisconnected;
+
+		if (!reachedGoal && (VolumeQuery.NodeSpan.Length <= 256 || startOctreeDisconnected))
 		{
 			var trappedVoxels = new HashSet<ulong>(VolumeQuery.NodeSpan.Length + 1) { startVoxel };
-			foreach (ref readonly var node in VolumeQuery.NodeSpan)
-				trappedVoxels.Add(node.Voxel);
+			if (VolumeQuery.NodeSpan.Length <= 256)
+			{
+				foreach (ref readonly var node in VolumeQuery.NodeSpan)
+					trappedVoxels.Add(node.Voxel);
+			}
 
-			var retryStartVoxel = FindNearestVolumeVoxel(from, halfExtentXZ: 10f, halfExtentY: 8f, excludedVoxels: trappedVoxels, maxScore: 5000f);
+			Func<ulong, bool> isStartExcluded = v =>
+				trappedVoxels.Contains(v) || (startOctreeDisconnected && VolumeQuery.IsVoxelInLastOctreeClosedF(v));
+
+			var startFloor = FindNearestPointOnMesh(from, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: true);
+			float startFloorGuardY = startFloor.HasValue ? MathF.Min(from.Y, startFloor.Value.Y) : from.Y - 0.5f;
+
+			ulong retryStartVoxel = VoxelMap.InvalidVoxel;
+			Vector3 retryStartPos = from;
+			if (!TryFindOpenAirRecoveryVoxel(from, startFloorGuardY, isGoal: false, isStartExcluded, out retryStartVoxel, out retryStartPos))
+			{
+				retryStartVoxel = FindNearestVolumeVoxel(from, halfExtentXZ: 10f, halfExtentY: 8f, excludedVoxels: trappedVoxels, maxScore: 5000f);
+				if (retryStartVoxel != VoxelMap.InvalidVoxel)
+					retryStartPos = VoxelSearch.FindClosestVoxelPoint(VolumeQuery.Volume, retryStartVoxel, from, 0.1f);
+			}
+
 			if (retryStartVoxel != VoxelMap.InvalidVoxel)
 			{
-				NavRuntime.LogDebug($"[pathfind] volume search from {startVoxel:X} stalled ({VolumeQuery.NodeSpan.Length} nodes); retrying from wider start voxel {retryStartVoxel:X}");
-				var retryPath = FindVolumePathWithFallback(retryStartVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool retryReachedGoal, out bool retryUsedFallback, out bool retryNodeSpanUsedFallback);
+				long retryDeadline = Math.Max(globalDeadline, Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.35));
+				NavRuntime.LogDebug($"[pathfind] volume search from {startVoxel:X} stalled (nodes={VolumeQuery.NodeSpan.Length}, octreeStartDisc={startOctreeDisconnected}); retrying from open-air start voxel {retryStartVoxel:X}");
+				var retryPath = FindVolumePathWithFallback(retryStartVoxel, endVoxel, retryStartPos, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool retryReachedGoal, out bool retryUsedFallback, out bool retryNodeSpanUsedFallback, retryDeadline);
 				nodeSpanUsedFallback = retryNodeSpanUsedFallback;
+				endOctreeDisconnected = VolumeQuery.LastOctreeEndDisconnected || endOctreeDisconnected;
 				if (retryPath.Count > 0 && (retryReachedGoal || voxelPath.Count == 0 || Vector3.DistanceSquared(retryPath[^1].p, targetPos) < Vector3.DistanceSquared(voxelPath[^1].p, targetPos)))
 				{
 					startVoxel = retryStartVoxel;
+					activeStartPos = retryStartPos;
 					LastStartVoxel = startVoxel;
 					voxelPath = retryPath;
 					reachedGoal = retryReachedGoal;
@@ -353,21 +385,18 @@ public class NavmeshQuery
 				}
 			}
 		}
-		if (voxelPath.Count == 0)
-		{
-			LastVolumeStage = "failed_no_path";
-			LastVolumeReachedGoal = false;
-			LastVolumeRawPoints = [];
-			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
-			NavRuntime.OnPathQuery?.Invoke(new("query.volume", from, to, targetPos, targetDispersed, Flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, ReachedGoal: false, usedFallback, RawPoints: null, FinalPoints: []));
-			return new([], false);
-		}
-		NavRuntime.LogDebug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
 
-		if (!reachedGoal)
+		bool goalRecoveredToAir = false;
+		Vector3 goalRecoveredFinalEndPos = default;
+		bool goalRecoveredAppendFinal = false;
+
+		if (voxelPath.Count > 0)
+			NavRuntime.LogDebug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
+
+		if (!reachedGoal && voxelPath.Count > 0)
 		{
 			var rawVoxelPts = voxelPath.Select(r => r.p).ToList();
-			if (TryBuildObstructedLandingTail(targetPos, range, rawVoxelPts, maxAnchorIdx: rawVoxelPts.Count - 1, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int airEndIdx, out var hoverPt, out var landPos, out var landVoxel, out var groundTail, out bool snappedToExterior))
+			if (TryBuildObstructedLandingTail(targetPos, range, rawVoxelPts, maxAnchorIdx: rawVoxelPts.Count - 1, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int airEndIdx, out var hoverPt, out var landPos, out var landVoxel, out var groundTail, out bool snappedToExterior, globalDeadline))
 			{
 				var rawAirPts = new List<Vector3>(airEndIdx + 3);
 				for (int i = 0; i <= airEndIdx; ++i)
@@ -377,7 +406,7 @@ public class NavmeshQuery
 				rawAirPts.Add(landPos);
 
 				var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: landPos.Y)
+					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: landPos.Y, deadlineTicks: globalDeadline)
 					: rawAirPts;
 
 				if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, airPts[^2], airPts[^1]))
@@ -421,7 +450,7 @@ public class NavmeshQuery
 			}
 		}
 
-		if (!reachedGoal && TryRecoverSolidGoalFromVisitedNodes(targetPos, endVoxel, out ulong recoveredEndVoxel, out var recoveredPath, out float recoveredDist))
+		if (!reachedGoal && voxelPath.Count > 0 && TryRecoverSolidGoalFromVisitedNodes(targetPos, endVoxel, out ulong recoveredEndVoxel, out var recoveredPath, out float recoveredDist))
 		{
 			NavRuntime.LogDebug($"[pathfind] goal voxel {endVoxel:X} around solid target {targetPos} was unreachable; using visited reachable neighbor {recoveredEndVoxel:X} (dist={recoveredDist:f2}m)");
 			endVoxel = recoveredEndVoxel;
@@ -430,6 +459,52 @@ public class NavmeshQuery
 			reachedGoal = true;
 			usedFallback = nodeSpanUsedFallback;
 			LastVolumeStage = "visited_recovery";
+		}
+
+		if (!reachedGoal)
+		{
+			var goalFloor = FindNearestPointOnMesh(targetPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: true);
+			float goalFloorGuardY = goalFloor.HasValue ? MathF.Min(targetPos.Y, goalFloor.Value.Y) : targetPos.Y - 0.5f;
+			bool curOctreeEndDisc = VolumeQuery.LastOctreeEndDisconnected;
+			ulong origEndVoxel = endVoxel;
+			Func<ulong, bool> isGoalExcluded = v =>
+				v == origEndVoxel || (curOctreeEndDisc && VolumeQuery.IsVoxelInLastOctreeClosedB(v));
+
+			if (TryFindOpenAirRecoveryVoxel(targetPos, goalFloorGuardY, isGoal: true, isGoalExcluded, out ulong recEndVoxel, out var recEndPos))
+			{
+				long goalRetryDeadline = Math.Max(globalDeadline, Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.35));
+				NavRuntime.LogDebug($"[pathfind] goal voxel {endVoxel:X} unreachable (octreeEndDisc={endOctreeDisconnected}); retrying to open-air recovery voxel {recEndVoxel:X} at {recEndPos}");
+				var goalRetryPath = FindVolumePathWithFallback(startVoxel, recEndVoxel, activeStartPos, recEndPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool goalRetryReached, out bool goalRetryUsedFallback, out _, goalRetryDeadline);
+				if (goalRetryReached && goalRetryPath.Count > 0)
+				{
+					if (TryResolveGoalOpenRecoveryEndpoint(recEndVoxel, recEndPos, targetPos, out var recFinalEndPos, out bool appendFinal))
+					{
+						endVoxel = recEndVoxel;
+						LastEndVoxel = endVoxel;
+						voxelPath = goalRetryPath;
+						reachedGoal = true;
+						usedFallback = goalRetryUsedFallback;
+						LastVolumeStage = "goal_open_recovery";
+						goalRecoveredToAir = true;
+						goalRecoveredFinalEndPos = recFinalEndPos;
+						goalRecoveredAppendFinal = appendFinal;
+					}
+					else
+					{
+						NavRuntime.LogDebug($"[pathfind] goal_open_recovery rejected: recEndPos={recEndPos} too far/unconnected to target {targetPos} (dist3D={Vector3.Distance(recEndPos, targetPos):f2}m, dY={recEndPos.Y - targetPos.Y:f2}m)");
+					}
+				}
+			}
+		}
+
+		if (voxelPath.Count == 0)
+		{
+			LastVolumeStage = "failed_no_path";
+			LastVolumeReachedGoal = false;
+			LastVolumeRawPoints = [];
+			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
+			NavRuntime.OnPathQuery?.Invoke(new("query.volume", from, to, targetPos, targetDispersed, Flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, ReachedGoal: false, usedFallback, RawPoints: null, FinalPoints: []));
+			return new([], false);
 		}
 
 		if (!reachedGoal)
@@ -444,7 +519,15 @@ public class NavmeshQuery
 		}
 
 		var rawPts = voxelPath.Select(r => r.p).ToList();
-		rawPts.Add(targetPos);
+		if (goalRecoveredToAir)
+		{
+			if (goalRecoveredAppendFinal && Vector3.DistanceSquared(rawPts[^1], goalRecoveredFinalEndPos) > 0.25f)
+				rawPts.Add(goalRecoveredFinalEndPos);
+		}
+		else
+		{
+			rawPts.Add(targetPos);
+		}
 		LastVolumeRawPoints = rawPts;
 		LastVolumeReachedGoal = true;
 
@@ -462,14 +545,14 @@ public class NavmeshQuery
 			: null;
 
 		var pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor)
+			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor, deadlineTicks: globalDeadline)
 			: rawPts;
 
 		if (reachedGoal && pts.Count >= 2
 			&& (Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1])
 				|| (goalFloorY.HasValue && HasUnlandableFinalApproach(pts, targetPos, goalFloorY.Value))))
 		{
-			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior))
+			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior, globalDeadline))
 			{
 				var hybridWaypoints = new List<Waypoint>(obsAirEndIdx + obsGroundTail.Count + 3);
 				for (int i = 0; i <= obsAirEndIdx; ++i)
@@ -505,7 +588,7 @@ public class NavmeshQuery
 				return new(hybridWaypoints, resultDispersed);
 			}
 
-			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult))
+			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult, globalDeadline))
 				return obsCoveredResult;
 		}
 
@@ -540,9 +623,10 @@ public class NavmeshQuery
 		Organic.FlightProfile? flightProfile,
 		out bool reachedGoal,
 		out bool usedFallback,
-		out bool nodeSpanUsedFallback)
+		out bool nodeSpanUsedFallback,
+		long globalDeadline = 0)
 	{
-		var voxelPath = VolumeQuery!.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile);
+		var voxelPath = VolumeQuery!.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile, CapDeadline(globalDeadline, 0.22));
 		reachedGoal = VolumeQuery.ReachedGoal;
 		usedFallback = false;
 		nodeSpanUsedFallback = false;
@@ -550,33 +634,41 @@ public class NavmeshQuery
 
 		if (!reachedGoal && VolumeQuery.NodeSpan.Length > 256)
 		{
-			var coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile);
-			if ((coarsePath == null || coarsePath.Count == 0) && flightProfile != null)
-				coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null);
-			if (coarsePath is { Count: > 0 })
+			if (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline)
 			{
-				NavRuntime.LogDebug($"[pathfind] coarse L0/L1 volume fallback reached goal voxel {endVoxel:X} ({coarsePath.Count} pts)");
-				reachedGoal = true;
-				usedFallback = true;
-				LastVolumeStage = "coarse_l0l1";
-				return coarsePath;
+				var coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, CapDeadline(globalDeadline, 0.15));
+				if ((coarsePath == null || coarsePath.Count == 0) && flightProfile != null && (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline))
+					coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null, deadlineTicks: CapDeadline(globalDeadline, 0.12));
+				if (coarsePath is { Count: > 0 })
+				{
+					NavRuntime.LogDebug($"[pathfind] coarse L0/L1 volume fallback reached goal voxel {endVoxel:X} ({coarsePath.Count} pts)");
+					reachedGoal = true;
+					usedFallback = true;
+					LastVolumeStage = "coarse_l0l1";
+					return coarsePath;
+				}
 			}
 
-			var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius);
-			if (octreePath.Count > 0)
+			if (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline)
 			{
-				NavRuntime.LogDebug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
-				reachedGoal = true;
-				usedFallback = true;
-				LastVolumeStage = "octree_bidir";
-				return octreePath;
+				var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius, deadlineTicks: CapDeadline(globalDeadline, 0.30));
+				if (octreePath.Count > 0)
+				{
+					NavRuntime.LogDebug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
+					reachedGoal = true;
+					usedFallback = true;
+					LastVolumeStage = "octree_bidir";
+					return octreePath;
+				}
 			}
 		}
 
-		if (!reachedGoal && flightProfile != null)
+		if (!reachedGoal && flightProfile != null
+			&& !VolumeQuery.LastOctreeRan
+			&& (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline))
 		{
 			NavRuntime.LogDebug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
-			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
+			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null, deadlineTicks: CapDeadline(globalDeadline, 0.15));
 			nodeSpanUsedFallback = true;
 			reachedGoal = VolumeQuery.ReachedGoal;
 			if (fallbackPath.Count > 0 && (reachedGoal || voxelPath.Count == 0))
@@ -588,6 +680,255 @@ public class NavmeshQuery
 		}
 
 		return voxelPath;
+	}
+
+	private bool TryResolveGoalOpenRecoveryEndpoint(
+		ulong recEndVoxel,
+		Vector3 recEndPos,
+		Vector3 targetPos,
+		out Vector3 finalEndPos,
+		out bool shouldAppendFinal)
+	{
+		finalEndPos = targetPos;
+		shouldAppendFinal = false;
+		if (VolumeQuery == null)
+			return false;
+
+		var volume = VolumeQuery.Volume;
+		var candidateEnd = targetPos;
+		bool candidateValid = true;
+		var targetLeaf = volume.FindLeafVoxel(targetPos);
+		if (targetLeaf.voxel == VoxelMap.InvalidVoxel || !targetLeaf.empty)
+		{
+			candidateValid = false;
+			var islandPt = FindNearestPointOnMesh(targetPos, halfExtentXZ: 2.5f, halfExtentY: 3.5f, allowUnreachable: true);
+			if (islandPt.HasValue
+				&& Vector3.Distance(islandPt.Value, targetPos) <= 2.5f
+				&& MathF.Abs(islandPt.Value.Y - targetPos.Y) <= 1.8f)
+			{
+				candidateEnd = islandPt.Value;
+				candidateValid = true;
+			}
+		}
+
+		if (candidateValid)
+		{
+			bool descentClear = false;
+			try
+			{
+				var finalLeaf = volume.FindLeafVoxel(candidateEnd);
+				if (finalLeaf.voxel != VoxelMap.InvalidVoxel && finalLeaf.empty)
+					descentClear = VoxelSearch.FlightLineOfSight(volume, recEndVoxel, finalLeaf.voxel, recEndPos, candidateEnd, requireEndpointLateral: false);
+			}
+			catch
+			{
+				descentClear = false;
+			}
+
+			if (descentClear)
+			{
+				finalEndPos = candidateEnd;
+				shouldAppendFinal = true;
+				return true;
+			}
+		}
+
+		if (FlatDistXZ(recEndPos, targetPos) <= 3.5f
+			&& recEndPos.Y >= targetPos.Y - 0.5f
+			&& HasDirectDownwardGoalClearance(recEndVoxel, recEndPos, targetPos))
+		{
+			finalEndPos = targetPos;
+			shouldAppendFinal = true;
+			return true;
+		}
+
+		return Vector3.Distance(recEndPos, targetPos) <= 3.0f
+			&& MathF.Abs(recEndPos.Y - targetPos.Y) <= 1.8f;
+	}
+
+	private bool HasDirectDownwardGoalClearance(ulong fromVoxel, Vector3 fromPos, Vector3 targetPos)
+	{
+		if (VolumeQuery == null)
+			return false;
+
+		var volume = VolumeQuery.Volume;
+		var aboveTarget = new Vector3(targetPos.X, targetPos.Y + 0.5f, targetPos.Z);
+		var targetLeaf = volume.FindLeafVoxel(targetPos);
+		var aboveLeaf = volume.FindLeafVoxel(aboveTarget);
+
+		if (aboveLeaf.voxel != VoxelMap.InvalidVoxel && aboveLeaf.empty)
+		{
+			try
+			{
+				if (VoxelSearch.FlightLineOfSight(volume, fromVoxel, aboveLeaf.voxel, fromPos, aboveTarget, requireEndpointLateral: false))
+					return true;
+			}
+			catch
+			{
+			}
+		}
+
+		var toVoxel = aboveLeaf.voxel != VoxelMap.InvalidVoxel ? aboveLeaf.voxel : targetLeaf.voxel;
+		if (toVoxel == VoxelMap.InvalidVoxel)
+			return false;
+
+		try
+		{
+			foreach (var (voxel, _, empty) in VoxelSearch.EnumerateVoxelsInLine(volume, fromVoxel, toVoxel, fromPos, aboveTarget))
+			{
+				if (!empty && voxel != targetLeaf.voxel)
+					return false;
+			}
+			return true;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	private bool TryFindOpenAirRecoveryVoxel(
+		Vector3 origin,
+		float floorGuardY,
+		bool isGoal,
+		Func<ulong, bool>? isExcluded,
+		out ulong recoveredVoxel,
+		out Vector3 recoveredPos)
+	{
+		recoveredVoxel = VoxelMap.InvalidVoxel;
+		recoveredPos = default;
+		if (VolumeQuery == null)
+			return false;
+
+		var volume = VolumeQuery.Volume;
+		var seen = new HashSet<ulong>();
+		ulong bestVoxel = VoxelMap.InvalidVoxel;
+		Vector3 bestPos = default;
+		float bestCost = float.MaxValue;
+		bool foundOpenSky = false;
+
+		static bool IsCoarseVoxel(ulong v)
+		{
+			var tmp = v;
+			VoxelMap.DecodeIndex(ref tmp);
+			VoxelMap.DecodeIndex(ref tmp);
+			return VoxelMap.DecodeIndex(ref tmp) == VoxelMap.IndexLevelMask;
+		}
+
+		void ConsiderCandidate(Vector3 probe)
+		{
+			if (probe.Y < floorGuardY - 0.25f)
+				return;
+
+			var leaf = volume.FindLeafVoxel(probe);
+			if (leaf.voxel == VoxelMap.InvalidVoxel || !leaf.empty)
+				return;
+			if (!seen.Add(leaf.voxel))
+				return;
+			if (isExcluded != null && isExcluded(leaf.voxel))
+				return;
+			if (VoxelSearch.IsIsolatedVoxelPocket(volume, leaf.voxel, 96))
+				return;
+
+			var vp = VoxelSearch.FindClosestVoxelPoint(volume, leaf.voxel, probe, 0.1f);
+			if (vp.Y < floorGuardY - 0.25f)
+				return;
+
+			bool isCoarse = IsCoarseVoxel(leaf.voxel);
+			float upClear = isCoarse ? 12f : VoxelSearch.ProbeUpwardClearance(volume, vp, 12f);
+			bool openSky = isCoarse || upClear >= 6f;
+
+			if (foundOpenSky && !openSky)
+				return;
+
+			float horiz = FlatDistXZ(origin, vp);
+			float vert = MathF.Abs(vp.Y - origin.Y);
+			float cost = horiz * 1.35f + vert * 0.9f;
+
+			if (upClear >= 8f)
+				cost -= 10f;
+			else if (upClear >= 6f)
+				cost -= 6f;
+			else
+				cost += 12f;
+
+			if (isCoarse)
+				cost -= 3f;
+
+			if (isGoal)
+			{
+				float dist = Vector3.Distance(vp, origin);
+				bool clearDown = false;
+				try
+				{
+					var originLeaf = volume.FindLeafVoxel(origin);
+					if (originLeaf.voxel != VoxelMap.InvalidVoxel && originLeaf.empty)
+					{
+						clearDown = VoxelSearch.FlightLineOfSight(volume, leaf.voxel, originLeaf.voxel, vp, origin, requireEndpointLateral: false);
+					}
+					else
+					{
+						var raised = new Vector3(origin.X, MathF.Max(origin.Y + 1.0f, floorGuardY + 0.5f), origin.Z);
+						var raisedLeaf = volume.FindLeafVoxel(raised);
+						if (raisedLeaf.voxel != VoxelMap.InvalidVoxel && raisedLeaf.empty)
+							clearDown = VoxelSearch.FlightLineOfSight(volume, leaf.voxel, raisedLeaf.voxel, vp, raised, requireEndpointLateral: false);
+					}
+				}
+				catch
+				{
+					clearDown = false;
+				}
+
+				if (clearDown)
+					cost -= 6f;
+				else if (dist <= 6f)
+					cost -= 2f;
+				else
+					cost += 4f;
+			}
+
+			if ((!foundOpenSky && openSky) || cost < bestCost)
+			{
+				if (openSky)
+					foundOpenSky = true;
+				bestCost = cost;
+				bestVoxel = leaf.voxel;
+				bestPos = vp;
+			}
+		}
+
+		// 1. Upward column directly above origin
+		ReadOnlySpan<float> colDys = [2f, 4f, 6f, 8f, 10f, 12f, 16f];
+		for (int i = 0; i < colDys.Length; ++i)
+			ConsiderCandidate(new Vector3(origin.X, origin.Y + colDys[i], origin.Z));
+
+		// 2. Expanding rings (8 directions) at multiple heights
+		ReadOnlySpan<float> radii = [2.0f, 4.0f, 6.5f, 9.5f];
+		ReadOnlySpan<float> ringDys = [1.5f, 4.0f, 7.0f, 11.0f];
+		const int angleCount = 8;
+		for (int rIdx = 0; rIdx < radii.Length; ++rIdx)
+		{
+			float r = radii[rIdx];
+			for (int dIdx = 0; dIdx < ringDys.Length; ++dIdx)
+			{
+				float py = origin.Y + ringDys[dIdx];
+				if (py < floorGuardY - 0.25f)
+					continue;
+				for (int k = 0; k < angleCount; ++k)
+				{
+					float rad = k * (MathF.PI * 2f / angleCount);
+					ConsiderCandidate(new Vector3(origin.X + MathF.Cos(rad) * r, py, origin.Z + MathF.Sin(rad) * r));
+				}
+			}
+		}
+
+		if (bestVoxel != VoxelMap.InvalidVoxel)
+		{
+			recoveredVoxel = bestVoxel;
+			recoveredPos = bestPos;
+			return true;
+		}
+		return false;
 	}
 
 	private bool TryRecoverSolidGoalFromVisitedNodes(
@@ -816,10 +1157,13 @@ public class NavmeshQuery
 		in Organic.OrganicConfigSnapshot cfg,
 		Organic.FlightProfile? flightProfile,
 		Timer timer,
-		out PathQueryResult result)
+		out PathQueryResult result,
+		long globalDeadline = 0)
 	{
 		result = default;
 		if (VolumeQuery == null)
+			return false;
+		if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
 			return false;
 
 		if (!TryResolveWalkableGroundGoal(targetPos, range, out long walkGoalRef, out var walkGoalPos, out bool snappedToExterior))
@@ -890,9 +1234,13 @@ public class NavmeshQuery
 		var candidates = new List<CoveredLandingCandidate>(radii.Length * angleCount);
 		for (int rIdx = 0; rIdx < radii.Length; ++rIdx)
 		{
+			if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
+				break;
 			float r = radii[rIdx];
 			for (int k = 0; k < angleCount; ++k)
 			{
+				if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
+					break;
 				float rad = k * (MathF.PI * 2f / angleCount);
 				var probe = new Vector3(walkGoalPos.X + MathF.Cos(rad) * r, walkGoalPos.Y, walkGoalPos.Z + MathF.Sin(rad) * r);
 				MeshQuery.FindNearestPoly(probe.SystemToRecast(), probeHalfExt, _reachableFilter, out long landRef, out var landRc, out bool isOverPoly);
@@ -950,6 +1298,9 @@ public class NavmeshQuery
 		var failedLandPositions = new List<Vector3>(3);
 		for (int i = 0; i < candidates.Count && failedLandPositions.Count < 3; ++i)
 		{
+			if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
+				break;
+
 			var cand = candidates[i];
 			bool tooCloseToFailed = false;
 			for (int f = 0; f < failedLandPositions.Count; ++f)
@@ -967,7 +1318,8 @@ public class NavmeshQuery
 			if (landVoxel == VoxelMap.InvalidVoxel)
 				continue;
 
-			var airVoxelPath = FindVolumePathWithFallback(startVoxel, landVoxel, from, cand.AirPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool airReachedGoal, out bool usedFallback, out _);
+			long candidateDeadline = CapDeadline(globalDeadline, 0.25);
+			var airVoxelPath = FindVolumePathWithFallback(startVoxel, landVoxel, from, cand.AirPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool airReachedGoal, out bool usedFallback, out _, candidateDeadline);
 
 			if (!airReachedGoal || airVoxelPath.Count == 0)
 			{
@@ -981,7 +1333,7 @@ public class NavmeshQuery
 			rawAirPts.Add(cand.LandPos);
 
 			var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y)
+				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y, deadlineTicks: globalDeadline)
 				: rawAirPts;
 
 			if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, airPts[^2], airPts[^1]))
@@ -1147,7 +1499,8 @@ public class NavmeshQuery
 		out Vector3 landPos,
 		out ulong landVoxel,
 		out List<Vector3> groundTail,
-		out bool snappedToExterior)
+		out bool snappedToExterior,
+		long globalDeadline = 0)
 	{
 		airEndIdx = -1;
 		hoverPt = null;
@@ -1226,6 +1579,9 @@ public class NavmeshQuery
 
 		for (int pIdx = 0; pIdx < probeList.Count; ++pIdx)
 		{
+			if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
+				break;
+
 			var probe = probeList[pIdx];
 			MeshQuery.FindNearestPoly(probe.SystemToRecast(), probeHalfExt, _reachableFilter, out long landRef, out var landRc, out bool isOverPoly);
 			if (landRef == 0 || !isOverPoly)

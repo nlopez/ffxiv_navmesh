@@ -604,12 +604,19 @@ public class FollowPath : IDisposable
 		if (Waypoints.Count == 0 || endIndex < 0 || endIndex >= Waypoints.Count)
 			return false;
 
+		float prevDist = float.MaxValue;
 		for (int i = 0; i <= endIndex; ++i)
 		{
 			var wp = Waypoints[i];
 			bool validType = wp.Type == Navmesh.AreaId.Default || (i == endIndex && wp.Type == Navmesh.AreaId.LandingTransition);
-			if (!validType || FlatDist(wp.Position, targetPos) > 8.0f)
+			if (!validType)
 				return false;
+			float d = FlatDist(wp.Position, targetPos);
+			if (d > 9.0f)
+				return false;
+			if (d > 8.0f && d > prevDist + 0.05f)
+				return false;
+			prevDist = d;
 		}
 		return true;
 	}
@@ -761,12 +768,12 @@ public class FollowPath : IDisposable
 				flags |= PathTelemetryRecorder.LandingFlagBits.StallNudge;
 			return flags;
 		}
-		else if (horizDist <= 7.8f && AreWaypointsNearTargetUpTo(targetIdx, targetPos))
+		else if (horizDist <= 9.5f && AreWaypointsNearTargetUpTo(targetIdx, targetPos))
 		{
 			bool hasSafeEarlyFloor = TryFindSafeEarlyTouchdownFloor(playerPos, targetPos, landingFloorPos, out var earlyFloorPt);
 			float earlyFloorY = hasSafeEarlyFloor ? earlyFloorPt.Y : _committedEarlyFloorY;
 			bool canStartEarly = hasSafeEarlyFloor
-				&& horizDist <= Math.Clamp(4.5f + MathF.Max(0f, playerPos.Y - earlyFloorY) * 1.05f, 4.8f, 7.8f);
+				&& horizDist <= Math.Clamp(5.5f + MathF.Max(0f, playerPos.Y - earlyFloorY) * 1.35f, 5.8f, 9.5f);
 			bool canContinueCommitted = _earlyTouchdownCommitted
 				&& (hasSafeEarlyFloor || (playerPos.Y - _committedEarlyFloorY <= 2.5f && playerPos.Y >= _committedEarlyFloorY - 0.5f));
 
@@ -782,8 +789,8 @@ public class FollowPath : IDisposable
 					targetIdx = 0;
 				}
 
-				float diveSlope = horizDist <= 3.5f ? 2.0f : 1.35f;
-				float diveDrop = MathF.Max(3.5f, horizDist * diveSlope);
+				float diveSlope = horizDist <= 3.5f ? 2.4f : 1.85f;
+				float diveDrop = MathF.Max(4.0f, horizDist * diveSlope);
 				float targetY = MathF.Min(earlyFloorY - 1.5f, playerPos.Y - diveDrop);
 				_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
 				_movement.UseCustomWalkVector = false;
