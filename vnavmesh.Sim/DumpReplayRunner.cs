@@ -587,7 +587,8 @@ public static class DumpReplayRunner
         EnableDynamicEntityAvoidance: GetBool(e, "EnableDynamicEntityAvoidance", d.EnableDynamicEntityAvoidance),
         DynamicEntityPersonalSpace: GetFloat(e, "DynamicEntityPersonalSpace", d.DynamicEntityPersonalSpace),
         DynamicEntityAvoidanceWeight: GetFloat(e, "DynamicEntityAvoidanceWeight", d.DynamicEntityAvoidanceWeight),
-        DynamicEntityMaxDeflection: GetFloat(e, "DynamicEntityMaxDeflection", d.DynamicEntityMaxDeflection));
+        DynamicEntityMaxDeflection: GetFloat(e, "DynamicEntityMaxDeflection", d.DynamicEntityMaxDeflection),
+        AvoidPlayersAtGatheringNodes: GetBool(e, "AvoidPlayersAtGatheringNodes", d.AvoidPlayersAtGatheringNodes));
 
     private static string GetString(JsonElement e, string prop)
         => e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";

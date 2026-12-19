@@ -4,6 +4,12 @@ using System.Numerics;
 
 namespace Navmesh;
 
+public readonly record struct GatheringNodeInfo(Vector3 Position, float HitboxRadius);
+
+public readonly record struct ArrivalCrowdContext(
+    GatheringNodeInfo? GatheringNode,
+    Vector3[] OtherPlayers);
+
 public readonly record struct PathQueryTelemetryEvent(
     string Kind,
     Vector3 From,
@@ -76,5 +82,6 @@ public static class NavRuntime
         EnableDynamicEntityAvoidance: true,
         DynamicEntityPersonalSpace: 0.85f,
         DynamicEntityAvoidanceWeight: 1.6f,
-        DynamicEntityMaxDeflection: 2.5f);
+        DynamicEntityMaxDeflection: 2.5f,
+        AvoidPlayersAtGatheringNodes: true);
 }

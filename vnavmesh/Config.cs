@@ -74,6 +74,7 @@ public class Config
     public float DynamicEntityPersonalSpace = 0.85f;
     public float DynamicEntityAvoidanceWeight = 1.6f;
     public float DynamicEntityMaxDeflection = 2.5f;
+    public bool AvoidPlayersAtGatheringNodes = true;
 
     public Organic.OrganicPreset OrganicPreset = Organic.OrganicPreset.Natural;
     public Organic.OrganicHeatmapMode HeatmapMode = Organic.OrganicHeatmapMode.Off;
@@ -179,7 +180,8 @@ public class Config
         EnableDynamicEntityAvoidance,
         DynamicEntityPersonalSpace,
         DynamicEntityAvoidanceWeight,
-        DynamicEntityMaxDeflection);
+        DynamicEntityMaxDeflection,
+        AvoidPlayersAtGatheringNodes);
 
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
@@ -283,6 +285,8 @@ public class Config
                 if (ImGui.Checkbox("Spontaneous terrace drop-links (rebuild mesh)", ref EnableLedgeDropLinks))
                     NotifyModified();
                 if (ImGui.Checkbox("Real-time SIMD crowd avoidance", ref EnableDynamicEntityAvoidance))
+                    NotifyModified();
+                if (ImGui.Checkbox("Avoid landing on players at gathering nodes", ref AvoidPlayersAtGatheringNodes))
                     NotifyModified();
 
                 ImGui.SetNextItemWidth(220);

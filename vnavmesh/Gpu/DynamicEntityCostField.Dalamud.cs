@@ -134,4 +134,111 @@ public sealed partial class DynamicEntityCostField
 
         UpdateEntities(playerXZ, _entityScratch.AsSpan(0, count));
     }
+
+    public static ArrivalCrowdContext? CaptureArrivalCrowdContext(Vector3 dest)
+    {
+        var player = Service.ObjectTable.LocalPlayer;
+        ulong localId = player?.GameObjectId ?? 0;
+
+        GatheringNodeInfo? nearestNode = null;
+        float bestNodeDistSq = 4.2f * 4.2f;
+        List<Vector3>? players = null;
+
+        foreach (var obj in Service.ObjectTable)
+        {
+            if (obj == null || obj.GameObjectId == localId)
+                continue;
+
+            var kind = obj.ObjectKind;
+            if (kind == ObjectKind.GatheringPoint)
+            {
+                if (!obj.IsTargetable)
+                    continue;
+                var pos = obj.Position;
+                if (MathF.Abs(pos.Y - dest.Y) > 3.5f)
+                    continue;
+                float dx = pos.X - dest.X;
+                float dz = pos.Z - dest.Z;
+                float distSq = dx * dx + dz * dz;
+                if (distSq <= bestNodeDistSq)
+                {
+                    bestNodeDistSq = distSq;
+                    nearestNode = new GatheringNodeInfo(pos, obj.HitboxRadius);
+                }
+            }
+            else if (kind == ObjectKind.Pc)
+            {
+                var pos = obj.Position;
+                if (MathF.Abs(pos.Y - dest.Y) > 5.0f)
+                    continue;
+                float dx = pos.X - dest.X;
+                float dz = pos.Z - dest.Z;
+                if (dx * dx + dz * dz <= 10.0f * 10.0f)
+                {
+                    players ??= new List<Vector3>(8);
+                    players.Add(pos);
+                }
+            }
+        }
+
+        if (players == null || players.Count == 0)
+            return null;
+
+        return new ArrivalCrowdContext(nearestNode, players.ToArray());
+    }
+
+    public static bool TryCaptureGatheringCrowd(Vector3 dest, List<Vector3> otherPlayersScratch, out GatheringNodeInfo node)
+    {
+        otherPlayersScratch.Clear();
+        node = default;
+
+        var player = Service.ObjectTable.LocalPlayer;
+        ulong localId = player?.GameObjectId ?? 0;
+
+        bool foundNode = false;
+        float bestNodeDistSq = 4.2f * 4.2f;
+
+        foreach (var obj in Service.ObjectTable)
+        {
+            if (obj == null || obj.GameObjectId == localId)
+                continue;
+
+            var kind = obj.ObjectKind;
+            if (kind == ObjectKind.GatheringPoint)
+            {
+                if (!obj.IsTargetable)
+                    continue;
+                var pos = obj.Position;
+                if (MathF.Abs(pos.Y - dest.Y) > 3.5f)
+                    continue;
+                float dx = pos.X - dest.X;
+                float dz = pos.Z - dest.Z;
+                float distSq = dx * dx + dz * dz;
+                if (distSq <= bestNodeDistSq)
+                {
+                    bestNodeDistSq = distSq;
+                    node = new GatheringNodeInfo(pos, obj.HitboxRadius);
+                    foundNode = true;
+                }
+            }
+            else if (kind == ObjectKind.Pc)
+            {
+                var pos = obj.Position;
+                if (MathF.Abs(pos.Y - dest.Y) > 5.0f)
+                    continue;
+                float dx = pos.X - dest.X;
+                float dz = pos.Z - dest.Z;
+                if (dx * dx + dz * dz <= 12.0f * 12.0f)
+                    otherPlayersScratch.Add(pos);
+            }
+        }
+
+        if (!foundNode || otherPlayersScratch.Count == 0)
+        {
+            otherPlayersScratch.Clear();
+            return false;
+        }
+
+        return true;
+    }
 }

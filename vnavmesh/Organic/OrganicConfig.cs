@@ -62,4 +62,5 @@ public readonly record struct OrganicConfigSnapshot(
     bool EnableDynamicEntityAvoidance,
     float DynamicEntityPersonalSpace,
     float DynamicEntityAvoidanceWeight,
-    float DynamicEntityMaxDeflection);
+    float DynamicEntityMaxDeflection,
+    bool AvoidPlayersAtGatheringNodes = true);

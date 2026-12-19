@@ -155,6 +155,9 @@ public sealed class NavmeshManager : IDisposable
 
 			LogInfo($"Kicking off pathfind from {from} to {to}");
 			combined.Token.ThrowIfCancellationRequested();
+			var crowdContext = Service.Config.EnableOrganicMovement && Service.Config.AvoidPlayersAtGatheringNodes
+				? Gpu.DynamicEntityCostField.CaptureArrivalCrowdContext(to)
+				: null;
 			var res = await Task.Run(() =>
 			{
 				combined.Token.ThrowIfCancellationRequested();
@@ -162,10 +165,10 @@ public sealed class NavmeshManager : IDisposable
 					throw new Exception($"Can't pathfind, navmesh did not build successfully");
 				Log($"Executing pathfind from {from} to {to}");
 				if (flying)
-					return Query.PathfindVolumeWithMeta(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range);
+					return Query.PathfindVolumeWithMeta(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range, crowdContext);
 				IDtQueryFilter? filter = avoidRadius > 0 && avoidCenter is { } center && NavmeshQuery.SegmentEntersAvoid(from, to, center, avoidRadius)
 					? new NavmeshQuery.AvoidRadiusFilter(center, avoidRadius) : null;
-				return Query.PathfindMeshWithMeta(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius);
+				return Query.PathfindMeshWithMeta(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius, crowdContext);
 			}, combined.Token);
 			Log($"Pathfinding done: {res.Waypoints.Count} waypoints (dispersed={res.TargetDispersed})");
 			return res;
