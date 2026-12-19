@@ -799,7 +799,7 @@ internal static partial class FastRecast
 
         int maxVerts = region.outline.nverts;
         for (int i = 0; i < region.nholes; i++)
-            maxVerts += region.holes[i].contour.nverts;
+            maxVerts += region.holes[i].contour.nverts + 2;
 
         var diags = new RcPotentialDiagonal[maxVerts];
         var outline = region.outline;
@@ -1167,12 +1167,11 @@ internal static partial class FastRecast
                     int a = e == 0 ? v0 : (e == 1 ? v1 : v2);
                     int b = e == 0 ? v1 : (e == 1 ? v2 : v0);
                     int lo = a < b ? a : b;
-                    int hi = a < b ? b : a;
 
                     int matchedIdx = -1;
                     for (int cur = edgeHead[lo]; cur != -1; cur = edgeNext[cur])
                     {
-                        if (halfV1[cur] == hi && halfPoly[cur] != p)
+                        if (halfPoly[cur] >= 0 && halfPoly[cur] != p && halfV0[cur] == b && halfV1[cur] == a)
                         {
                             matchedIdx = cur;
                             break;
@@ -1182,8 +1181,8 @@ internal static partial class FastRecast
                     if (matchedIdx >= 0)
                     {
                         int otherPoly = halfPoly[matchedIdx];
-                        int dx = verts[lo * 3 + 0] - verts[hi * 3 + 0];
-                        int dz = verts[lo * 3 + 2] - verts[hi * 3 + 2];
+                        int dx = verts[a * 3 + 0] - verts[b * 3 + 0];
+                        int dz = verts[a * 3 + 2] - verts[b * 3 + 2];
                         int lenSq = dx * dx + dz * dz;
                         if (lenSq > 0)
                         {
@@ -1191,8 +1190,8 @@ internal static partial class FastRecast
                             {
                                 PolyA = otherPoly,
                                 PolyB = p,
-                                V0 = lo,
-                                V1 = hi,
+                                V0 = b,
+                                V1 = a,
                                 LenSq = lenSq,
                             };
                         }
@@ -1208,8 +1207,8 @@ internal static partial class FastRecast
                                 fullClear = true;
                         }
                         int idx = openEdgeCount++;
-                        halfV0[idx] = lo;
-                        halfV1[idx] = hi;
+                        halfV0[idx] = a;
+                        halfV1[idx] = b;
                         halfPoly[idx] = p;
                         edgeNext[idx] = edgeHead[lo];
                         edgeHead[lo] = idx;
@@ -1257,8 +1256,8 @@ internal static partial class FastRecast
 
                 int paOff = pa * nvp;
                 int pbOff = pb * nvp;
-                int ea = FindPolyEdge(polys, paOff, na, edge.V0, edge.V1);
-                int eb = FindPolyEdge(polys, pbOff, nb, edge.V0, edge.V1);
+                int ea = FindDirectedPolyEdge(polys, paOff, na, edge.V0, edge.V1);
+                int eb = FindDirectedPolyEdge(polys, pbOff, nb, edge.V1, edge.V0);
                 if (ea < 0 || eb < 0)
                     continue;
 
@@ -1312,14 +1311,11 @@ internal static partial class FastRecast
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int FindPolyEdge(int[] polys, int polyOff, int n, int lo, int hi)
+    private static int FindDirectedPolyEdge(int[] polys, int polyOff, int n, int v0, int v1)
     {
         for (int i = 0; i < n; ++i)
         {
-            int v0 = polys[polyOff + i];
-            int v1 = polys[polyOff + (i + 1 < n ? i + 1 : 0)];
-            if (v0 > v1) (v0, v1) = (v1, v0);
-            if (v0 == lo && v1 == hi)
+            if (polys[polyOff + i] == v0 && polys[polyOff + (i + 1 < n ? i + 1 : 0)] == v1)
                 return i;
         }
         return -1;
