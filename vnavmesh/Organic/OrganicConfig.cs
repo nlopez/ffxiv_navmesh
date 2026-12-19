@@ -63,4 +63,13 @@ public readonly record struct OrganicConfigSnapshot(
     float DynamicEntityPersonalSpace,
     float DynamicEntityAvoidanceWeight,
     float DynamicEntityMaxDeflection,
-    bool AvoidPlayersAtGatheringNodes = true);
+    bool AvoidPlayersAtGatheringNodes = true,
+    bool AvoidPlayersAtInteractables = true)
+{
+    public bool ShouldAvoidPlayersAt(ArrivalAnchorKind kind) => kind switch
+    {
+        ArrivalAnchorKind.GatheringPoint => AvoidPlayersAtGatheringNodes,
+        ArrivalAnchorKind.InteractableNpc or ArrivalAnchorKind.InteractableObject or ArrivalAnchorKind.Aetheryte => AvoidPlayersAtInteractables,
+        _ => false,
+    };
+}

@@ -62,9 +62,10 @@ public class FollowPath : IDisposable
 	private float _recentJumpSec;
 
 	private Vector3? _originalFinalDestination;
-	private int _gatheringRelocationCount;
-	private float _gatheringRelocationCooldown;
-	private float _gatheringCheckAccum;
+	private float _originalDestRange;
+	private int _arrivalRelocationCount;
+	private float _arrivalRelocationCooldown;
+	private float _arrivalCheckAccum;
 	private readonly List<Vector3> _crowdPlayerScratch = new(32);
 
 	public event Action<Vector3, bool, float>? OnStuck;
@@ -302,9 +303,10 @@ public class FollowPath : IDisposable
 			_millisecondsNearStuckAnchor = 0;
 			_recentJumpSec = 0f;
 			_originalFinalDestination = null;
-			_gatheringRelocationCount = 0;
-			_gatheringRelocationCooldown = 0f;
-			_gatheringCheckAccum = 0f;
+			_originalDestRange = 0f;
+			_arrivalRelocationCount = 0;
+			_arrivalRelocationCooldown = 0f;
+			_arrivalCheckAccum = 0f;
 			ResetLandingState();
 			UpdateSharedState(false);
 
@@ -375,13 +377,13 @@ public class FollowPath : IDisposable
 				_touchedDownForFinalLanding = true;
 
 			var cfg = Service.Config.CreateOrganicSnapshot();
-			if (_gatheringRelocationCooldown > 0f)
-				_gatheringRelocationCooldown = MathF.Max(0f, _gatheringRelocationCooldown - dt);
-			_gatheringCheckAccum += dt;
-			if (_gatheringCheckAccum >= 0.25f)
+			if (_arrivalRelocationCooldown > 0f)
+				_arrivalRelocationCooldown = MathF.Max(0f, _arrivalRelocationCooldown - dt);
+			_arrivalCheckAccum += dt;
+			if (_arrivalCheckAccum >= 0.25f)
 			{
-				_gatheringCheckAccum = 0f;
-				if (TryRelocateGatheringLandingTarget(player.Position, inFlight, isDiving, needsLanding, landingTransitionIdx, cfg))
+				_arrivalCheckAccum = 0f;
+				if (TryRelocateArrivalTarget(player.Position, inFlight, isDiving, needsLanding, landingTransitionIdx, cfg))
 				{
 					needsLanding = EvaluateFinalLandingTarget(Waypoints[^1].Position, out landingFloorPos);
 				}
@@ -519,26 +521,27 @@ public class FollowPath : IDisposable
 		}
 	}
 
-	private bool TryRelocateGatheringLandingTarget(Vector3 playerPos, bool inFlight, bool isDiving, bool needsLanding, int landingTransitionIdx, in Organic.OrganicConfigSnapshot cfg)
+	private bool TryRelocateArrivalTarget(Vector3 playerPos, bool inFlight, bool isDiving, bool needsLanding, int landingTransitionIdx, in Organic.OrganicConfigSnapshot cfg)
 	{
-		if (!cfg.EnableOrganicMovement || !cfg.AvoidPlayersAtGatheringNodes
+		if (!cfg.EnableOrganicMovement || (!cfg.AvoidPlayersAtGatheringNodes && !cfg.AvoidPlayersAtInteractables)
 			|| isDiving || !needsLanding || landingTransitionIdx >= 0
 			|| _steeringNavQuery == null || Waypoints.Count == 0
-			|| _gatheringRelocationCount >= 2 || _gatheringRelocationCooldown > 0f || _landingStallSec > 0f)
+			|| _arrivalRelocationCount >= 2 || _arrivalRelocationCooldown > 0f || _landingStallSec > 0f)
 			return false;
 
 		var oldTarget = Waypoints[^1].Position;
+		bool isFlightApproach = !IgnoreDeltaY || inFlight;
 		float distToFinalXZ = FlatDist(playerPos, oldTarget);
-		if (distToFinalXZ < 2.2f || distToFinalXZ > 45.0f)
+		float minDistXZ = isFlightApproach ? 2.2f : 1.25f;
+		if (distToFinalXZ < minDistXZ || distToFinalXZ > 45.0f)
 			return false;
 
 		var origDest = _originalFinalDestination ?? oldTarget;
-		if (!Gpu.DynamicEntityCostField.TryCaptureGatheringCrowd(origDest, _crowdPlayerScratch, out var node))
+		if (!Gpu.DynamicEntityCostField.TryCaptureArrivalCrowd(origDest, cfg.AvoidPlayersAtGatheringNodes, cfg.AvoidPlayersAtInteractables, _crowdPlayerScratch, out var anchor))
 			return false;
 
-		bool isFlightApproach = !IgnoreDeltaY || inFlight;
 		var volume = _manager.Navmesh?.Volume;
-		if (!Organic.ArrivalDispersion.TryFindUnoccupiedGatheringSpot(
+		if (!Organic.ArrivalDispersion.TryFindUnoccupiedArrivalSpot(
 			_steeringNavQuery,
 			_steeringNavFilter,
 			volume,
@@ -546,13 +549,13 @@ public class FollowPath : IDisposable
 			playerPos,
 			origDest,
 			oldTarget,
-			DestinationTolerance,
+			_originalDestRange,
 			cfg,
-			node,
+			anchor,
 			System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_crowdPlayerScratch),
 			Random.Shared,
 			requireFlightLandingClearance: isFlightApproach,
-			alreadyRelocated: _gatheringRelocationCount > 0,
+			alreadyRelocated: _arrivalRelocationCount > 0,
 			out var newTarget,
 			out float clearBefore,
 			out float clearAfter))
@@ -566,7 +569,7 @@ public class FollowPath : IDisposable
 			int keepIdx = -1;
 			for (int k = Waypoints.Count - 2; k >= 0; --k)
 			{
-				if (FlatDist(Waypoints[k].Position, oldTarget) > 6.5f)
+				if (Waypoints[k].Type != Navmesh.AreaId.Default || FlatDist(Waypoints[k].Position, oldTarget) > 6.5f)
 				{
 					keepIdx = k;
 					break;
@@ -604,20 +607,39 @@ public class FollowPath : IDisposable
 		}
 		else
 		{
+			bool hasSpecialIntermediate = false;
 			bool allNearTarget = true;
-			for (int k = 0; k < Waypoints.Count; ++k)
+			for (int k = 0; k < Waypoints.Count - 1; ++k)
 			{
+				if (Waypoints[k].Type != Navmesh.AreaId.Default)
+					hasSpecialIntermediate = true;
 				if (FlatDist(Waypoints[k].Position, oldTarget) > 6.5f)
-				{
 					allNearTarget = false;
+			}
+
+			int keepIdx = -1;
+			for (int k = Waypoints.Count - 2; k >= 0; --k)
+			{
+				if (Waypoints[k].Type != Navmesh.AreaId.Default || FlatDist(Waypoints[k].Position, oldTarget) > 5.0f)
+				{
+					keepIdx = k;
 					break;
 				}
 			}
 
-			if (HasClearGroundLosToNext(playerPos, newTarget) && (Waypoints.Count == 1 || allNearTarget))
+			if (!hasSpecialIntermediate && HasClearGroundLosToNext(playerPos, newTarget) && (Waypoints.Count == 1 || allNearTarget))
 			{
 				Waypoints.Clear();
 				Waypoints.Add(new Waypoint(newTarget, finalArea));
+				applied = true;
+			}
+			else if (keepIdx >= 0 && HasClearGroundLosToNext(Waypoints[keepIdx].Position, newTarget))
+			{
+				int removeStart = keepIdx + 1;
+				int removeCount = Waypoints.Count - 1 - removeStart;
+				if (removeCount > 0)
+					Waypoints.RemoveRange(removeStart, removeCount);
+				Waypoints[^1] = new Waypoint(newTarget, finalArea);
 				applied = true;
 			}
 			else if (Waypoints.Count >= 2 && HasClearGroundLosToNext(Waypoints[^2].Position, newTarget))
@@ -625,7 +647,7 @@ public class FollowPath : IDisposable
 				Waypoints[^1] = new Waypoint(newTarget, finalArea);
 				applied = true;
 			}
-			else if (distToFinalXZ <= 14.0f)
+			else if (!hasSpecialIntermediate && distToFinalXZ <= 14.0f)
 			{
 				_steeringNavQuery.FindNearestPoly(playerPos.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long startRef, out var startRc, out _);
 				_steeringNavQuery.FindNearestPoly(newTarget.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long endRef, out var endRc, out _);
@@ -661,8 +683,8 @@ public class FollowPath : IDisposable
 		if (!applied)
 			return false;
 
-		_gatheringRelocationCount++;
-		_gatheringRelocationCooldown = 1.5f;
+		_arrivalRelocationCount++;
+		_arrivalRelocationCooldown = 1.5f;
 		_cachedLandingTargetPos = null;
 		_cachedLandingTargetIsGround = false;
 		_cachedLandingFloorPos = null;
@@ -670,18 +692,19 @@ public class FollowPath : IDisposable
 		_committedEarlyFloorY = 0f;
 		EvaluateFinalLandingTarget(Waypoints[^1].Position, out _);
 
-		Service.Telemetry.RecordEvent("follow.gathering_relocate", new()
+		Service.Telemetry.RecordEvent("follow.arrival_relocate", new()
 		{
+			["anchorKind"] = anchor.Kind.ToString(),
 			["pos"] = PathTelemetryRecorder.V3(playerPos),
-			["node"] = PathTelemetryRecorder.V3(node.Position),
-			["nodeRadius"] = PathTelemetryRecorder.R3(node.HitboxRadius),
+			["anchor"] = PathTelemetryRecorder.V3(anchor.Position),
+			["anchorRadius"] = PathTelemetryRecorder.R3(anchor.HitboxRadius),
 			["oldTarget"] = PathTelemetryRecorder.V3(oldTarget),
 			["newTarget"] = PathTelemetryRecorder.V3(newTarget),
 			["otherPlayers"] = _crowdPlayerScratch.Count,
 			["clearanceBefore"] = PathTelemetryRecorder.R3(clearBefore),
 			["clearanceAfter"] = PathTelemetryRecorder.R3(clearAfter),
 			["isFlight"] = isFlightApproach,
-			["relocationCount"] = _gatheringRelocationCount,
+			["relocationCount"] = _arrivalRelocationCount,
 		});
 		return true;
 	}
@@ -1143,9 +1166,10 @@ public class FollowPath : IDisposable
 		_millisecondsNearStuckAnchor = 0;
 		_recentJumpSec = 0f;
 		_originalFinalDestination = null;
-		_gatheringRelocationCount = 0;
-		_gatheringRelocationCooldown = 0f;
-		_gatheringCheckAccum = 0f;
+		_originalDestRange = 0f;
+		_arrivalRelocationCount = 0;
+		_arrivalRelocationCooldown = 0f;
+		_arrivalCheckAccum = 0f;
 		ResetLandingState();
 		Waypoints.Clear();
 	}
@@ -1163,16 +1187,20 @@ public class FollowPath : IDisposable
 		}
 	}
 
-	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, bool alreadyOrganic = false)
+	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, bool alreadyOrganic = false, Vector3? originalDestination = null, float? originalDestRange = null)
 	{
 		bool restoredFromCache = false;
 		bool relaxedRaw = false;
+		Vector3? restoredOrigDest = null;
+		float? restoredOrigRange = null;
 
-		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored))
+		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored, out var cachedOrigDest, out var cachedOrigRange))
 		{
 			waypoints = restored;
 			alreadyOrganic = true;
 			restoredFromCache = true;
+			restoredOrigDest = cachedOrigDest;
+			restoredOrigRange = cachedOrigRange;
 		}
 
 		if (!alreadyOrganic && ignoreDeltaY && waypoints.Count > 0 && _manager.Query != null
@@ -1197,10 +1225,11 @@ public class FollowPath : IDisposable
 		_millisecondsNearStuckAnchor = 0;
 		_steering.Reset();
 		_recentJumpSec = 0f;
-		_originalFinalDestination = waypoints.Count > 0 ? waypoints[^1].Position : null;
-		_gatheringRelocationCount = 0;
-		_gatheringRelocationCooldown = 0f;
-		_gatheringCheckAccum = 0.25f;
+		_originalFinalDestination = originalDestination ?? restoredOrigDest ?? (waypoints.Count > 0 ? waypoints[^1].Position : null);
+		_originalDestRange = originalDestRange ?? restoredOrigRange ?? destTolerance;
+		_arrivalRelocationCount = 0;
+		_arrivalRelocationCooldown = 0f;
+		_arrivalCheckAccum = 0.25f;
 		ResetLandingState();
 		Waypoints = waypoints;
 		IgnoreDeltaY = ignoreDeltaY;
@@ -1228,9 +1257,10 @@ public class FollowPath : IDisposable
 		_millisecondsNearStuckAnchor = 0;
 		_recentJumpSec = 0f;
 		_originalFinalDestination = null;
-		_gatheringRelocationCount = 0;
-		_gatheringRelocationCooldown = 0f;
-		_gatheringCheckAccum = 0f;
+		_originalDestRange = 0f;
+		_arrivalRelocationCount = 0;
+		_arrivalRelocationCooldown = 0f;
+		_arrivalCheckAccum = 0f;
 		ResetLandingState();
 		Waypoints.Clear();
 	}

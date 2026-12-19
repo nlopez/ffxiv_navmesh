@@ -40,7 +40,7 @@ public sealed class NavmeshManager : IDisposable
 	public bool PathfindInProgress => _numActivePathfinds > 0;
 	public int NumQueuedPathfindRequests => _numActivePathfinds > 0 ? _numActivePathfinds - 1 : 0;
 
-	private readonly List<(List<Waypoint> Path, DateTime TimestampUtc)> _recentBasicPaths = new(4);
+	private readonly List<(List<Waypoint> Path, Vector3 OriginalDest, float OriginalRange, DateTime TimestampUtc)> _recentBasicPaths = new(4);
 	private readonly object _recentBasicPathsLock = new();
 
 	private readonly DirectoryInfo _legacyCacheDir;
@@ -155,8 +155,10 @@ public sealed class NavmeshManager : IDisposable
 
 			LogInfo($"Kicking off pathfind from {from} to {to}");
 			combined.Token.ThrowIfCancellationRequested();
-			var crowdContext = Service.Config.EnableOrganicMovement && Service.Config.AvoidPlayersAtGatheringNodes
-				? Gpu.DynamicEntityCostField.CaptureArrivalCrowdContext(to)
+			bool captureCrowd = Service.Config.EnableOrganicMovement
+				&& (Service.Config.AvoidPlayersAtGatheringNodes || Service.Config.AvoidPlayersAtInteractables);
+			var crowdContext = captureCrowd
+				? Gpu.DynamicEntityCostField.CaptureArrivalCrowdContext(to, Service.Config.AvoidPlayersAtGatheringNodes, Service.Config.AvoidPlayersAtInteractables)
 				: null;
 			var res = await Task.Run(() =>
 			{
@@ -193,14 +195,19 @@ public sealed class NavmeshManager : IDisposable
 		{
 			if (_recentBasicPaths.Count >= 4)
 				_recentBasicPaths.RemoveAt(0);
-			_recentBasicPaths.Add((result, DateTime.UtcNow));
+			_recentBasicPaths.Add((result, to, range, DateTime.UtcNow));
 		}
 		return [.. result.Select(w => w.Position)];
 	}
 
 	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored)
+		=> TryRestoreRecentQueryPath(rawWaypoints, out restored, out _, out _);
+
+	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored, out Vector3 originalDest, out float originalRange)
 	{
 		restored = rawWaypoints;
+		originalDest = default;
+		originalRange = 0f;
 		if (rawWaypoints.Count == 0)
 			return false;
 
@@ -212,7 +219,7 @@ public sealed class NavmeshManager : IDisposable
 		{
 			for (int i = _recentBasicPaths.Count - 1; i >= 0; --i)
 			{
-				var (cached, ts) = _recentBasicPaths[i];
+				var (cached, cachedOrigDest, cachedOrigRange, ts) = _recentBasicPaths[i];
 				if ((now - ts).TotalSeconds > 15.0)
 				{
 					_recentBasicPaths.RemoveAt(i);
@@ -247,6 +254,8 @@ public sealed class NavmeshManager : IDisposable
 					}
 					restored.Add(new Waypoint(wp.Position, area));
 				}
+				originalDest = cachedOrigDest;
+				originalRange = cachedOrigRange;
 				return true;
 			}
 		}

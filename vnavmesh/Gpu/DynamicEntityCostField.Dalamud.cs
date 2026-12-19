@@ -135,13 +135,61 @@ public sealed partial class DynamicEntityCostField
         UpdateEntities(playerXZ, _entityScratch.AsSpan(0, count));
     }
 
-    public static ArrivalCrowdContext? CaptureArrivalCrowdContext(Vector3 dest)
+    private static bool TryClassifyArrivalAnchor(IGameObject obj, bool includeGathering, bool includeInteractables, out ArrivalAnchorKind anchorKind, out float maxDist)
     {
+        anchorKind = default;
+        maxDist = 0f;
+
+        if (!obj.IsTargetable)
+            return false;
+
+        switch (obj.ObjectKind)
+        {
+            case ObjectKind.GatheringPoint:
+                if (!includeGathering)
+                    return false;
+                anchorKind = ArrivalAnchorKind.GatheringPoint;
+                maxDist = 4.2f;
+                return true;
+
+            case ObjectKind.EventNpc:
+                if (!includeInteractables)
+                    return false;
+                anchorKind = ArrivalAnchorKind.InteractableNpc;
+                maxDist = MathF.Min(5.5f, MathF.Max(4.2f, obj.HitboxRadius + 3.2f));
+                return true;
+
+            case ObjectKind.EventObj:
+            case ObjectKind.ReactionEventObject:
+                if (!includeInteractables)
+                    return false;
+                anchorKind = ArrivalAnchorKind.InteractableObject;
+                maxDist = MathF.Min(5.5f, MathF.Max(4.2f, obj.HitboxRadius + 3.2f));
+                return true;
+
+            case ObjectKind.Aetheryte:
+                if (!includeInteractables)
+                    return false;
+                anchorKind = ArrivalAnchorKind.Aetheryte;
+                maxDist = MathF.Min(7.5f, MathF.Max(4.5f, obj.HitboxRadius + 3.5f));
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    public static ArrivalCrowdContext? CaptureArrivalCrowdContext(Vector3 dest, bool includeGathering, bool includeInteractables)
+    {
+        if (!includeGathering && !includeInteractables)
+            return null;
+
         var player = Service.ObjectTable.LocalPlayer;
         ulong localId = player?.GameObjectId ?? 0;
 
-        GatheringNodeInfo? nearestNode = null;
-        float bestNodeDistSq = 4.2f * 4.2f;
+        ArrivalAnchorInfo? bestAnchor = null;
+        float bestSurfaceDist = float.PositiveInfinity;
+        float bestCenterDistSq = float.PositiveInfinity;
         List<Vector3>? players = null;
 
         foreach (var obj in Service.ObjectTable)
@@ -149,31 +197,33 @@ public sealed partial class DynamicEntityCostField
             if (obj == null || obj.GameObjectId == localId)
                 continue;
 
-            var kind = obj.ObjectKind;
-            if (kind == ObjectKind.GatheringPoint)
+            if (TryClassifyArrivalAnchor(obj, includeGathering, includeInteractables, out var anchorKind, out float maxDist))
             {
-                if (!obj.IsTargetable)
-                    continue;
                 var pos = obj.Position;
                 if (MathF.Abs(pos.Y - dest.Y) > 3.5f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
                 float distSq = dx * dx + dz * dz;
-                if (distSq <= bestNodeDistSq)
+                if (distSq > maxDist * maxDist)
+                    continue;
+                float distXZ = MathF.Sqrt(distSq);
+                float surfaceDist = MathF.Max(0f, distXZ - obj.HitboxRadius);
+                if (surfaceDist < bestSurfaceDist - 1e-4f || (MathF.Abs(surfaceDist - bestSurfaceDist) <= 1e-4f && distSq < bestCenterDistSq))
                 {
-                    bestNodeDistSq = distSq;
-                    nearestNode = new GatheringNodeInfo(pos, obj.HitboxRadius);
+                    bestSurfaceDist = surfaceDist;
+                    bestCenterDistSq = distSq;
+                    bestAnchor = new ArrivalAnchorInfo(pos, obj.HitboxRadius, anchorKind);
                 }
             }
-            else if (kind == ObjectKind.Pc)
+            else if (obj.ObjectKind == ObjectKind.Pc)
             {
                 var pos = obj.Position;
                 if (MathF.Abs(pos.Y - dest.Y) > 5.0f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
-                if (dx * dx + dz * dz <= 10.0f * 10.0f)
+                if (dx * dx + dz * dz <= 12.0f * 12.0f)
                 {
                     players ??= new List<Vector3>(8);
                     players.Add(pos);
@@ -184,44 +234,50 @@ public sealed partial class DynamicEntityCostField
         if (players == null || players.Count == 0)
             return null;
 
-        return new ArrivalCrowdContext(nearestNode, players.ToArray());
+        return new ArrivalCrowdContext(bestAnchor, players.ToArray());
     }
 
-    public static bool TryCaptureGatheringCrowd(Vector3 dest, List<Vector3> otherPlayersScratch, out GatheringNodeInfo node)
+    public static bool TryCaptureArrivalCrowd(Vector3 dest, bool includeGathering, bool includeInteractables, List<Vector3> otherPlayersScratch, out ArrivalAnchorInfo anchor)
     {
         otherPlayersScratch.Clear();
-        node = default;
+        anchor = default;
+
+        if (!includeGathering && !includeInteractables)
+            return false;
 
         var player = Service.ObjectTable.LocalPlayer;
         ulong localId = player?.GameObjectId ?? 0;
 
-        bool foundNode = false;
-        float bestNodeDistSq = 4.2f * 4.2f;
+        bool foundAnchor = false;
+        float bestSurfaceDist = float.PositiveInfinity;
+        float bestCenterDistSq = float.PositiveInfinity;
 
         foreach (var obj in Service.ObjectTable)
         {
             if (obj == null || obj.GameObjectId == localId)
                 continue;
 
-            var kind = obj.ObjectKind;
-            if (kind == ObjectKind.GatheringPoint)
+            if (TryClassifyArrivalAnchor(obj, includeGathering, includeInteractables, out var anchorKind, out float maxDist))
             {
-                if (!obj.IsTargetable)
-                    continue;
                 var pos = obj.Position;
                 if (MathF.Abs(pos.Y - dest.Y) > 3.5f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
                 float distSq = dx * dx + dz * dz;
-                if (distSq <= bestNodeDistSq)
+                if (distSq > maxDist * maxDist)
+                    continue;
+                float distXZ = MathF.Sqrt(distSq);
+                float surfaceDist = MathF.Max(0f, distXZ - obj.HitboxRadius);
+                if (surfaceDist < bestSurfaceDist - 1e-4f || (MathF.Abs(surfaceDist - bestSurfaceDist) <= 1e-4f && distSq < bestCenterDistSq))
                 {
-                    bestNodeDistSq = distSq;
-                    node = new GatheringNodeInfo(pos, obj.HitboxRadius);
-                    foundNode = true;
+                    bestSurfaceDist = surfaceDist;
+                    bestCenterDistSq = distSq;
+                    anchor = new ArrivalAnchorInfo(pos, obj.HitboxRadius, anchorKind);
+                    foundAnchor = true;
                 }
             }
-            else if (kind == ObjectKind.Pc)
+            else if (obj.ObjectKind == ObjectKind.Pc)
             {
                 var pos = obj.Position;
                 if (MathF.Abs(pos.Y - dest.Y) > 5.0f)
@@ -233,7 +289,7 @@ public sealed partial class DynamicEntityCostField
             }
         }
 
-        if (!foundNode || otherPlayersScratch.Count == 0)
+        if (!foundAnchor || otherPlayersScratch.Count == 0)
         {
             otherPlayersScratch.Clear();
             return false;

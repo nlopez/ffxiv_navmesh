@@ -24,11 +24,12 @@ public static class ArrivalDispersion
         Gpu.EsdfField? esdf = null,
         ArrivalCrowdContext? crowdContext = null)
     {
-        if (cfg.EnableOrganicMovement && cfg.AvoidPlayersAtGatheringNodes
-            && crowdContext is { GatheringNode: { } node, OtherPlayers.Length: > 0 }
-            && FlatDist(from, to) > 2.2f)
+        if (cfg.EnableOrganicMovement
+            && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 }
+            && cfg.ShouldAvoidPlayersAt(anchor.Kind)
+            && FlatDist(from, to) > (anchor.Kind == ArrivalAnchorKind.GatheringPoint ? 2.2f : 1.0f))
         {
-            if (TryFindUnoccupiedGatheringSpot(
+            if (TryFindUnoccupiedArrivalSpot(
                 meshQuery,
                 reachableFilter,
                 volume: null,
@@ -38,7 +39,7 @@ public static class ArrivalDispersion
                 to,
                 range,
                 cfg,
-                node,
+                anchor,
                 crowdContext.Value.OtherPlayers,
                 rng,
                 requireFlightLandingClearance: false,
@@ -158,11 +159,12 @@ public static class ArrivalDispersion
         ArrivalCrowdContext? crowdContext = null)
     {
         if (meshQuery != null
-            && cfg.EnableOrganicMovement && cfg.AvoidPlayersAtGatheringNodes
-            && crowdContext is { GatheringNode: { } node, OtherPlayers.Length: > 0 }
+            && cfg.EnableOrganicMovement
+            && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 }
+            && cfg.ShouldAvoidPlayersAt(anchor.Kind)
             && FlatDist(from, to) > 2.2f)
         {
-            if (TryFindUnoccupiedGatheringSpot(
+            if (TryFindUnoccupiedArrivalSpot(
                 meshQuery,
                 reachableFilter,
                 volume,
@@ -172,7 +174,7 @@ public static class ArrivalDispersion
                 to,
                 range,
                 cfg,
-                node,
+                anchor,
                 crowdContext.Value.OtherPlayers,
                 rng,
                 requireFlightLandingClearance: true,
@@ -327,7 +329,7 @@ public static class ArrivalDispersion
         return (to, false);
     }
 
-    public static bool TryFindUnoccupiedGatheringSpot(
+    public static bool TryFindUnoccupiedArrivalSpot(
         DtNavMeshQuery meshQuery,
         IDtQueryFilter? reachableFilter,
         VoxelMap? volume,
@@ -337,7 +339,7 @@ public static class ArrivalDispersion
         Vector3 currentTarget,
         float range,
         in OrganicConfigSnapshot cfg,
-        in GatheringNodeInfo node,
+        in ArrivalAnchorInfo anchor,
         ReadOnlySpan<Vector3> otherPlayers,
         Random rng,
         bool requireFlightLandingClearance,
@@ -355,59 +357,150 @@ public static class ArrivalDispersion
         if (otherPlayers.IsEmpty)
             return false;
 
-        float nodeR = Math.Clamp(node.HitboxRadius, 0.5f, 2.2f);
-        float rMin = MathF.Max(nodeR + 0.50f, 1.45f);
-        float rMax = MathF.Min(MathF.Max(2.85f, nodeR + 1.75f), MathF.Max(3.05f, nodeR + 1.35f));
-        if (rMax < rMin)
-            rMax = rMin;
+        bool isGathering = anchor.Kind == ArrivalAnchorKind.GatheringPoint;
+        bool isAetheryte = anchor.Kind == ArrivalAnchorKind.Aetheryte;
 
-        float approachAngle = MathF.Atan2(approachFrom.Z - node.Position.Z, approachFrom.X - node.Position.X);
-        float desiredClearance = Math.Clamp(1.35f + cfg.DynamicEntityPersonalSpace, 1.8f, 3.2f);
-
-        Vector3 expectedLandingPos;
-        if (FlatDist(currentTarget, node.Position) > 1.25f)
+        // 1. Reachable navmesh lookup BEFORE DefaultFilter fallback (avoids snapping booth/counter NPCs inside unreachable booths)
+        IDtQueryFilter activeFilter = reachableFilter ?? DefaultFilter;
+        var anchorHalfExt = new RcVec3f(2.0f, 3.0f, 2.0f);
+        var wideHalfExt = new RcVec3f(4.0f, 3.5f, 4.0f);
+        meshQuery.FindNearestPoly(originalDest.SystemToRecast(), anchorHalfExt, activeFilter, out long targetPolyRef, out var targetOnMeshRc, out _);
+        if (targetPolyRef == 0)
+            meshQuery.FindNearestPoly(anchor.Position.SystemToRecast(), anchorHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
+        if (targetPolyRef == 0)
         {
-            expectedLandingPos = currentTarget;
+            meshQuery.FindNearestPoly(originalDest.SystemToRecast(), wideHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
+            if (targetPolyRef == 0)
+                meshQuery.FindNearestPoly(anchor.Position.SystemToRecast(), wideHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
+        }
+        if (targetPolyRef == 0 && !ReferenceEquals(activeFilter, DefaultFilter))
+        {
+            activeFilter = DefaultFilter;
+            meshQuery.FindNearestPoly(originalDest.SystemToRecast(), anchorHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
+            if (targetPolyRef == 0)
+                meshQuery.FindNearestPoly(anchor.Position.SystemToRecast(), anchorHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
+        }
+        if (targetPolyRef == 0)
+            return false;
+
+        var targetNavAnchor = targetOnMeshRc.RecastToSystem();
+
+        // 2. Counter/booth depth detection & per-kind annulus bounds
+        float origAnchorDist = FlatDist(originalDest, anchor.Position);
+        float nodeR;
+        float rMin;
+        float rMax;
+        float desiredClearance;
+        float maxDistFromOrigDest;
+
+        if (isGathering)
+        {
+            nodeR = Math.Clamp(anchor.HitboxRadius, 0.5f, 2.2f);
+            rMin = MathF.Max(nodeR + 0.50f, 1.45f);
+            rMax = MathF.Min(MathF.Max(2.85f, nodeR + 1.75f), MathF.Max(3.05f, nodeR + 1.35f));
+            if (rMax < rMin)
+                rMax = rMin;
+            desiredClearance = Math.Clamp(1.35f + cfg.DynamicEntityPersonalSpace, 1.8f, 3.2f);
+            maxDistFromOrigDest = float.PositiveInfinity;
+        }
+        else if (isAetheryte)
+        {
+            nodeR = Math.Clamp(anchor.HitboxRadius, 0.6f, 4.5f);
+            rMin = MathF.Max(nodeR + 0.65f, 1.45f);
+            float baseRMax = MathF.Min(MathF.Max(3.0f, nodeR + 2.2f), nodeR + 2.8f);
+            rMax = origAnchorDist > baseRMax ? MathF.Min(origAnchorDist + 0.35f, nodeR + 3.5f) : baseRMax;
+            if (rMax < rMin)
+                rMax = rMin;
+            desiredClearance = Math.Clamp(1.35f + cfg.DynamicEntityPersonalSpace, 1.8f, 3.2f);
+            maxDistFromOrigDest = origAnchorDist > nodeR + 1.0f ? 3.25f : float.PositiveInfinity;
         }
         else
         {
-            float projR = MathF.Min(rMax, 2.65f);
-            expectedLandingPos = new Vector3(
-                node.Position.X + MathF.Cos(approachAngle) * projR,
-                node.Position.Y,
-                node.Position.Z + MathF.Sin(approachAngle) * projR);
+            nodeR = Math.Clamp(anchor.HitboxRadius, 0.4f, 2.0f);
+            rMin = MathF.Max(nodeR + 0.45f, 1.00f);
+            float baseRMax = MathF.Min(MathF.Max(2.70f, nodeR + 2.0f), 3.35f);
+            meshQuery.FindNearestPoly(anchor.Position.SystemToRecast(), wideHalfExt, activeFilter, out long anchorMeshRef, out var anchorMeshRc, out _);
+            float anchorNavDist = anchorMeshRef != 0 ? FlatDist(anchorMeshRc.RecastToSystem(), anchor.Position) : 0f;
+            if (anchorNavDist >= 1.3f)
+            {
+                rMin = MathF.Max(rMin, anchorNavDist);
+                rMax = MathF.Min(MathF.Max(baseRMax, MathF.Sqrt(anchorNavDist * anchorNavDist + 2.1f * 2.1f)), 4.4f);
+            }
+            else
+            {
+                rMax = baseRMax;
+            }
+            if (origAnchorDist > rMax)
+                rMax = MathF.Min(origAnchorDist + 0.45f, 4.4f);
+            if (rMax < rMin)
+                rMax = rMin;
+            desiredClearance = Math.Clamp(1.20f + cfg.DynamicEntityPersonalSpace, 1.6f, 2.8f);
+            maxDistFromOrigDest = origAnchorDist > 1.0f ? 2.75f : float.PositiveInfinity;
         }
 
-        clearanceBefore = MathF.Min(MinFlatDist(expectedLandingPos, otherPlayers), MinFlatDist(currentTarget, otherPlayers));
+        // 3. Same-level vertical filtering & clearanceBefore probe
+        float refY = targetNavAnchor.Y;
+        float maxPlayerDeltaY = isGathering ? 4.5f : 2.5f;
+        float approachAngle = MathF.Atan2(approachFrom.Z - anchor.Position.Z, approachFrom.X - anchor.Position.X);
+        float preferredAngle = !isGathering && origAnchorDist > 1.0f
+            ? MathF.Atan2(originalDest.Z - anchor.Position.Z, originalDest.X - anchor.Position.X)
+            : approachAngle;
+
+        clearanceBefore = MinFlatDistSameLevel(currentTarget, otherPlayers, refY, maxPlayerDeltaY);
+        if (FlatDist(currentTarget, anchor.Position) <= MathF.Max(1.25f, nodeR + 0.75f))
+        {
+            float probeOuter = MathF.Min(rMax, range > 0f ? MathF.Max(rMin, range - 0.35f) : rMax);
+            float probeMid = 0.5f * (rMin + probeOuter);
+            float cosAp = MathF.Cos(approachAngle);
+            float sinAp = MathF.Sin(approachAngle);
+            var expectedOuter = new Vector3(anchor.Position.X + cosAp * probeOuter, refY, anchor.Position.Z + sinAp * probeOuter);
+            var expectedMid = new Vector3(anchor.Position.X + cosAp * probeMid, refY, anchor.Position.Z + sinAp * probeMid);
+            clearanceBefore = MathF.Min(clearanceBefore, MinFlatDistSameLevel(expectedOuter, otherPlayers, refY, maxPlayerDeltaY));
+            clearanceBefore = MathF.Min(clearanceBefore, MinFlatDistSameLevel(expectedMid, otherPlayers, refY, maxPlayerDeltaY));
+        }
+
         float triggerClearance = alreadyRelocated ? desiredClearance * 0.78f : desiredClearance;
         if (clearanceBefore >= triggerClearance)
             return false;
 
         float minGain = alreadyRelocated ? 0.65f : 0.35f;
 
-        IDtQueryFilter activeFilter = reachableFilter ?? DefaultFilter;
-        var anchorHalfExt = new RcVec3f(2.0f, 3.0f, 2.0f);
-        meshQuery.FindNearestPoly(originalDest.SystemToRecast(), anchorHalfExt, activeFilter, out long targetPolyRef, out var targetOnMeshRc, out _);
-        if (targetPolyRef == 0)
-            meshQuery.FindNearestPoly(node.Position.SystemToRecast(), anchorHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
-        if (targetPolyRef == 0)
-        {
-            activeFilter = DefaultFilter;
-            meshQuery.FindNearestPoly(originalDest.SystemToRecast(), anchorHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
-            if (targetPolyRef == 0)
-                meshQuery.FindNearestPoly(node.Position.SystemToRecast(), anchorHalfExt, activeFilter, out targetPolyRef, out targetOnMeshRc, out _);
-        }
-        if (targetPolyRef == 0)
-            return false;
-
-        var targetNavAnchor = targetOnMeshRc.RecastToSystem();
         var nav = meshQuery.GetAttachedNavMesh();
         var candHalfExt = new RcVec3f(0.6f, 2.5f, 0.6f);
         float maxRangeXZ = range > 0f ? MathF.Max(0.25f, range - 0.25f) : float.PositiveInfinity;
+        float surfOff = MathF.Max(0f, nodeR - 0.25f);
 
-        float rOuter = rMin + (rMax - rMin) * 0.80f;
-        float rInner = rMin + (rMax - rMin) * 0.35f;
-        Span<float> radii = [rOuter, rInner];
+        bool anchorHasDirectLos = true;
+        if (!isGathering)
+        {
+            float dxAnc = targetNavAnchor.X - anchor.Position.X;
+            float dzAnc = targetNavAnchor.Z - anchor.Position.Z;
+            float dAnc = MathF.Sqrt(dxAnc * dxAnc + dzAnc * dzAnc);
+            var ancLosTarget = dAnc > 1e-4f
+                ? new Vector3(
+                    anchor.Position.X + (dxAnc / dAnc) * surfOff,
+                    anchor.Position.Y,
+                    anchor.Position.Z + (dzAnc / dAnc) * surfOff)
+                : anchor.Position;
+            anchorHasDirectLos = HasWorldCollisionLineOfSight(targetNavAnchor, ancLosTarget, verticalOffset: 1.45f);
+        }
+
+        Span<float> ringBuf = stackalloc float[3];
+        int ringCount;
+        if (rMax - rMin < 0.2f)
+        {
+            ringBuf[0] = 0.5f * (rMin + rMax);
+            ringCount = 1;
+        }
+        else
+        {
+            ringBuf[0] = rMin + (rMax - rMin) * 0.90f;
+            ringBuf[1] = rMin + (rMax - rMin) * 0.52f;
+            ringBuf[2] = rMin + (rMax - rMin) * 0.15f;
+            ringCount = 3;
+        }
+        var radii = ringBuf[..ringCount];
+
         const int angleSteps = 24;
         float phaseJitter = (rng.NextSingle() - 0.5f) * (10f * (MathF.PI / 180f));
 
@@ -421,7 +514,7 @@ public static class ArrivalDispersion
 
         for (int aIdx = 0; aIdx < angleSteps; ++aIdx)
         {
-            float ang = approachAngle + phaseJitter + aIdx * (MathF.PI * 2f / angleSteps);
+            float ang = preferredAngle + phaseJitter + aIdx * (MathF.PI * 2f / angleSteps);
             float cosA = MathF.Cos(ang);
             float sinA = MathF.Sin(ang);
 
@@ -429,16 +522,18 @@ public static class ArrivalDispersion
             {
                 float r = radii[rIdx];
                 var cand = new Vector3(
-                    node.Position.X + cosA * r,
+                    anchor.Position.X + cosA * r,
                     targetNavAnchor.Y,
-                    node.Position.Z + sinA * r);
+                    anchor.Position.Z + sinA * r);
 
                 // 1. Pre-filter clearance
-                if (MinFlatDist(cand, otherPlayers) <= clearanceBefore + minGain)
+                if (MinFlatDistSameLevel(cand, otherPlayers, refY, maxPlayerDeltaY) <= clearanceBefore + minGain)
                     continue;
 
-                // 2. Explicit range guard
+                // 2. Explicit range & offset-anchor guards
                 if (range > 0f && FlatDist(cand, originalDest) > maxRangeXZ)
+                    continue;
+                if (maxDistFromOrigDest < float.PositiveInfinity && FlatDist(cand, originalDest) > maxDistFromOrigDest)
                     continue;
 
                 // 3. Caller avoidCenter / avoidRadius guard
@@ -451,17 +546,19 @@ public static class ArrivalDispersion
                     continue;
 
                 var proj = closestRc.RecastToSystem();
-                float projNodeDist = FlatDist(proj, node.Position);
+                float projNodeDist = FlatDist(proj, anchor.Position);
                 if (projNodeDist < rMin - 0.15f || projNodeDist > rMax + 0.10f)
                     continue;
                 if (MathF.Abs(proj.Y - targetNavAnchor.Y) > 1.75f)
                     continue;
                 if (range > 0f && FlatDist(proj, originalDest) > maxRangeXZ)
                     continue;
+                if (maxDistFromOrigDest < float.PositiveInfinity && FlatDist(proj, originalDest) > maxDistFromOrigDest)
+                    continue;
                 if (avoidRadius > 0f && avoidCenter.HasValue && FlatDist(proj, avoidCenter.Value) < avoidRadius + 0.05f)
                     continue;
 
-                float projClearance = MinFlatDist(proj, otherPlayers);
+                float projClearance = MinFlatDistSameLevel(proj, otherPlayers, refY, maxPlayerDeltaY);
                 if (projClearance <= clearanceBefore + minGain)
                     continue;
 
@@ -480,7 +577,7 @@ public static class ArrivalDispersion
                         for (int pi = 0; pi < pathScratch.Count; ++pi)
                         {
                             var center = nav.GetPolyCenter(pathScratch[pi]).RecastToSystem();
-                            if (FlatDist(center, node.Position) > 7.5f || MathF.Abs(center.Y - targetNavAnchor.Y) > 2.0f)
+                            if (FlatDist(center, anchor.Position) > 7.5f || MathF.Abs(center.Y - targetNavAnchor.Y) > 2.0f)
                             {
                                 pathOk = false;
                                 break;
@@ -495,19 +592,40 @@ public static class ArrivalDispersion
                 if (!connected)
                     continue;
 
-                // 6. 3D BGCollision LOS to node hitbox surface
-                float dxNode = proj.X - node.Position.X;
-                float dzNode = proj.Z - node.Position.Z;
-                float dNode = MathF.Sqrt(dxNode * dxNode + dzNode * dzNode);
-                float surfOff = MathF.Max(0f, nodeR - 0.25f);
-                var losTarget = dNode > 1e-4f
-                    ? new Vector3(
-                        node.Position.X + (dxNode / dNode) * surfOff,
-                        node.Position.Y,
-                        node.Position.Z + (dzNode / dNode) * surfOff)
-                    : node.Position;
-                if (!HasWorldCollisionLineOfSight(proj, losTarget, verticalOffset: 1.0f))
-                    continue;
+                // 6. 3D BGCollision LOS (counter-aware for non-gathering anchors)
+                if (isGathering)
+                {
+                    float dxNode = proj.X - anchor.Position.X;
+                    float dzNode = proj.Z - anchor.Position.Z;
+                    float dNode = MathF.Sqrt(dxNode * dxNode + dzNode * dzNode);
+                    var losTarget = dNode > 1e-4f
+                        ? new Vector3(
+                            anchor.Position.X + (dxNode / dNode) * surfOff,
+                            anchor.Position.Y,
+                            anchor.Position.Z + (dzNode / dNode) * surfOff)
+                        : anchor.Position;
+                    if (!HasWorldCollisionLineOfSight(proj, losTarget, verticalOffset: 1.0f))
+                        continue;
+                }
+                else if (anchorHasDirectLos)
+                {
+                    float dxNode = proj.X - anchor.Position.X;
+                    float dzNode = proj.Z - anchor.Position.Z;
+                    float dNode = MathF.Sqrt(dxNode * dxNode + dzNode * dzNode);
+                    var losTarget = dNode > 1e-4f
+                        ? new Vector3(
+                            anchor.Position.X + (dxNode / dNode) * surfOff,
+                            anchor.Position.Y,
+                            anchor.Position.Z + (dzNode / dNode) * surfOff)
+                        : anchor.Position;
+                    if (!HasWorldCollisionLineOfSight(proj, losTarget, verticalOffset: 1.45f))
+                        continue;
+                }
+                else
+                {
+                    if (!HasWorldCollisionLineOfSight(proj, targetNavAnchor, verticalOffset: 1.35f))
+                        continue;
+                }
 
                 // 7. Flight landing clearance
                 if (requireFlightLandingClearance && volume != null)
@@ -529,7 +647,7 @@ public static class ArrivalDispersion
                 // 8. Score candidate
                 float score = (projClearance >= desiredClearance ? 10.0f : 0f)
                     + 3.5f * MathF.Min(projClearance, desiredClearance + 1.2f)
-                    - 1.2f * (MathF.Abs(NormalizeAngle(ang - approachAngle)) / MathF.PI)
+                    - 1.2f * (MathF.Abs(NormalizeAngle(ang - preferredAngle)) / MathF.PI)
                     + (rng.NextSingle() - 0.5f) * 0.25f;
 
                 if (esdf != null && esdf.Has2D && esdf.Sample2D(proj, out float wallD, out _) && wallD < 1.0f)
@@ -704,6 +822,22 @@ public static class ArrivalDispersion
         float bestSq = float.PositiveInfinity;
         for (int i = 0; i < others.Length; ++i)
         {
+            float dx = pos.X - others[i].X;
+            float dz = pos.Z - others[i].Z;
+            float dSq = dx * dx + dz * dz;
+            if (dSq < bestSq)
+                bestSq = dSq;
+        }
+        return bestSq < float.PositiveInfinity ? MathF.Sqrt(bestSq) : float.PositiveInfinity;
+    }
+
+    private static float MinFlatDistSameLevel(Vector3 pos, ReadOnlySpan<Vector3> others, float refY, float maxDeltaY)
+    {
+        float bestSq = float.PositiveInfinity;
+        for (int i = 0; i < others.Length; ++i)
+        {
+            if (MathF.Abs(others[i].Y - refY) > maxDeltaY)
+                continue;
             float dx = pos.X - others[i].X;
             float dz = pos.Z - others[i].Z;
             float dSq = dx * dx + dz * dz;

@@ -75,6 +75,7 @@ public class Config
     public float DynamicEntityAvoidanceWeight = 1.6f;
     public float DynamicEntityMaxDeflection = 2.5f;
     public bool AvoidPlayersAtGatheringNodes = true;
+    public bool AvoidPlayersAtInteractables = true;
 
     public Organic.OrganicPreset OrganicPreset = Organic.OrganicPreset.Natural;
     public Organic.OrganicHeatmapMode HeatmapMode = Organic.OrganicHeatmapMode.Off;
@@ -181,7 +182,8 @@ public class Config
         DynamicEntityPersonalSpace,
         DynamicEntityAvoidanceWeight,
         DynamicEntityMaxDeflection,
-        AvoidPlayersAtGatheringNodes);
+        AvoidPlayersAtGatheringNodes,
+        AvoidPlayersAtInteractables);
 
     private static readonly int realMaxCores = Environment.ProcessorCount;
 
@@ -287,6 +289,8 @@ public class Config
                 if (ImGui.Checkbox("Real-time SIMD crowd avoidance", ref EnableDynamicEntityAvoidance))
                     NotifyModified();
                 if (ImGui.Checkbox("Avoid landing on players at gathering nodes", ref AvoidPlayersAtGatheringNodes))
+                    NotifyModified();
+                if (ImGui.Checkbox("Avoid standing on players at NPCs / vendors / interactables", ref AvoidPlayersAtInteractables))
                     NotifyModified();
 
                 ImGui.SetNextItemWidth(220);

@@ -4,10 +4,21 @@ using System.Numerics;
 
 namespace Navmesh;
 
-public readonly record struct GatheringNodeInfo(Vector3 Position, float HitboxRadius);
+public enum ArrivalAnchorKind : byte
+{
+    GatheringPoint = 0,
+    InteractableNpc = 1,
+    InteractableObject = 2,
+    Aetheryte = 3,
+}
+
+public readonly record struct ArrivalAnchorInfo(
+    Vector3 Position,
+    float HitboxRadius,
+    ArrivalAnchorKind Kind);
 
 public readonly record struct ArrivalCrowdContext(
-    GatheringNodeInfo? GatheringNode,
+    ArrivalAnchorInfo? Anchor,
     Vector3[] OtherPlayers);
 
 public readonly record struct PathQueryTelemetryEvent(
@@ -83,5 +94,6 @@ public static class NavRuntime
         DynamicEntityPersonalSpace: 0.85f,
         DynamicEntityAvoidanceWeight: 1.6f,
         DynamicEntityMaxDeflection: 2.5f,
-        AvoidPlayersAtGatheringNodes: true);
+        AvoidPlayersAtGatheringNodes: true,
+        AvoidPlayersAtInteractables: true);
 }

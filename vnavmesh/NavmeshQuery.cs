@@ -163,8 +163,8 @@ public class NavmeshQuery
 
 		var targetPos = to;
 		bool targetDispersed = false;
-		bool hasGatheringCrowd = cfg.AvoidPlayersAtGatheringNodes && crowdContext is { GatheringNode: not null, OtherPlayers.Length: > 0 };
-		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasGatheringCrowd))
+		bool hasArrivalCrowd = crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
+		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
 		{
 			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleGroundTarget(MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext);
 		}
@@ -311,8 +311,8 @@ public class NavmeshQuery
 
 		var targetPos = to;
 		bool targetDispersed = false;
-		bool hasGatheringCrowd = cfg.AvoidPlayersAtGatheringNodes && crowdContext is { GatheringNode: not null, OtherPlayers.Length: > 0 };
-		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasGatheringCrowd))
+		bool hasArrivalCrowd = crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
+		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
 		{
 			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext);
 		}
