@@ -89,7 +89,7 @@ public static class FlightTrajectorySmoother
         {
             if (goalIsGround && pts.Count >= 2)
                 TryDetourFinalApproachGroundObstacle(volume, esdf, pts, startIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
-            return VerifyAndRepairSmoothedPath(volume, rawPoints, pts, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius);
+            return VerifyAndRepairSmoothedPath(volume, esdf, rawPoints, pts, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
         }
 
         // Subdivide sharp corners with pre- and post-corner bevels so banked arcs have room to curve
@@ -168,7 +168,7 @@ public static class FlightTrajectorySmoother
             cleaned.Add(cur);
         }
         cleaned.Add(work[^1]);
-        return VerifyAndRepairSmoothedPath(volume, rawPoints, cleaned, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius);
+        return VerifyAndRepairSmoothedPath(volume, esdf, rawPoints, cleaned, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
     }
 
     private static void TryInsertCruiseArc(
@@ -1410,7 +1410,9 @@ public static class FlightTrajectorySmoother
         bool startIsGround,
         bool endIsGround,
         Vector3? avoidCenter,
-        float avoidRadius)
+        float avoidRadius,
+        float floorY = 0f,
+        Func<Vector3, float, bool>? isWalkableLandingFloor = null)
     {
         if (avoidRadius > 0f && avoidCenter.HasValue && NavmeshQuery.SegmentEntersAvoid(a, b, avoidCenter.Value, avoidRadius))
             return false;
@@ -1447,16 +1449,26 @@ public static class FlightTrajectorySmoother
         var (vb, eb) = volume.FindLeafVoxel(pb);
         if (bNearGroundEnd && (vb == VoxelMap.InvalidVoxel || !eb))
         {
-            float maxTrim = MathF.Min(len - 0.25f, 3.5f);
+            bool bIsWalkableLanding = endIsGround
+                && Vector3.Distance(b, globalEnd) <= 2.2f
+                && isWalkableLandingFloor != null;
+            float maxTrim = MathF.Min(len - 0.25f, bIsWalkableLanding ? 7.5f : 3.5f);
+            bool exceededWalkable = false;
             for (float d = 0.5f; d <= maxTrim; d += 0.5f)
             {
-                pb = b - unit * d;
+                var cand = b - unit * d;
+                if (d > 3.5f && !(cand.Y <= floorY + 2.15f && cand.Y >= floorY - 0.35f && isWalkableLandingFloor!(cand, floorY)))
+                {
+                    exceededWalkable = true;
+                    break;
+                }
+                pb = cand;
                 (vb, eb) = volume.FindLeafVoxel(pb);
                 if (vb != VoxelMap.InvalidVoxel && eb)
                     break;
             }
             if (vb == VoxelMap.InvalidVoxel || !eb)
-                return len <= 3.5f;
+                return !exceededWalkable && len <= (bIsWalkableLanding ? 7.5f : 3.5f);
         }
 
         if (Vector3.Dot(pb - pa, unit) <= 0.1f)
@@ -1483,10 +1495,14 @@ public static class FlightTrajectorySmoother
         IReadOnlyList<Vector3> pts,
         Vector3 globalStart,
         Vector3 globalEnd,
+        Vector3 startAnchor,
+        Vector3 endAnchor,
         bool startIsGround,
         bool goalIsGround,
         Vector3? avoidCenter,
-        float avoidRadius)
+        float avoidRadius,
+        float floorY,
+        Func<Vector3, float, bool>? isWalkableLandingFloor)
     {
         int losFailures = 0;
         int solidFailures = 0;
@@ -1499,12 +1515,24 @@ public static class FlightTrajectorySmoother
             if (segLen < 1e-3f)
                 continue;
 
+            bool isFinalGroundSeg = i + 1 == pts.Count - 1 && goalIsGround;
             bool isGroundEndpointSeg = (i == 0 && startIsGround && !IsEmpty(volume, a))
-                || (i + 1 == pts.Count - 1 && goalIsGround && !IsEmpty(volume, b));
+                || (isFinalGroundSeg && !IsEmpty(volume, b));
 
             bool losOk = isGroundEndpointSeg
-                ? CheckSegmentLosTrimmed(volume, a, b, globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius)
+                ? CheckSegmentLosTrimmed(volume, a, b, globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, isWalkableLandingFloor)
                 : HasClearLine(volume, a, b, avoidCenter, avoidRadius);
+
+            if (!losOk
+                && isFinalGroundSeg
+                && !(avoidRadius > 0f && avoidCenter.HasValue && NavmeshQuery.SegmentEntersAvoid(a, b, avoidCenter.Value, avoidRadius))
+                && IsEmpty(volume, a)
+                && HasClearLine(volume, a, endAnchor, avoidCenter, avoidRadius)
+                && FlatDist(a, globalEnd) <= 8.5f
+                && (isWalkableLandingFloor == null ? Vector3.Distance(a, globalEnd) <= 4.0f : isWalkableLandingFloor(a, floorY)))
+            {
+                losOk = true;
+            }
 
             if (!losOk)
                 ++losFailures;
@@ -1517,6 +1545,15 @@ public static class FlightTrajectorySmoother
                     continue;
                 if (goalIsGround && Vector3.Distance(p, globalEnd) <= 2.5f)
                     continue;
+                if (goalIsGround
+                    && FlatDist(p, globalEnd) <= 8.0f
+                    && p.Y <= floorY + 2.15f
+                    && p.Y >= floorY - 0.35f
+                    && isWalkableLandingFloor != null
+                    && isWalkableLandingFloor(p, floorY))
+                {
+                    continue;
+                }
                 if (!IsEmpty(volume, p))
                 {
                     ++solidFailures;
@@ -1530,6 +1567,7 @@ public static class FlightTrajectorySmoother
 
     private static List<Vector3> VerifyAndRepairSmoothedPath(
         VoxelMap volume,
+        Gpu.EsdfField? esdf,
         List<Vector3> rawPoints,
         List<Vector3> smoothed,
         Vector3 startAnchor,
@@ -1537,7 +1575,10 @@ public static class FlightTrajectorySmoother
         bool startIsGround,
         bool goalIsGround,
         Vector3? avoidCenter,
-        float avoidRadius)
+        float avoidRadius,
+        float floorY,
+        float endD2,
+        Func<Vector3, float, bool>? isWalkableLandingFloor)
     {
         if (smoothed.Count < 2)
             return rawPoints;
@@ -1549,7 +1590,7 @@ public static class FlightTrajectorySmoother
         if (startIsGround
             && (smoothed[0] - startAnchor).LengthSquared() > 1e-4f
             && !IsEmpty(volume, smoothed[0])
-            && !CheckSegmentLosTrimmed(volume, smoothed[0], smoothed[1], globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius)
+            && !CheckSegmentLosTrimmed(volume, smoothed[0], smoothed[1], globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, isWalkableLandingFloor)
             && HasClearLine(volume, startAnchor, smoothed[1], avoidCenter, avoidRadius)
             && Vector3.DistanceSquared(startAnchor, smoothed[1]) > 1e-4f)
         {
@@ -1560,7 +1601,7 @@ public static class FlightTrajectorySmoother
             && smoothed.Count >= 2
             && (smoothed[^1] - endAnchor).LengthSquared() > 1e-4f
             && !IsEmpty(volume, smoothed[^1])
-            && !CheckSegmentLosTrimmed(volume, smoothed[^2], smoothed[^1], globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius)
+            && !CheckSegmentLosTrimmed(volume, smoothed[^2], smoothed[^1], globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, isWalkableLandingFloor)
             && HasClearLine(volume, smoothed[^2], endAnchor, avoidCenter, avoidRadius)
             && Vector3.DistanceSquared(smoothed[^2], endAnchor) > 1e-4f)
         {
@@ -1568,16 +1609,27 @@ public static class FlightTrajectorySmoother
         }
 
         var (smoothLos, smoothSolid) = CountClearanceFailures(
-            volume, smoothed, globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius);
+            volume, smoothed, globalStart, globalEnd, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, isWalkableLandingFloor);
 
         if (smoothLos == 0 && smoothSolid == 0)
             return smoothed;
 
         var (rawLos, rawSolid) = CountClearanceFailures(
-            volume, rawPoints, rawPoints[0], rawPoints[^1], startIsGround, goalIsGround, avoidCenter, avoidRadius);
+            volume, rawPoints, rawPoints[0], rawPoints[^1], startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, isWalkableLandingFloor);
 
         if (smoothLos > rawLos || smoothSolid > rawSolid)
+        {
+            var fallback = new List<Vector3>(rawPoints);
+            if (goalIsGround && fallback.Count >= 2 && fallback[^2].Y - fallback[^1].Y > 2.0f)
+            {
+                TryInsertLandingApproach(volume, esdf, fallback, startIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                var (fbLos, fbSolid) = CountClearanceFailures(
+                    volume, fallback, fallback[0], fallback[^1], startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius, floorY, isWalkableLandingFloor);
+                if (fbLos <= rawLos && fbSolid <= rawSolid)
+                    return fallback;
+            }
             return new List<Vector3>(rawPoints);
+        }
 
         return smoothed;
     }

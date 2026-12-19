@@ -272,7 +272,7 @@ public static class PathInvariants
                 continue;
 
             // LOS check (skip first/last 0.6m when endpoint is within 2.2m of a walkable ground start/end)
-            if (!CheckSegmentLos(volume, a, b, globalStart, globalEnd, startIsGround, endIsGround))
+            if (!CheckSegmentLos(query, volume, a, b, globalStart, globalEnd, startIsGround, endIsGround))
                 broken++;
 
             // Dense 0.5m sampling for ESDF & interior solid voxels
@@ -330,6 +330,7 @@ public static class PathInvariants
     }
 
     private static bool CheckSegmentLos(
+        NavmeshQuery query,
         VoxelMap volume,
         Vector3 a,
         Vector3 b,
@@ -355,31 +356,19 @@ public static class PathInvariants
         var (va, ea) = volume.FindLeafVoxel(pa);
         if (aNearGroundEnd && (va == VoxelMap.InvalidVoxel || !ea))
         {
-            float maxTrim = MathF.Min(len - 0.25f, 3.5f);
-            for (float d = 0.5f; d <= maxTrim; d += 0.5f)
-            {
-                pa = a + unit * d;
-                (va, ea) = volume.FindLeafVoxel(pa);
-                if (va != VoxelMap.InvalidVoxel && ea)
-                    break;
-            }
+            if (!TryTrimGroundEndpoint(query, volume, a, unit, len, ref pa, ref va, ref ea, allowExtendedWalkableTrim: false))
+                return false;
             if (va == VoxelMap.InvalidVoxel || !ea)
-                return len <= 3.5f;
+                return true;
         }
 
         var (vb, eb) = volume.FindLeafVoxel(pb);
         if (bNearGroundEnd && (vb == VoxelMap.InvalidVoxel || !eb))
         {
-            float maxTrim = MathF.Min(len - 0.25f, 3.5f);
-            for (float d = 0.5f; d <= maxTrim; d += 0.5f)
-            {
-                pb = b - unit * d;
-                (vb, eb) = volume.FindLeafVoxel(pb);
-                if (vb != VoxelMap.InvalidVoxel && eb)
-                    break;
-            }
+            if (!TryTrimGroundEndpoint(query, volume, b, -unit, len, ref pb, ref vb, ref eb, allowExtendedWalkableTrim: true))
+                return false;
             if (vb == VoxelMap.InvalidVoxel || !eb)
-                return len <= 3.5f;
+                return true;
         }
 
         if (Vector3.Dot(pb - pa, unit) <= 0.1f)
@@ -390,6 +379,58 @@ public static class PathInvariants
             return false;
 
         return VoxelSearch.LineOfSight(volume, va, vb, pa, pb);
+    }
+
+    private static bool TryTrimGroundEndpoint(
+        NavmeshQuery query,
+        VoxelMap volume,
+        Vector3 endpoint,
+        Vector3 inwardUnit,
+        float len,
+        ref Vector3 p,
+        ref ulong vox,
+        ref bool empty,
+        bool allowExtendedWalkableTrim)
+    {
+        float maxTrim = MathF.Min(len - 0.25f, 3.5f);
+        for (float d = 0.5f; d <= maxTrim; d += 0.5f)
+        {
+            p = endpoint + inwardUnit * d;
+            (vox, empty) = volume.FindLeafVoxel(p);
+            if (vox != VoxelMap.InvalidVoxel && empty)
+                return true;
+        }
+
+        if (len <= 3.5f)
+            return true;
+
+        if (!allowExtendedWalkableTrim)
+            return false;
+
+        bool stayedOverWalkableGround = true;
+        bool checkedExt = false;
+        float extMaxTrim = MathF.Min(len - 0.25f, 7.5f);
+        for (float d = 4.0f; d <= extMaxTrim; d += 0.5f)
+        {
+            checkedExt = true;
+            p = endpoint + inwardUnit * d;
+            if (!IsSkimmingWalkableGround(query, p))
+            {
+                stayedOverWalkableGround = false;
+                break;
+            }
+            (vox, empty) = volume.FindLeafVoxel(p);
+            if (vox != VoxelMap.InvalidVoxel && empty)
+                return true;
+        }
+
+        return stayedOverWalkableGround && len <= 7.5f && (checkedExt || IsSkimmingWalkableGround(query, p));
+    }
+
+    private static bool IsSkimmingWalkableGround(NavmeshQuery query, Vector3 p)
+    {
+        var lf = query.FindPointOnFloor(new Vector3(p.X, p.Y + 0.5f, p.Z), halfExtentXZ: 1.0f, allowUnreachable: true);
+        return lf.HasValue && p.Y - lf.Value.Y <= 2.15f && p.Y - lf.Value.Y >= -0.35f;
     }
 
     private static bool TrySampleBackByHorizontalDist(List<Vector3> pts, float targetHorizDist, out Vector3 sample)

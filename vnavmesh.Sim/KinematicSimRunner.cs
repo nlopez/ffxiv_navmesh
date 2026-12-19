@@ -336,9 +336,7 @@ public static class KinematicSimRunner
                 if (committingTouchdown)
                 {
                     float hToGoal = FlatDist(pos, desiredTarget);
-                    maxHorizSpeed = Math.Clamp(hToGoal * 3.5f, 4.0f, CruiseFlightSpeed);
-                    if (touchHorizPull < 1.0f)
-                        maxHorizSpeed *= touchHorizPull;
+                    maxHorizSpeed = Math.Clamp(hToGoal * 3.5f, 4.0f, CruiseFlightSpeed * touchHorizPull);
                 }
             }
             else
