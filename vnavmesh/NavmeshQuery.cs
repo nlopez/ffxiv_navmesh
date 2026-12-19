@@ -10,7 +10,7 @@ using System.Threading;
 
 namespace Navmesh;
 
-public readonly record struct PathQueryResult(List<Waypoint> Waypoints, bool TargetDispersed);
+public readonly record struct PathQueryResult(List<Waypoint> Waypoints, bool TargetDispersed, bool TargetCrowdRelocated = false, int CrowdRetryLevel = 0);
 
 public class NavmeshQuery
 {
@@ -155,7 +155,7 @@ public class NavmeshQuery
 	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
 		=> PathfindMeshWithMeta(from, to, useRaycast, useStringPulling, range, cancel, filter, cameraForwardYaw, avoidCenter, avoidRadius).Waypoints;
 
-	public PathQueryResult PathfindMeshWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0, ArrivalCrowdContext? crowdContext = null)
+	public PathQueryResult PathfindMeshWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0)
 	{
 		filter ??= _pathFilter;
 		var cfg = NavRuntime.GetOrganicConfig();
@@ -163,10 +163,11 @@ public class NavmeshQuery
 
 		var targetPos = to;
 		bool targetDispersed = false;
-		bool hasArrivalCrowd = crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
+		bool targetCrowdRelocated = false;
+		bool hasArrivalCrowd = crowdRetryLevel < 2 && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
 		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
 		{
-			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleGroundTarget(MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext);
+			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleGroundTarget(MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel);
 		}
 
 		var startRef = FindNearestMeshPoly(from);
@@ -175,13 +176,14 @@ public class NavmeshQuery
 		{
 			targetPos = to;
 			targetDispersed = false;
+			targetCrowdRelocated = false;
 			endRef = FindNearestMeshPoly(targetPos);
 		}
 		NavRuntime.LogDebug($"[pathfind] poly {startRef:X} -> {endRef:X}");
 		if (startRef == 0 || endRef == 0)
 		{
 			NavRuntime.LogError($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find polygon on a mesh");
-			return new([], false);
+			return new([], false, false, crowdRetryLevel);
 		}
 
 		var timer = Timer.Create();
@@ -206,7 +208,7 @@ public class NavmeshQuery
 		if (_lastPath.Count == 0)
 		{
 			NavRuntime.LogError($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find path on mesh");
-			return new([], false);
+			return new([], false, false, crowdRetryLevel);
 		}
 		NavRuntime.LogDebug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
 
@@ -255,7 +257,7 @@ public class NavmeshQuery
 			RawPoints: null,
 			FinalPoints: res.Select(w => w.Position).ToList()));
 
-		return new(res, targetDispersed);
+		return new(res, targetDispersed, targetCrowdRelocated, crowdRetryLevel);
 	}
 
 	private Navmesh.AreaId GetAreaId(long refs)
@@ -291,7 +293,7 @@ public class NavmeshQuery
 		UnweightedMaxSteps: 0,
 		AllowUnweightedRetry: false);
 
-	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0, ArrivalCrowdContext? crowdContext = null)
+	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0)
 	{
 		LastVolumeStage = "";
 		LastStartVoxel = VoxelMap.InvalidVoxel;
@@ -303,7 +305,7 @@ public class NavmeshQuery
 		{
 			LastVolumeStage = "failed_no_volume";
 			NavRuntime.LogError($"Navmesh was built without volume, MoveTo failed");
-			return new([], false);
+			return new([], false, false, crowdRetryLevel);
 		}
 
 		var cfg = NavRuntime.GetOrganicConfig();
@@ -311,10 +313,11 @@ public class NavmeshQuery
 
 		var targetPos = to;
 		bool targetDispersed = false;
-		bool hasArrivalCrowd = crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
+		bool targetCrowdRelocated = false;
+		bool hasArrivalCrowd = crowdRetryLevel < 2 && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
 		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
 		{
-			(targetPos, targetDispersed) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext);
+			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel);
 		}
 
 		var startVoxel = FindNearestVolumeVoxel(from);
@@ -323,6 +326,7 @@ public class NavmeshQuery
 		{
 			targetPos = to;
 			targetDispersed = false;
+			targetCrowdRelocated = false;
 			endVoxel = FindNearestVolumeVoxel(targetPos);
 		}
 		Vector3 activeStartPos = from;
@@ -352,7 +356,7 @@ public class NavmeshQuery
 			{
 				triedCoveredFromCurrentStart = true;
 				if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var invalidEndCoveredResult))
-					return invalidEndCoveredResult;
+					return invalidEndCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 			}
 
 			var endFloor = FindNearestPointOnMesh(targetPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: true);
@@ -372,14 +376,14 @@ public class NavmeshQuery
 		{
 			LastVolumeStage = "failed_no_voxel";
 			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find empty voxel");
-			return new([], false);
+			return new([], false, false, crowdRetryLevel);
 		}
 
 		if (!triedCoveredFromCurrentStart && !IsGroundGoalVoxelDirectlyAccessible(targetPos, endVoxel))
 		{
 			triedCoveredFromCurrentStart = true;
 			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult))
-				return coveredResult;
+				return coveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
 		ulong origStartVoxel = startVoxel;
@@ -504,7 +508,7 @@ public class NavmeshQuery
 					rawCombined,
 					finalCombined));
 
-				return new(hybridWaypoints, resultDispersed);
+				return new(hybridWaypoints, resultDispersed, targetCrowdRelocated, crowdRetryLevel);
 			}
 		}
 
@@ -603,7 +607,7 @@ public class NavmeshQuery
 								rawCombined,
 								finalCombined));
 
-							return new(hybridWaypoints, resultDispersed);
+							return new(hybridWaypoints, resultDispersed, targetCrowdRelocated, crowdRetryLevel);
 						}
 
 						NavRuntime.LogDebug($"[pathfind] goal_open_recovery rejected: recEndPos={recEndPos} too far/unconnected to target {targetPos} (dist3D={Vector3.Distance(recEndPos, targetPos):f2}m, dY={recEndPos.Y - targetPos.Y:f2}m)");
@@ -675,7 +679,7 @@ public class NavmeshQuery
 						rawCombined,
 						finalCombined));
 
-					return new(hybridWaypoints, resultDispersed);
+					return new(hybridWaypoints, resultDispersed, targetCrowdRelocated, crowdRetryLevel);
 				}
 
 				reachedGoal = false;
@@ -686,7 +690,7 @@ public class NavmeshQuery
 		{
 			triedCoveredFromCurrentStart = true;
 			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var fallbackCoveredResult))
-				return fallbackCoveredResult;
+				return fallbackCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
 		if (voxelPath.Count == 0)
@@ -696,7 +700,7 @@ public class NavmeshQuery
 			LastVolumeRawPoints = [];
 			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
 			NavRuntime.OnPathQuery?.Invoke(new("query.volume", from, to, targetPos, targetDispersed, Flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, ReachedGoal: false, usedFallback, RawPoints: null, FinalPoints: []));
-			return new([], false);
+			return new([], false, false, crowdRetryLevel);
 		}
 
 		if (!reachedGoal)
@@ -707,7 +711,7 @@ public class NavmeshQuery
 			LastVolumeRawPoints = incompleteRaw;
 			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): volume pathfind did not reach goal (nodes={VolumeQuery.NodeSpan.Length}, waypoints={voxelPath.Count})");
 			NavRuntime.OnPathQuery?.Invoke(new("query.volume", from, to, targetPos, targetDispersed, Flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, ReachedGoal: false, usedFallback, RawPoints: incompleteRaw, FinalPoints: []));
-			return new([], false);
+			return new([], false, false, crowdRetryLevel);
 		}
 
 		var rawPts = voxelPath.Select(r => r.p).ToList();
@@ -777,11 +781,11 @@ public class NavmeshQuery
 					rawPts,
 					hybridWaypoints.Select(w => w.Position).ToList()));
 
-				return new(hybridWaypoints, resultDispersed);
+				return new(hybridWaypoints, resultDispersed, targetCrowdRelocated, crowdRetryLevel);
 			}
 
 			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult))
-				return obsCoveredResult;
+				return obsCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
 		NavRuntime.OnPathQuery?.Invoke(new(
@@ -800,7 +804,7 @@ public class NavmeshQuery
 			rawPts,
 			pts));
 
-		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
+		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed, targetCrowdRelocated, crowdRetryLevel);
 	}
 
 	private List<(ulong voxel, Vector3 p)> FindVolumePathWithFallback(

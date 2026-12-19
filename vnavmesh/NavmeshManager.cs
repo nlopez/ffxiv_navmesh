@@ -40,8 +40,65 @@ public sealed class NavmeshManager : IDisposable
 	public bool PathfindInProgress => _numActivePathfinds > 0;
 	public int NumQueuedPathfindRequests => _numActivePathfinds > 0 ? _numActivePathfinds - 1 : 0;
 
-	private readonly List<(List<Waypoint> Path, Vector3 OriginalDest, float OriginalRange, DateTime TimestampUtc)> _recentBasicPaths = new(4);
+	private readonly List<(List<Waypoint> Path, Vector3 OriginalDest, float OriginalRange, bool TargetCrowdRelocated, int CrowdRetryLevel, DateTime TimestampUtc)> _recentBasicPaths = new(4);
 	private readonly object _recentBasicPathsLock = new();
+
+	private readonly object _crowdRetryLock = new();
+	private Vector3 _lastCrowdRelocatedDest;
+	private Vector3 _lastCrowdRelocatedTarget;
+	private DateTime _lastCrowdRelocatedUtc;
+	private int _crowdRelocationRejections;
+
+	private static float FlatDistXZ(Vector3 a, Vector3 b)
+	{
+		float dx = a.X - b.X;
+		float dz = a.Z - b.Z;
+		return MathF.Sqrt(dx * dx + dz * dz);
+	}
+
+	public int ConsumeCrowdRetryLevel(Vector3 from, Vector3 to)
+	{
+		lock (_crowdRetryLock)
+		{
+			if (_lastCrowdRelocatedUtc != default)
+			{
+				double ageSec = (DateTime.UtcNow - _lastCrowdRelocatedUtc).TotalSeconds;
+				if (ageSec <= 12.0 && FlatDistXZ(to, _lastCrowdRelocatedDest) <= 0.5f && FlatDistXZ(from, _lastCrowdRelocatedTarget) <= 2.0f)
+				{
+					_crowdRelocationRejections++;
+					_lastCrowdRelocatedUtc = DateTime.UtcNow;
+					return _crowdRelocationRejections;
+				}
+				if (ageSec > 12.0)
+					_crowdRelocationRejections = 0;
+			}
+			return 0;
+		}
+	}
+
+	public void RecordCrowdRelocation(Vector3 originalDest, Vector3 relocatedTarget)
+	{
+		lock (_crowdRetryLock)
+		{
+			if (_lastCrowdRelocatedUtc == default || FlatDistXZ(originalDest, _lastCrowdRelocatedDest) > 0.5f)
+				_crowdRelocationRejections = 0;
+			_lastCrowdRelocatedDest = originalDest;
+			_lastCrowdRelocatedTarget = relocatedTarget;
+			_lastCrowdRelocatedUtc = DateTime.UtcNow;
+		}
+	}
+
+	public void MarkCrowdRelocationArrived(Vector3 originalDest, Vector3 finalTarget)
+	{
+		lock (_crowdRetryLock)
+		{
+			if (_lastCrowdRelocatedUtc != default && FlatDistXZ(originalDest, _lastCrowdRelocatedDest) <= 0.5f)
+			{
+				_lastCrowdRelocatedTarget = finalTarget;
+				_lastCrowdRelocatedUtc = DateTime.UtcNow;
+			}
+		}
+	}
 
 	private readonly DirectoryInfo _legacyCacheDir;
 
@@ -155,7 +212,9 @@ public sealed class NavmeshManager : IDisposable
 
 			LogInfo($"Kicking off pathfind from {from} to {to}");
 			combined.Token.ThrowIfCancellationRequested();
-			bool captureCrowd = Service.Config.EnableOrganicMovement
+			int crowdRetryLevel = ConsumeCrowdRetryLevel(from, to);
+			bool captureCrowd = crowdRetryLevel < 2
+				&& Service.Config.EnableOrganicMovement
 				&& (Service.Config.AvoidPlayersAtGatheringNodes || Service.Config.AvoidPlayersAtInteractables);
 			var crowdContext = captureCrowd
 				? Gpu.DynamicEntityCostField.CaptureArrivalCrowdContext(to, Service.Config.AvoidPlayersAtGatheringNodes, Service.Config.AvoidPlayersAtInteractables)
@@ -167,12 +226,16 @@ public sealed class NavmeshManager : IDisposable
 					throw new Exception($"Can't pathfind, navmesh did not build successfully");
 				Log($"Executing pathfind from {from} to {to}");
 				if (flying)
-					return Query.PathfindVolumeWithMeta(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range, crowdContext);
+					return Query.PathfindVolumeWithMeta(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range, crowdContext, crowdRetryLevel);
 				IDtQueryFilter? filter = avoidRadius > 0 && avoidCenter is { } center && NavmeshQuery.SegmentEntersAvoid(from, to, center, avoidRadius)
 					? new NavmeshQuery.AvoidRadiusFilter(center, avoidRadius) : null;
-				return Query.PathfindMeshWithMeta(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius, crowdContext);
+				return Query.PathfindMeshWithMeta(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius, crowdContext, crowdRetryLevel);
 			}, combined.Token);
-			Log($"Pathfinding done: {res.Waypoints.Count} waypoints (dispersed={res.TargetDispersed})");
+			if (res.TargetCrowdRelocated && res.Waypoints.Count > 0)
+				RecordCrowdRelocation(to, res.Waypoints[^1].Position);
+			if (crowdRetryLevel == 1 && !res.TargetCrowdRelocated && FlatDistXZ(from, to) <= 2.5f)
+				res = res with { CrowdRetryLevel = 2 };
+			Log($"Pathfinding done: {res.Waypoints.Count} waypoints (dispersed={res.TargetDispersed}, crowdRelocated={res.TargetCrowdRelocated}, retry={res.CrowdRetryLevel})");
 			return res;
 		}, combined.Token);
 	}
@@ -190,24 +253,27 @@ public sealed class NavmeshManager : IDisposable
 
 	public async Task<List<Vector3>> QueryPathBasic(Vector3 from, Vector3 to, bool flying, float range = 0, CancellationToken externalCancel = default, Vector3? avoidCenter = null, float avoidRadius = 0)
 	{
-		var result = await QueryPath(from, to, flying, range, externalCancel, avoidCenter, avoidRadius);
+		var meta = await QueryPathWithMeta(from, to, flying, range, externalCancel, avoidCenter, avoidRadius);
+		var result = meta.Waypoints;
 		lock (_recentBasicPathsLock)
 		{
 			if (_recentBasicPaths.Count >= 4)
 				_recentBasicPaths.RemoveAt(0);
-			_recentBasicPaths.Add((result, to, range, DateTime.UtcNow));
+			_recentBasicPaths.Add((result, to, range, meta.TargetCrowdRelocated, meta.CrowdRetryLevel, DateTime.UtcNow));
 		}
 		return [.. result.Select(w => w.Position)];
 	}
 
 	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored)
-		=> TryRestoreRecentQueryPath(rawWaypoints, out restored, out _, out _);
+		=> TryRestoreRecentQueryPath(rawWaypoints, out restored, out _, out _, out _, out _);
 
-	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored, out Vector3 originalDest, out float originalRange)
+	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored, out Vector3 originalDest, out float originalRange, out bool wasCrowdRelocated, out int crowdRetryLevel)
 	{
 		restored = rawWaypoints;
 		originalDest = default;
 		originalRange = 0f;
+		wasCrowdRelocated = false;
+		crowdRetryLevel = 0;
 		if (rawWaypoints.Count == 0)
 			return false;
 
@@ -219,7 +285,7 @@ public sealed class NavmeshManager : IDisposable
 		{
 			for (int i = _recentBasicPaths.Count - 1; i >= 0; --i)
 			{
-				var (cached, cachedOrigDest, cachedOrigRange, ts) = _recentBasicPaths[i];
+				var (cached, cachedOrigDest, cachedOrigRange, cachedCrowdRelocated, cachedRetryLevel, ts) = _recentBasicPaths[i];
 				if ((now - ts).TotalSeconds > 15.0)
 				{
 					_recentBasicPaths.RemoveAt(i);
@@ -256,6 +322,8 @@ public sealed class NavmeshManager : IDisposable
 				}
 				originalDest = cachedOrigDest;
 				originalRange = cachedOrigRange;
+				wasCrowdRelocated = cachedCrowdRelocated;
+				crowdRetryLevel = cachedRetryLevel;
 				return true;
 			}
 		}
@@ -406,6 +474,11 @@ public sealed class NavmeshManager : IDisposable
 		var cts = _currentCTS;
 		_currentCTS = null;
 		CurrentCachePath = "";
+		lock (_crowdRetryLock)
+		{
+			_lastCrowdRelocatedUtc = default;
+			_crowdRelocationRejections = 0;
+		}
 		cts.Cancel();
 		Log("Queueing state clear");
 		ExecuteWhenIdle(() =>

@@ -56,7 +56,7 @@ public class AsyncMoveRequest : IDisposable
 				_activeOriginalDest = _pendingOriginalDest;
 				_activeDestRange = _pendingDestRange;
 				float destTolerance = result.TargetDispersed ? 0f : _pendingDestRange;
-				_follow.Move(result.Waypoints, !_pendingFly, destTolerance, alreadyOrganic: true, originalDestination: _pendingOriginalDest, originalDestRange: _pendingDestRange);
+				_follow.Move(result.Waypoints, !_pendingFly, destTolerance, alreadyOrganic: true, originalDestination: _pendingOriginalDest, originalDestRange: _pendingDestRange, crowdRetryLevel: result.CrowdRetryLevel, wasCrowdRelocated: result.TargetCrowdRelocated);
 			}
 			catch (Exception ex)
 			{

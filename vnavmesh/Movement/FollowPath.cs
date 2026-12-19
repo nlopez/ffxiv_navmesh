@@ -63,6 +63,8 @@ public class FollowPath : IDisposable
 
 	private Vector3? _originalFinalDestination;
 	private float _originalDestRange;
+	private int _crowdRetryLevel;
+	private bool _wasCrowdRelocatedOnPath;
 	private int _arrivalRelocationCount;
 	private float _arrivalRelocationCooldown;
 	private float _arrivalCheckAccum;
@@ -301,9 +303,13 @@ public class FollowPath : IDisposable
 			_millisecondsWithNoSignificantMovement = 0;
 			_stuckAnchorPos = null;
 			_millisecondsNearStuckAnchor = 0;
+			if (_wasCrowdRelocatedOnPath && _originalFinalDestination.HasValue)
+				_manager.MarkCrowdRelocationArrived(_originalFinalDestination.Value, player.Position);
 			_recentJumpSec = 0f;
 			_originalFinalDestination = null;
 			_originalDestRange = 0f;
+			_crowdRetryLevel = 0;
+			_wasCrowdRelocatedOnPath = false;
 			_arrivalRelocationCount = 0;
 			_arrivalRelocationCooldown = 0f;
 			_arrivalCheckAccum = 0f;
@@ -524,6 +530,7 @@ public class FollowPath : IDisposable
 	private bool TryRelocateArrivalTarget(Vector3 playerPos, bool inFlight, bool isDiving, bool needsLanding, int landingTransitionIdx, in Organic.OrganicConfigSnapshot cfg)
 	{
 		if (!cfg.EnableOrganicMovement || (!cfg.AvoidPlayersAtGatheringNodes && !cfg.AvoidPlayersAtInteractables)
+			|| _crowdRetryLevel >= 2
 			|| isDiving || !needsLanding || landingTransitionIdx >= 0
 			|| _steeringNavQuery == null || Waypoints.Count == 0
 			|| _arrivalRelocationCount >= 2 || _arrivalRelocationCooldown > 0f || _landingStallSec > 0f)
@@ -558,7 +565,8 @@ public class FollowPath : IDisposable
 			alreadyRelocated: _arrivalRelocationCount > 0,
 			out var newTarget,
 			out float clearBefore,
-			out float clearAfter))
+			out float clearAfter,
+			crowdRetryLevel: _crowdRetryLevel))
 			return false;
 
 		var finalArea = Waypoints[^1].Type;
@@ -685,6 +693,8 @@ public class FollowPath : IDisposable
 
 		_arrivalRelocationCount++;
 		_arrivalRelocationCooldown = 1.5f;
+		_wasCrowdRelocatedOnPath = true;
+		_manager.RecordCrowdRelocation(origDest, newTarget);
 		_cachedLandingTargetPos = null;
 		_cachedLandingTargetIsGround = false;
 		_cachedLandingFloorPos = null;
@@ -705,6 +715,7 @@ public class FollowPath : IDisposable
 			["clearanceAfter"] = PathTelemetryRecorder.R3(clearAfter),
 			["isFlight"] = isFlightApproach,
 			["relocationCount"] = _arrivalRelocationCount,
+			["crowdRetryLevel"] = _crowdRetryLevel,
 		});
 		return true;
 	}
@@ -1167,6 +1178,8 @@ public class FollowPath : IDisposable
 		_recentJumpSec = 0f;
 		_originalFinalDestination = null;
 		_originalDestRange = 0f;
+		_crowdRetryLevel = 0;
+		_wasCrowdRelocatedOnPath = false;
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0f;
@@ -1187,20 +1200,24 @@ public class FollowPath : IDisposable
 		}
 	}
 
-	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, bool alreadyOrganic = false, Vector3? originalDestination = null, float? originalDestRange = null)
+	public void Move(List<Waypoint> waypoints, bool ignoreDeltaY, float destTolerance = 0, bool alreadyOrganic = false, Vector3? originalDestination = null, float? originalDestRange = null, int crowdRetryLevel = 0, bool wasCrowdRelocated = false)
 	{
 		bool restoredFromCache = false;
 		bool relaxedRaw = false;
 		Vector3? restoredOrigDest = null;
 		float? restoredOrigRange = null;
+		bool restoredWasCrowdRelocated = false;
+		int restoredCrowdRetryLevel = 0;
 
-		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored, out var cachedOrigDest, out var cachedOrigRange))
+		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored, out var cachedOrigDest, out var cachedOrigRange, out var cachedWasCrowdRelocated, out var cachedCrowdRetryLevel))
 		{
 			waypoints = restored;
 			alreadyOrganic = true;
 			restoredFromCache = true;
 			restoredOrigDest = cachedOrigDest;
 			restoredOrigRange = cachedOrigRange;
+			restoredWasCrowdRelocated = cachedWasCrowdRelocated;
+			restoredCrowdRetryLevel = cachedCrowdRetryLevel;
 		}
 
 		if (!alreadyOrganic && ignoreDeltaY && waypoints.Count > 0 && _manager.Query != null
@@ -1227,6 +1244,8 @@ public class FollowPath : IDisposable
 		_recentJumpSec = 0f;
 		_originalFinalDestination = originalDestination ?? restoredOrigDest ?? (waypoints.Count > 0 ? waypoints[^1].Position : null);
 		_originalDestRange = originalDestRange ?? restoredOrigRange ?? destTolerance;
+		_crowdRetryLevel = crowdRetryLevel != 0 ? crowdRetryLevel : restoredCrowdRetryLevel;
+		_wasCrowdRelocatedOnPath = wasCrowdRelocated || restoredWasCrowdRelocated;
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0.25f;
@@ -1258,6 +1277,8 @@ public class FollowPath : IDisposable
 		_recentJumpSec = 0f;
 		_originalFinalDestination = null;
 		_originalDestRange = 0f;
+		_crowdRetryLevel = 0;
+		_wasCrowdRelocatedOnPath = false;
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0f;
