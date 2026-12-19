@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>false</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DotRecast\src\DotRecast.Core\DotRecast.Core.csproj" />
+    <ProjectReference Include="..\DotRecast\src\DotRecast.Detour\DotRecast.Detour.csproj" />
+    <ProjectReference Include="..\DotRecast\src\DotRecast.Detour.Extras\DotRecast.Detour.Extras.csproj" />
+    <ProjectReference Include="..\DotRecast\src\DotRecast.Recast\DotRecast.Recast.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\vnavmesh\Angle.cs" Link="Core\Angle.cs" />
+    <Compile Include="..\vnavmesh\BitMask.cs" Link="Core\BitMask.cs" />
+    <Compile Include="..\vnavmesh\BuildArrayPools.cs" Link="Core\BuildArrayPools.cs" />
+    <Compile Include="..\vnavmesh\CurveApprox.cs" Link="Core\CurveApprox.cs" />
+    <Compile Include="..\vnavmesh\Extensions.cs" Link="Core\Extensions.cs" />
+    <Compile Include="..\vnavmesh\Navmesh.cs" Link="Core\Navmesh.cs" />
+    <Compile Include="..\vnavmesh\NavmeshQuery.cs" Link="Core\NavmeshQuery.cs" />
+    <Compile Include="..\vnavmesh\NavmeshSettings.cs" Link="Core\NavmeshSettings.cs" />
+    <Compile Include="..\vnavmesh\NavRuntime.cs" Link="Core\NavRuntime.cs" />
+    <Compile Include="..\vnavmesh\Timer.cs" Link="Core\Timer.cs" />
+    <Compile Include="..\vnavmesh\Movement\Waypoint.cs" Link="Core\Movement\Waypoint.cs" />
+    <Compile Include="..\vnavmesh\Gpu\EsdfField.cs" Link="Core\Gpu\EsdfField.cs" />
+    <Compile Include="..\vnavmesh\Gpu\DynamicEntityCostField.cs" Link="Core\Gpu\DynamicEntityCostField.cs" />
+    <Compile Include="..\vnavmesh\NavVolume\Voxelizer.cs" Link="Core\NavVolume\Voxelizer.cs" />
+    <Compile Include="..\vnavmesh\NavVolume\VoxelMap.cs" Link="Core\NavVolume\VoxelMap.cs" />
+    <Compile Include="..\vnavmesh\NavVolume\VoxelSearch.cs" Link="Core\NavVolume\VoxelSearch.cs" />
+    <Compile Include="..\vnavmesh\NavVolume\VoxelPathfind.cs" Link="Core\NavVolume\VoxelPathfind.cs" />
+    <Compile Include="..\vnavmesh\NavVolume\VoxelStraighten.cs" Link="Core\NavVolume\VoxelStraighten.cs" />
+    <Compile Include="..\vnavmesh\Organic\ArrivalDispersion.cs" Link="Core\Organic\ArrivalDispersion.cs" />
+    <Compile Include="..\vnavmesh\Organic\ElasticPortalRelaxer.cs" Link="Core\Organic\ElasticPortalRelaxer.cs" />
+    <Compile Include="..\vnavmesh\Organic\FlightProfile.cs" Link="Core\Organic\FlightProfile.cs" />
+    <Compile Include="..\vnavmesh\Organic\FlightTrajectorySmoother.cs" Link="Core\Organic\FlightTrajectorySmoother.cs" />
+    <Compile Include="..\vnavmesh\Organic\HomotopySampler.cs" Link="Core\Organic\HomotopySampler.cs" />
+    <Compile Include="..\vnavmesh\Organic\OpenSimplex2.cs" Link="Core\Organic\OpenSimplex2.cs" />
+    <Compile Include="..\vnavmesh\Organic\OrganicConfig.cs" Link="Core\Organic\OrganicConfig.cs" />
+    <Compile Include="..\vnavmesh\Organic\OrganicQueryFilter.cs" Link="Core\Organic\OrganicQueryFilter.cs" />
+    <Compile Include="..\vnavmesh\Organic\OrganicSteering.cs" Link="Core\Organic\OrganicSteering.cs" />
+    <Compile Include="..\vnavmesh\Organic\PheromoneGrid.cs" Link="Core\Organic\PheromoneGrid.cs" />
+  </ItemGroup>
+</Project>

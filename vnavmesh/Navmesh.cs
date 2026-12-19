@@ -78,6 +78,10 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 
 	// throws an exception on failure
 	public static Navmesh Deserialize(BinaryReader reader, int expectedCustomizationVersion)
+		=> Deserialize(reader, (int?)expectedCustomizationVersion);
+
+	// throws an exception on failure
+	public static Navmesh Deserialize(BinaryReader reader, int? expectedCustomizationVersion)
 	{
 		if (!BitConverter.IsLittleEndian)
 			throw new NotSupportedException("Big-endian platforms are not supported");
@@ -87,7 +91,7 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		if (magic != Magic || (version != Version && version != LegacyVersion29 && version != LegacyVersion))
 			throw new Exception("Incorrect header");
 		var customizationVersion = reader.ReadInt32();
-		if (customizationVersion != expectedCustomizationVersion)
+		if (expectedCustomizationVersion.HasValue && customizationVersion != expectedCustomizationVersion.Value)
 			throw new Exception("Outdated customization version");
 
 		if (version == LegacyVersion)

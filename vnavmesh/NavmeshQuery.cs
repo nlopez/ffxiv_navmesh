@@ -138,6 +138,11 @@ public class NavmeshQuery
 
 	public List<long> LastPath => _lastPath;
 	private List<long> _lastPath = [];
+	public string LastVolumeStage { get; private set; } = "";
+	public ulong LastStartVoxel { get; private set; } = VoxelMap.InvalidVoxel;
+	public ulong LastEndVoxel { get; private set; } = VoxelMap.InvalidVoxel;
+	public bool LastVolumeReachedGoal { get; private set; }
+	public List<Vector3> LastVolumeRawPoints { get; private set; } = [];
 
 	public NavmeshQuery(Navmesh navmesh)
 	{
@@ -153,7 +158,7 @@ public class NavmeshQuery
 	public PathQueryResult PathfindMeshWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
 	{
 		filter ??= _pathFilter;
-		var cfg = Service.Config.CreateOrganicSnapshot();
+		var cfg = NavRuntime.GetOrganicConfig();
 		var rng = Random.Shared;
 
 		var targetPos = to;
@@ -171,10 +176,10 @@ public class NavmeshQuery
 			targetDispersed = false;
 			endRef = FindNearestMeshPoly(targetPos);
 		}
-		Service.Log.Debug($"[pathfind] poly {startRef:X} -> {endRef:X}");
+		NavRuntime.LogDebug($"[pathfind] poly {startRef:X} -> {endRef:X}");
 		if (startRef == 0 || endRef == 0)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find polygon on a mesh");
+			NavRuntime.LogError($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find polygon on a mesh");
 			return new([], false);
 		}
 
@@ -199,10 +204,10 @@ public class NavmeshQuery
 
 		if (_lastPath.Count == 0)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find path on mesh");
+			NavRuntime.LogError($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find path on mesh");
 			return new([], false);
 		}
-		Service.Log.Debug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
+		NavRuntime.LogDebug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
 
 		cancel.ThrowIfCancellationRequested();
 
@@ -222,7 +227,7 @@ public class NavmeshQuery
 				var straightPath = new List<DtStraightPath>();
 				var success = MeshQuery.FindStraightPath(from.SystemToRecast(), endPos, _lastPath, ref straightPath, 1024, 0);
 				if (success.Failed())
-					Service.Log.Error($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find straight path ({success.Value:X})");
+					NavRuntime.LogError($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find straight path ({success.Value:X})");
 				res = straightPath.Select(p => new Waypoint(p.pos.RecastToSystem(), GetAreaId(p.refs))).ToList();
 				res.Add(new(targetPos));
 			}
@@ -233,21 +238,21 @@ public class NavmeshQuery
 			res.Add(new(targetPos));
 		}
 
-		Service.Telemetry.RecordPathQuery(
+		NavRuntime.OnPathQuery?.Invoke(new(
 			"query.mesh",
 			from,
 			to,
 			targetPos,
 			targetDispersed,
-			flying: false,
+			Flying: false,
 			range,
 			avoidCenter,
 			avoidRadius,
 			timer.Elapsed().TotalMilliseconds,
-			reachedGoal: _lastPath.Count > 0,
-			usedFallback: false,
-			rawPoints: null,
-			finalPoints: res.Select(w => w.Position).ToList());
+			ReachedGoal: _lastPath.Count > 0,
+			UsedFallback: false,
+			RawPoints: null,
+			FinalPoints: res.Select(w => w.Position).ToList()));
 
 		return new(res, targetDispersed);
 	}
@@ -263,13 +268,20 @@ public class NavmeshQuery
 
 	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
 	{
+		LastVolumeStage = "";
+		LastStartVoxel = VoxelMap.InvalidVoxel;
+		LastEndVoxel = VoxelMap.InvalidVoxel;
+		LastVolumeReachedGoal = false;
+		LastVolumeRawPoints = [];
+
 		if (VolumeQuery == null)
 		{
-			Service.Log.Error($"Navmesh was built without volume, MoveTo failed");
+			LastVolumeStage = "failed_no_volume";
+			NavRuntime.LogError($"Navmesh was built without volume, MoveTo failed");
 			return new([], false);
 		}
 
-		var cfg = Service.Config.CreateOrganicSnapshot();
+		var cfg = NavRuntime.GetOrganicConfig();
 		var rng = Random.Shared;
 
 		var targetPos = to;
@@ -287,10 +299,13 @@ public class NavmeshQuery
 			targetDispersed = false;
 			endVoxel = FindNearestVolumeVoxel(targetPos);
 		}
-		Service.Log.Debug($"[pathfind] voxel {startVoxel:X} -> {endVoxel:X}");
+		LastStartVoxel = startVoxel;
+		LastEndVoxel = endVoxel;
+		NavRuntime.LogDebug($"[pathfind] voxel {startVoxel:X} -> {endVoxel:X}");
 		if (startVoxel == VoxelMap.InvalidVoxel || endVoxel == VoxelMap.InvalidVoxel)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find empty voxel");
+			LastVolumeStage = "failed_no_voxel";
+			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find empty voxel");
 			return new([], false);
 		}
 
@@ -310,6 +325,7 @@ public class NavmeshQuery
 		}
 
 		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback);
+		string primaryStage = LastVolumeStage;
 		if (!reachedGoal && VolumeQuery.NodeSpan.Length <= 256)
 		{
 			var trappedVoxels = new HashSet<ulong>(VolumeQuery.NodeSpan.Length + 1) { startVoxel };
@@ -319,25 +335,34 @@ public class NavmeshQuery
 			var retryStartVoxel = FindNearestVolumeVoxel(from, halfExtentXZ: 10f, halfExtentY: 8f, excludedVoxels: trappedVoxels, maxScore: 5000f);
 			if (retryStartVoxel != VoxelMap.InvalidVoxel)
 			{
-				Service.Log.Debug($"[pathfind] volume search from {startVoxel:X} stalled ({VolumeQuery.NodeSpan.Length} nodes); retrying from wider start voxel {retryStartVoxel:X}");
+				NavRuntime.LogDebug($"[pathfind] volume search from {startVoxel:X} stalled ({VolumeQuery.NodeSpan.Length} nodes); retrying from wider start voxel {retryStartVoxel:X}");
 				var retryPath = FindVolumePathWithFallback(retryStartVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool retryReachedGoal, out bool retryUsedFallback, out bool retryNodeSpanUsedFallback);
 				nodeSpanUsedFallback = retryNodeSpanUsedFallback;
 				if (retryPath.Count > 0 && (retryReachedGoal || voxelPath.Count == 0 || Vector3.DistanceSquared(retryPath[^1].p, targetPos) < Vector3.DistanceSquared(voxelPath[^1].p, targetPos)))
 				{
 					startVoxel = retryStartVoxel;
+					LastStartVoxel = startVoxel;
 					voxelPath = retryPath;
 					reachedGoal = retryReachedGoal;
 					usedFallback = retryUsedFallback;
+					LastVolumeStage = "trapped_start_retry";
+				}
+				else
+				{
+					LastVolumeStage = primaryStage;
 				}
 			}
 		}
 		if (voxelPath.Count == 0)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
-			Service.Telemetry.RecordPathQuery("query.volume", from, to, targetPos, targetDispersed, flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, reachedGoal: false, usedFallback, rawPoints: null, finalPoints: []);
+			LastVolumeStage = "failed_no_path";
+			LastVolumeReachedGoal = false;
+			LastVolumeRawPoints = [];
+			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): failed to find path on volume");
+			NavRuntime.OnPathQuery?.Invoke(new("query.volume", from, to, targetPos, targetDispersed, Flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, ReachedGoal: false, usedFallback, RawPoints: null, FinalPoints: []));
 			return new([], false);
 		}
-		Service.Log.Debug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
+		NavRuntime.LogDebug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", voxelPath.Select(r => $"{r.p} {r.voxel:X}"))}");
 
 		if (!reachedGoal)
 		{
@@ -372,21 +397,25 @@ public class NavmeshQuery
 				var finalCombined = hybridWaypoints.Select(w => w.Position).ToList();
 				bool resultDispersed = targetDispersed || snappedToExterior;
 
-				Service.Telemetry.RecordPathQuery(
+				LastVolumeStage = "obstructed_tail";
+				LastVolumeReachedGoal = true;
+				LastVolumeRawPoints = rawCombined;
+
+				NavRuntime.OnPathQuery?.Invoke(new(
 					"query.volume",
 					from,
 					to,
 					targetPos,
 					resultDispersed,
-					flying: true,
+					Flying: true,
 					range,
 					avoidCenter,
 					avoidRadius,
 					timer.Elapsed().TotalMilliseconds,
-					reachedGoal: true,
+					ReachedGoal: true,
 					usedFallback,
 					rawCombined,
-					finalCombined);
+					finalCombined));
 
 				return new(hybridWaypoints, resultDispersed);
 			}
@@ -394,22 +423,30 @@ public class NavmeshQuery
 
 		if (!reachedGoal && TryRecoverSolidGoalFromVisitedNodes(targetPos, endVoxel, out ulong recoveredEndVoxel, out var recoveredPath, out float recoveredDist))
 		{
-			Service.Log.Debug($"[pathfind] goal voxel {endVoxel:X} around solid target {targetPos} was unreachable; using visited reachable neighbor {recoveredEndVoxel:X} (dist={recoveredDist:f2}m)");
+			NavRuntime.LogDebug($"[pathfind] goal voxel {endVoxel:X} around solid target {targetPos} was unreachable; using visited reachable neighbor {recoveredEndVoxel:X} (dist={recoveredDist:f2}m)");
 			endVoxel = recoveredEndVoxel;
+			LastEndVoxel = endVoxel;
 			voxelPath = recoveredPath;
 			reachedGoal = true;
 			usedFallback = nodeSpanUsedFallback;
+			LastVolumeStage = "visited_recovery";
 		}
 
 		if (!reachedGoal)
 		{
-			Service.Log.Error($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): volume pathfind did not reach goal (nodes={VolumeQuery.NodeSpan.Length}, waypoints={voxelPath.Count})");
-			Service.Telemetry.RecordPathQuery("query.volume", from, to, targetPos, targetDispersed, flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, reachedGoal: false, usedFallback, rawPoints: voxelPath.Select(r => r.p).ToList(), finalPoints: []);
+			var incompleteRaw = voxelPath.Select(r => r.p).ToList();
+			LastVolumeStage = "failed_incomplete";
+			LastVolumeReachedGoal = false;
+			LastVolumeRawPoints = incompleteRaw;
+			NavRuntime.LogError($"Failed to find a path from {from} ({startVoxel:X}) to {targetPos} ({endVoxel:X}): volume pathfind did not reach goal (nodes={VolumeQuery.NodeSpan.Length}, waypoints={voxelPath.Count})");
+			NavRuntime.OnPathQuery?.Invoke(new("query.volume", from, to, targetPos, targetDispersed, Flying: true, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds, ReachedGoal: false, usedFallback, RawPoints: incompleteRaw, FinalPoints: []));
 			return new([], false);
 		}
 
 		var rawPts = voxelPath.Select(r => r.p).ToList();
 		rawPts.Add(targetPos);
+		LastVolumeRawPoints = rawPts;
+		LastVolumeReachedGoal = true;
 
 		float? goalFloorY = null;
 		var directFloor = FindNearestPointOnMesh(targetPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: true);
@@ -445,21 +482,25 @@ public class NavmeshQuery
 
 				bool resultDispersed = targetDispersed || obsSnappedToExterior;
 
-				Service.Telemetry.RecordPathQuery(
+				LastVolumeStage = "obstructed_tail";
+				LastVolumeReachedGoal = true;
+				LastVolumeRawPoints = rawPts;
+
+				NavRuntime.OnPathQuery?.Invoke(new(
 					"query.volume",
 					from,
 					to,
 					targetPos,
 					resultDispersed,
-					flying: true,
+					Flying: true,
 					range,
 					avoidCenter,
 					avoidRadius,
 					timer.Elapsed().TotalMilliseconds,
-					reachedGoal: true,
+					ReachedGoal: true,
 					usedFallback,
 					rawPts,
-					hybridWaypoints.Select(w => w.Position).ToList());
+					hybridWaypoints.Select(w => w.Position).ToList()));
 
 				return new(hybridWaypoints, resultDispersed);
 			}
@@ -468,13 +509,13 @@ public class NavmeshQuery
 				return obsCoveredResult;
 		}
 
-		Service.Telemetry.RecordPathQuery(
+		NavRuntime.OnPathQuery?.Invoke(new(
 			"query.volume",
 			from,
 			to,
 			targetPos,
 			targetDispersed,
-			flying: true,
+			Flying: true,
 			range,
 			avoidCenter,
 			avoidRadius,
@@ -482,7 +523,7 @@ public class NavmeshQuery
 			reachedGoal,
 			usedFallback,
 			rawPts,
-			pts);
+			pts));
 
 		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed);
 	}
@@ -505,6 +546,7 @@ public class NavmeshQuery
 		reachedGoal = VolumeQuery.ReachedGoal;
 		usedFallback = false;
 		nodeSpanUsedFallback = false;
+		LastVolumeStage = "primary";
 
 		if (!reachedGoal && VolumeQuery.NodeSpan.Length > 256)
 		{
@@ -513,25 +555,27 @@ public class NavmeshQuery
 				coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null);
 			if (coarsePath is { Count: > 0 })
 			{
-				Service.Log.Debug($"[pathfind] coarse L0/L1 volume fallback reached goal voxel {endVoxel:X} ({coarsePath.Count} pts)");
+				NavRuntime.LogDebug($"[pathfind] coarse L0/L1 volume fallback reached goal voxel {endVoxel:X} ({coarsePath.Count} pts)");
 				reachedGoal = true;
 				usedFallback = true;
+				LastVolumeStage = "coarse_l0l1";
 				return coarsePath;
 			}
 
 			var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius);
 			if (octreePath.Count > 0)
 			{
-				Service.Log.Debug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
+				NavRuntime.LogDebug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
 				reachedGoal = true;
 				usedFallback = true;
+				LastVolumeStage = "octree_bidir";
 				return octreePath;
 			}
 		}
 
 		if (!reachedGoal && flightProfile != null)
 		{
-			Service.Log.Debug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
+			NavRuntime.LogDebug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
 			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null);
 			nodeSpanUsedFallback = true;
 			reachedGoal = VolumeQuery.ReachedGoal;
@@ -539,6 +583,7 @@ public class NavmeshQuery
 			{
 				voxelPath = fallbackPath;
 				usedFallback = true;
+				LastVolumeStage = "unweighted";
 			}
 		}
 
@@ -809,21 +854,24 @@ public class NavmeshQuery
 							waypoints.Add(new(directTail[i]));
 
 						var directPositions = waypoints.Select(w => w.Position).ToList();
-						Service.Telemetry.RecordPathQuery(
+						LastVolumeStage = "covered_landing";
+						LastVolumeReachedGoal = true;
+						LastVolumeRawPoints = directPositions;
+						NavRuntime.OnPathQuery?.Invoke(new(
 							"query.volume",
 							from,
 							to,
 							targetPos,
 							resultDispersed,
-							flying: true,
+							Flying: true,
 							range,
 							avoidCenter,
 							avoidRadius,
 							timer.Elapsed().TotalMilliseconds,
-							reachedGoal: true,
-							usedFallback: false,
+							ReachedGoal: true,
+							UsedFallback: false,
 							directPositions,
-							directPositions);
+							directPositions));
 
 						result = new(waypoints, resultDispersed);
 						return true;
@@ -952,21 +1000,25 @@ public class NavmeshQuery
 
 			var finalCombined = hybridWaypoints.Select(w => w.Position).ToList();
 
-			Service.Telemetry.RecordPathQuery(
+			LastVolumeStage = "covered_landing";
+			LastVolumeReachedGoal = true;
+			LastVolumeRawPoints = rawCombined;
+
+			NavRuntime.OnPathQuery?.Invoke(new(
 				"query.volume",
 				from,
 				to,
 				targetPos,
 				resultDispersed,
-				flying: true,
+				Flying: true,
 				range,
 				avoidCenter,
 				avoidRadius,
 				timer.Elapsed().TotalMilliseconds,
-				reachedGoal: true,
+				ReachedGoal: true,
 				usedFallback,
 				rawCombined,
-				finalCombined);
+				finalCombined));
 
 			result = new(hybridWaypoints, resultDispersed);
 			return true;
@@ -1534,13 +1586,13 @@ public class NavmeshQuery
 			}
 			if (changed)
 			{
-				Service.Telemetry.RecordEvent("query.relax_raw", new()
+				NavRuntime.OnEvent?.Invoke("query.relax_raw", new()
 				{
-					["startPos"] = Debug.PathTelemetryRecorder.V3(startPos),
+					["startPos"] = NavRuntime.V3(startPos),
 					["inCount"] = rawWaypoints.Count,
 					["outCount"] = output.Count,
-					["first"] = Debug.PathTelemetryRecorder.V3(output[0].Position),
-					["last"] = Debug.PathTelemetryRecorder.V3(output[^1].Position),
+					["first"] = NavRuntime.V3(output[0].Position),
+					["last"] = NavRuntime.V3(output[^1].Position),
 				});
 			}
 		}

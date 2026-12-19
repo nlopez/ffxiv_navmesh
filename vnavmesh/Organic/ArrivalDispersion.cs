@@ -1,7 +1,5 @@
 using DotRecast.Core.Numerics;
 using DotRecast.Detour;
-using FFXIVClientStructs.FFXIV.Client.System.Framework;
-using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Navmesh.NavVolume;
 using System;
 using System.Numerics;
@@ -327,30 +325,9 @@ public static class ArrivalDispersion
         return curT >= 0.995f;
     }
 
-    private static unsafe bool HasWorldCollisionLineOfSight(Vector3 candidate, Vector3 target, float verticalOffset = 1.35f)
+    private static bool HasWorldCollisionLineOfSight(Vector3 candidate, Vector3 target, float verticalOffset = 1.35f)
     {
-        var fwk = Framework.Instance();
-        if (fwk == null || fwk->BGCollisionModule == null)
-            return true;
-
-        var origin = new Vector3(candidate.X, candidate.Y + verticalOffset, candidate.Z);
-        var aim = new Vector3(target.X, target.Y + verticalOffset, target.Z);
-        var delta = aim - origin;
-        float dist = delta.Length();
-
-        // Leave 0.42y margin around target center so we do not hit the target object/node's own static collider
-        float testDist = dist - 0.42f;
-        if (testDist <= 0.15f)
-            return true;
-
-        var dir = delta / dist;
-        if (BGCollisionModule.RaycastMaterialFilter(origin, dir, out var hit, testDist))
-        {
-            if (hit.Distance < testDist)
-                return false;
-        }
-
-        return true;
+        return NavRuntime.WorldCollisionLineOfSight?.Invoke(candidate, target, verticalOffset) ?? true;
     }
 
     private static float Cross2D(Vector2 a, Vector2 b) => a.X * b.Y - a.Y * b.X;

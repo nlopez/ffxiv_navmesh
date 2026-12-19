@@ -284,7 +284,7 @@ public class VoxelPathfind
         _bestNodeIndex = 0;
         if (fromVoxel == VoxelMap.InvalidVoxel || toVoxel == VoxelMap.InvalidVoxel)
         {
-            Service.Log.Error($"Bad input cells: {fromVoxel:X} -> {toVoxel:X}");
+            NavRuntime.LogError($"Bad input cells: {fromVoxel:X} -> {toVoxel:X}");
             return;
         }
 

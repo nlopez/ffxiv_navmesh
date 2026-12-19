@@ -3,6 +3,8 @@ using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.System.Framework;
+using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 using Navmesh.Movement;
 using System;
 using System.IO;
@@ -37,6 +39,13 @@ public sealed class Plugin : IDalamudPlugin
         Service.Config.Load(dalamud.ConfigFile);
         Service.Config.Modified += () => Service.Config.Save(dalamud.ConfigFile);
         Service.Telemetry.Initialize(Path.Combine(dalamud.ConfigDirectory.FullName, "dumps"));
+
+        NavRuntime.LogDebug = msg => Service.Log.Debug(msg);
+        NavRuntime.LogError = msg => Service.Log.Error(msg);
+        NavRuntime.GetOrganicConfig = () => Service.Config.CreateOrganicSnapshot();
+        NavRuntime.OnPathQuery = ev => Service.Telemetry.RecordPathQuery(ev.Kind, ev.From, ev.To, ev.TargetPos, ev.TargetDispersed, ev.Flying, ev.Range, ev.AvoidCenter, ev.AvoidRadius, ev.ElapsedMs, ev.ReachedGoal, ev.UsedFallback, ev.RawPoints, ev.FinalPoints);
+        NavRuntime.OnEvent = (kind, data) => Service.Telemetry.RecordEvent(kind, data);
+        NavRuntime.WorldCollisionLineOfSight = HasWorldCollisionLineOfSight;
 
         _navmeshManager = new(new($"{dalamud.ConfigDirectory.FullName}/meshcache"));
         _followPath = new(dalamud, _navmeshManager);
@@ -238,6 +247,32 @@ public sealed class Plugin : IDalamudPlugin
         if (pt == null)
             return;
         _asyncMove.MoveTo(pt.Value, fly);
+    }
+
+    private static unsafe bool HasWorldCollisionLineOfSight(Vector3 candidate, Vector3 target, float verticalOffset = 1.35f)
+    {
+        var fwk = Framework.Instance();
+        if (fwk == null || fwk->BGCollisionModule == null)
+            return true;
+
+        var origin = new Vector3(candidate.X, candidate.Y + verticalOffset, candidate.Z);
+        var aim = new Vector3(target.X, target.Y + verticalOffset, target.Z);
+        var delta = aim - origin;
+        float dist = delta.Length();
+
+        // Leave 0.42y margin around target center so we do not hit the target object/node's own static collider
+        float testDist = dist - 0.42f;
+        if (testDist <= 0.15f)
+            return true;
+
+        var dir = delta / dist;
+        if (BGCollisionModule.RaycastMaterialFilter(origin, dir, out var hit, testDist))
+        {
+            if (hit.Distance < testDist)
+                return false;
+        }
+
+        return true;
     }
 
     private void AlignCameraCommand(string arg)
