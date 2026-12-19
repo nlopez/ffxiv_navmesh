@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -72,7 +71,7 @@ public class VoxelPathfind
         _l2Desc = volume.Levels[2];
     }
 
-    public List<(ulong voxel, Vector3 p)> FindPath(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, Organic.FlightProfile? flightProfile = null, long deadlineTicks = 0)
+    public List<(ulong voxel, Vector3 p)> FindPath(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, Organic.FlightProfile? flightProfile = null, int maxSteps = 50000)
     {
         LastOctreeStartDisconnected = false;
         LastOctreeEndDisconnected = false;
@@ -90,20 +89,20 @@ public class VoxelPathfind
         {
             // Identical to a normal pathfind when the straight line never enters the disc
             if (!SegmentViolatesAvoid(fromPos, toPos))
-                return FindPathUnavoided(fromVoxel, toVoxel, fromPos, toPos, useRaycast, returnIntermediatePoints, cancel, deadlineTicks);
+                return FindPathUnavoided(fromVoxel, toVoxel, fromPos, toPos, useRaycast, returnIntermediatePoints, cancel, maxSteps);
 
             // Hard guarantee without searching around the whole cylinder: corridor of short normal pathfinds
-            if (TryFindPathAroundAvoid(fromVoxel, toVoxel, fromPos, toPos, useRaycast, returnIntermediatePoints, cancel, deadlineTicks) is { Count: > 0 } around)
+            if (TryFindPathAroundAvoid(fromVoxel, toVoxel, fromPos, toPos, useRaycast, returnIntermediatePoints, cancel, maxSteps) is { Count: > 0 } around)
                 return around;
         }
 
         // fallback to A* when there's terrain blocks
         Start(fromVoxel, toVoxel, fromPos, toPos);
-        Execute(cancel, deadlineTicks: deadlineTicks);
+        Execute(cancel, maxSteps: maxSteps);
         return BuildPathToVisitedNode(_bestNodeIndex, returnIntermediatePoints);
     }
 
-    private List<(ulong voxel, Vector3 p)> FindPathUnavoided(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, long deadlineTicks = 0)
+    private List<(ulong voxel, Vector3 p)> FindPathUnavoided(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, int maxSteps = 50000)
     {
         var savedRadius = _avoidRadius;
         var savedMin = _minAvoidDistSq;
@@ -113,7 +112,7 @@ public class VoxelPathfind
         try
         {
             Start(fromVoxel, toVoxel, fromPos, toPos);
-            Execute(cancel, deadlineTicks: deadlineTicks);
+            Execute(cancel, maxSteps: maxSteps);
             return BuildPathToVisitedNode(_bestNodeIndex, returnIntermediatePoints);
         }
         finally
@@ -123,7 +122,7 @@ public class VoxelPathfind
         }
     }
 
-    private List<(ulong voxel, Vector3 p)>? TryFindPathAroundAvoid(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, long deadlineTicks = 0)
+    private List<(ulong voxel, Vector3 p)>? TryFindPathAroundAvoid(ulong fromVoxel, ulong toVoxel, Vector3 fromPos, Vector3 toPos, bool useRaycast, bool returnIntermediatePoints, CancellationToken cancel, int maxSteps = 50000)
     {
         if (BuildAroundAvoidWaypoints(fromPos, toPos) is not { Count: > 1 } corners)
             return null;
@@ -134,8 +133,6 @@ public class VoxelPathfind
         for (var i = 1; i < corners.Count; ++i)
         {
             cancel.ThrowIfCancellationRequested();
-            if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                return null;
             var nextPos = corners[i];
             var nextVoxel = i == corners.Count - 1 ? toVoxel : VoxelAt(nextPos);
             if (nextVoxel == VoxelMap.InvalidVoxel)
@@ -149,7 +146,7 @@ public class VoxelPathfind
             }
             else
             {
-                leg = FindPathUnavoided(curVoxel, nextVoxel, curPos, nextPos, useRaycast, returnIntermediatePoints, cancel, deadlineTicks);
+                leg = FindPathUnavoided(curVoxel, nextVoxel, curPos, nextPos, useRaycast, returnIntermediatePoints, cancel, maxSteps);
                 if (leg.Count == 0 || PathViolatesAvoid(leg))
                     return null;
                 leg.RemoveAt(0); // already have curPos in merged
@@ -327,7 +324,7 @@ public class VoxelPathfind
         //Service.Log.Debug($"volume pathfind: {fromPos} ({fromVoxel:X}) to {toPos} ({toVoxel:X})");
     }
 
-    public void Execute(CancellationToken cancel, int maxSteps = 120000, long deadlineTicks = 0)
+    public void Execute(CancellationToken cancel, int maxSteps = 50000)
     {
         if (_nodes.Count == 0)
             return;
@@ -339,13 +336,8 @@ public class VoxelPathfind
 
         for (int i = 0; i < maxSteps; ++i)
         {
-            if ((i & 0xff) == 0)
-            {
-                if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                    return;
-                if ((i & 0x3ff) == 0)
-                    cancel.ThrowIfCancellationRequested();
-            }
+            if ((i & 0x3ff) == 0)
+                cancel.ThrowIfCancellationRequested();
 
             if (!ExecuteStep())
                 return;
@@ -362,7 +354,7 @@ public class VoxelPathfind
             {
                 ++stepsSinceImprove;
                 float bestDist = bestH * invWeight;
-                int stagnationLimit = bestDist <= 8.0f ? 10000 : bestDist <= 24.0f ? 18000 : 28000;
+                int stagnationLimit = bestDist <= 8.0f ? 8_000 : bestDist <= 24.0f ? 14_000 : 22_000;
                 if (stepsSinceImprove >= stagnationLimit)
                     return;
             }
@@ -812,7 +804,8 @@ public class VoxelPathfind
         Vector3? avoidCenter = null,
         float avoidRadius = 0,
         Organic.FlightProfile? flightProfile = null,
-        long deadlineTicks = 0)
+        int maxExpanded = 12000,
+        int maxStagnation = 4000)
     {
         if (fromVoxel == VoxelMap.InvalidVoxel
             || toVoxel == VoxelMap.InvalidVoxel
@@ -824,9 +817,6 @@ public class VoxelPathfind
         if (fromVoxel == toVoxel)
             return [(fromVoxel, fromPos)];
 
-        if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-            return null;
-
         Vector3 avoidC = avoidCenter ?? default;
         float avoidR = avoidRadius > 0 && avoidCenter.HasValue ? avoidRadius : 0f;
         float avoidRSq = avoidR * avoidR;
@@ -834,12 +824,12 @@ public class VoxelPathfind
 
         var goalLosPos = SafeLosPoint(toVoxel, toPos);
 
-        var startPortals = FindCoarsePortals(fromVoxel, fromPos, avoidC, avoidR, minAvoidSq, cancel, deadlineTicks: deadlineTicks);
-        if (startPortals.Count == 0 || (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks))
+        var startPortals = FindCoarsePortals(fromVoxel, fromPos, avoidC, avoidR, minAvoidSq, cancel);
+        if (startPortals.Count == 0)
             return null;
 
-        var endPortals = FindCoarsePortals(toVoxel, toPos, avoidC, avoidR, minAvoidSq, cancel, deadlineTicks: deadlineTicks);
-        if (endPortals.Count == 0 || (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks))
+        var endPortals = FindCoarsePortals(toVoxel, toPos, avoidC, avoidR, minAvoidSq, cancel);
+        if (endPortals.Count == 0)
             return null;
 
         float hWeight = flightProfile != null ? flightProfile.HeuristicWeight : 1.15f;
@@ -874,7 +864,7 @@ public class VoxelPathfind
         int expanded = 0;
         var neighbours = new List<ulong>(64);
 
-        while (open.TryDequeue(out var cur, out var curF) && expanded < 16000)
+        while (open.TryDequeue(out var cur, out var curF) && expanded < maxExpanded)
         {
             if (curF >= bestTotalCost)
                 break;
@@ -896,13 +886,8 @@ public class VoxelPathfind
                 continue;
             }
 
-            if ((++expanded & 0x7f) == 0)
-            {
-                if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                    break;
-                if ((expanded & 0xff) == 0)
-                    cancel.ThrowIfCancellationRequested();
-            }
+            if ((++expanded & 0xff) == 0)
+                cancel.ThrowIfCancellationRequested();
 
             float curH = Vector3.Distance(curPos, goalLosPos) * hWeight;
             if (curH + minImproveH < bestH)
@@ -910,7 +895,7 @@ public class VoxelPathfind
                 bestH = curH;
                 stepsSinceImprove = 0;
             }
-            else if (++stepsSinceImprove >= 5000)
+            else if (++stepsSinceImprove >= maxStagnation)
             {
                 break;
             }
@@ -1040,13 +1025,6 @@ public class VoxelPathfind
             int anchor = 0;
             while (anchor < full.Count - 1)
             {
-                if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                {
-                    for (int k = anchor + 1; k < full.Count; ++k)
-                        result.Add(full[k]);
-                    break;
-                }
-
                 int furthest = anchor + 1;
                 var anchorNode = result[^1];
                 var anchorLos = SafeLosPoint(anchorNode.voxel, anchorNode.p);
@@ -1058,8 +1036,6 @@ public class VoxelPathfind
                 int maxProbe = Math.Min(full.Count - 1, anchor + 32);
                 for (int probe = maxProbe; probe > anchor + 1; --probe)
                 {
-                    if ((probe & 7) == 0 && deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                        break;
                     var probeNode = full[probe];
                     if (Vector3.DistanceSquared(anchorNode.p, probeNode.p) > maxPullSq)
                         continue;
@@ -1134,7 +1110,7 @@ public class VoxelPathfind
         else
             result[^1] = (toVoxel, toPos);
 
-        RepairPathSegmentsLos(result, avoidC, avoidR, minAvoidSq, deadlineTicks);
+        RepairPathSegmentsLos(result, avoidC, avoidR, minAvoidSq);
 
         return result;
     }
@@ -1146,8 +1122,7 @@ public class VoxelPathfind
         float avoidR,
         float minAvoidSq,
         CancellationToken cancel,
-        int maxNodes = 2048,
-        long deadlineTicks = 0)
+        int maxNodes = 2048)
     {
         var seedLosPos = SafeLosPoint(seedVoxel, seedPos);
         var portals = new Dictionary<ulong, (float cost, List<(ulong voxel, Vector3 p)> path)>();
@@ -1200,13 +1175,8 @@ public class VoxelPathfind
 
         while (pq.TryDequeue(out var cur, out var dequeuedG) && expanded < maxNodes)
         {
-            if ((++iter & 0x7f) == 0)
-            {
-                if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                    break;
-                if ((iter & 0xff) == 0)
-                    cancel.ThrowIfCancellationRequested();
-            }
+            if ((++iter & 0xff) == 0)
+                cancel.ThrowIfCancellationRequested();
 
             if (!bestG.TryGetValue(cur, out var curG) || dequeuedG > curG + 1e-4f)
                 continue;
@@ -1546,8 +1516,7 @@ public class VoxelPathfind
         List<(ulong voxel, Vector3 p)> path,
         Vector3 avoidC,
         float avoidR,
-        float minAvoidSq,
-        long deadlineTicks)
+        float minAvoidSq)
     {
         if (path.Count < 2)
             return;
@@ -1557,9 +1526,6 @@ public class VoxelPathfind
 
         for (int i = 0; i + 1 < path.Count && inserted < maxInserts; ++i)
         {
-            if ((i & 7) == 0 && deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                break;
-
             var a = path[i];
             var b = path[i + 1];
             if (a.voxel == b.voxel)
@@ -1719,8 +1685,7 @@ public class VoxelPathfind
         CancellationToken cancel,
         Vector3? avoidCenter = null,
         float avoidRadius = 0,
-        int maxPops = 80000,
-        long deadlineTicks = 0)
+        int maxPops = 60000)
     {
         LastOctreeStartDisconnected = false;
         LastOctreeEndDisconnected = false;
@@ -1799,13 +1764,8 @@ public class VoxelPathfind
                 if (!closed.Add(cn.Key))
                     continue;
 
-                if ((pops & 0xff) == 0)
-                {
-                    if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                        break;
-                    if ((pops & 0x3ff) == 0)
-                        cancel.ThrowIfCancellationRequested();
-                }
+                if ((pops & 0x3ff) == 0)
+                    cancel.ThrowIfCancellationRequested();
                 ++pops;
 
                 if (otherClosed.Contains(cn.Key))
@@ -1949,18 +1909,6 @@ public class VoxelPathfind
         int anchor = 0;
         while (anchor < raw.Count - 1)
         {
-            if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-            {
-                for (int k = anchor + 1; k < raw.Count; ++k)
-                {
-                    if (k == raw.Count - 1)
-                        result.Add((toVoxel, toPos));
-                    else
-                        result.Add((rawVox[k] != VoxelMap.InvalidVoxel ? rawVox[k] : toVoxel, raw[k]));
-                }
-                break;
-            }
-
             var aPos = anchor == 0 ? fromPos : result[^1].p;
             var aLos = anchor == 0 ? startLosPos : aPos;
             var av = anchor == 0 ? fromVoxel : result[^1].voxel;
@@ -1974,8 +1922,6 @@ public class VoxelPathfind
                 int maxJ = Math.Min(raw.Count - 1, anchor + 32);
                 for (int j = maxJ; j > anchor + 1; --j)
                 {
-                    if ((j & 7) == 0 && deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                        break;
                     var bPos = raw[j];
                     if (avoidRad > 0f && SegmentMinDistSqXZ(aPos, bPos, avoidCenterVal) + 1e-3f < minAvoidDistSq)
                         continue;
@@ -2019,7 +1965,7 @@ public class VoxelPathfind
             anchor = next;
         }
 
-        RepairPathSegmentsLos(result, avoidCenterVal, avoidRad, minAvoidDistSq, deadlineTicks);
+        RepairPathSegmentsLos(result, avoidCenterVal, avoidRad, minAvoidDistSq);
 
         return result;
     }

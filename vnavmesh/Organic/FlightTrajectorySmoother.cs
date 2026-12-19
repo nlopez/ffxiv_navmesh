@@ -1,7 +1,6 @@
 using Navmesh.NavVolume;
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Numerics;
 
 namespace Navmesh.Organic;
@@ -22,8 +21,7 @@ public static class FlightTrajectorySmoother
         ulong startVoxel = VoxelMap.InvalidVoxel,
         ulong endVoxel = VoxelMap.InvalidVoxel,
         float? goalFloorY = null,
-        Func<Vector3, float, bool>? isWalkableLandingFloor = null,
-        long deadlineTicks = 0)
+        Func<Vector3, float, bool>? isWalkableLandingFloor = null)
     {
         if (rawPoints.Count <= 1 || !cfg.EnableFlightSmoothing)
             return rawPoints;
@@ -91,7 +89,7 @@ public static class FlightTrajectorySmoother
         {
             if (goalIsGround && pts.Count >= 2)
                 TryDetourFinalApproachGroundObstacle(volume, esdf, pts, startIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
-            return VerifyAndRepairSmoothedPath(volume, rawPoints, pts, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius, deadlineTicks);
+            return VerifyAndRepairSmoothedPath(volume, rawPoints, pts, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius);
         }
 
         // Subdivide sharp corners with pre- and post-corner bevels so banked arcs have room to curve
@@ -99,8 +97,6 @@ public static class FlightTrajectorySmoother
 
         for (int pass = 0; pass < 5; ++pass)
         {
-            if (deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                break;
             ApplyBankedTurnPass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
             ApplyPitchFlarePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
             ApplyHeadroomClearancePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
@@ -172,7 +168,7 @@ public static class FlightTrajectorySmoother
             cleaned.Add(cur);
         }
         cleaned.Add(work[^1]);
-        return VerifyAndRepairSmoothedPath(volume, rawPoints, cleaned, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius, deadlineTicks);
+        return VerifyAndRepairSmoothedPath(volume, rawPoints, cleaned, startAnchor, endAnchor, startIsGround, goalIsGround, avoidCenter, avoidRadius);
     }
 
     private static void TryInsertCruiseArc(
@@ -1382,17 +1378,13 @@ public static class FlightTrajectorySmoother
         bool startIsGround,
         bool goalIsGround,
         Vector3? avoidCenter,
-        float avoidRadius,
-        long deadlineTicks)
+        float avoidRadius)
     {
         int losFailures = 0;
         int solidFailures = 0;
 
         for (int i = 0; i + 1 < pts.Count; ++i)
         {
-            if ((i & 7) == 0 && deadlineTicks > 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
-                break;
-
             var a = pts[i];
             var b = pts[i + 1];
             float segLen = Vector3.Distance(a, b);
@@ -1437,8 +1429,7 @@ public static class FlightTrajectorySmoother
         bool startIsGround,
         bool goalIsGround,
         Vector3? avoidCenter,
-        float avoidRadius,
-        long deadlineTicks)
+        float avoidRadius)
     {
         if (smoothed.Count < 2)
             return rawPoints;
@@ -1469,13 +1460,13 @@ public static class FlightTrajectorySmoother
         }
 
         var (smoothLos, smoothSolid) = CountClearanceFailures(
-            volume, smoothed, globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius, deadlineTicks);
+            volume, smoothed, globalStart, globalEnd, startIsGround, goalIsGround, avoidCenter, avoidRadius);
 
         if (smoothLos == 0 && smoothSolid == 0)
             return smoothed;
 
         var (rawLos, rawSolid) = CountClearanceFailures(
-            volume, rawPoints, rawPoints[0], rawPoints[^1], startIsGround, goalIsGround, avoidCenter, avoidRadius, deadlineTicks);
+            volume, rawPoints, rawPoints[0], rawPoints[^1], startIsGround, goalIsGround, avoidCenter, avoidRadius);
 
         if (smoothLos > rawLos || smoothSolid > rawSolid)
             return new List<Vector3>(rawPoints);

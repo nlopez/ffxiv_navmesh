@@ -4,7 +4,6 @@ using Navmesh.Movement;
 using Navmesh.NavVolume;
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
 using System.Threading;
@@ -267,15 +266,32 @@ public class NavmeshQuery
 	public List<Waypoint> PathfindVolume(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
 		=> PathfindVolumeWithMeta(from, to, useRaycast, useStringPulling, cancel, avoidCenter, avoidRadius, range).Waypoints;
 
-	private static long CapDeadline(long globalDeadline, double stageSeconds)
-	{
-		long stageDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * stageSeconds);
-		return globalDeadline > 0 ? Math.Min(globalDeadline, stageDeadline) : stageDeadline;
-	}
+	private readonly record struct VolumeSearchBudget(
+		int PrimaryMaxSteps,
+		int CoarseMaxExpanded,
+		int CoarseMaxStagnation,
+		int OctreeMaxPops,
+		int UnweightedMaxSteps,
+		bool AllowUnweightedRetry);
+
+	private static readonly VolumeSearchBudget StandardVolumeBudget = new(
+		PrimaryMaxSteps: 50_000,
+		CoarseMaxExpanded: 12_000,
+		CoarseMaxStagnation: 4_000,
+		OctreeMaxPops: 140_000,
+		UnweightedMaxSteps: 30_000,
+		AllowUnweightedRetry: true);
+
+	private static readonly VolumeSearchBudget RecoveryVolumeBudget = new(
+		PrimaryMaxSteps: 25_000,
+		CoarseMaxExpanded: 8_000,
+		CoarseMaxStagnation: 3_000,
+		OctreeMaxPops: 70_000,
+		UnweightedMaxSteps: 0,
+		AllowUnweightedRetry: false);
 
 	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0)
 	{
-		long globalDeadline = Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 1.1);
 		LastVolumeStage = "";
 		LastStartVoxel = VoxelMap.InvalidVoxel;
 		LastEndVoxel = VoxelMap.InvalidVoxel;
@@ -327,12 +343,12 @@ public class NavmeshQuery
 
 		var timer = Timer.Create();
 		if (!IsGroundGoalVoxelDirectlyAccessible(targetPos, endVoxel)
-			&& TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult, globalDeadline))
+			&& TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult))
 		{
 			return coveredResult;
 		}
 
-		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback, globalDeadline);
+		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback, StandardVolumeBudget);
 		string primaryStage = LastVolumeStage;
 		Vector3 activeStartPos = from;
 		bool startOctreeDisconnected = VolumeQuery.LastOctreeStartDisconnected;
@@ -364,9 +380,8 @@ public class NavmeshQuery
 
 			if (retryStartVoxel != VoxelMap.InvalidVoxel)
 			{
-				long retryDeadline = Math.Max(globalDeadline, Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.35));
 				NavRuntime.LogDebug($"[pathfind] volume search from {startVoxel:X} stalled (nodes={VolumeQuery.NodeSpan.Length}, octreeStartDisc={startOctreeDisconnected}); retrying from open-air start voxel {retryStartVoxel:X}");
-				var retryPath = FindVolumePathWithFallback(retryStartVoxel, endVoxel, retryStartPos, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool retryReachedGoal, out bool retryUsedFallback, out bool retryNodeSpanUsedFallback, retryDeadline);
+				var retryPath = FindVolumePathWithFallback(retryStartVoxel, endVoxel, retryStartPos, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool retryReachedGoal, out bool retryUsedFallback, out bool retryNodeSpanUsedFallback, RecoveryVolumeBudget);
 				nodeSpanUsedFallback = retryNodeSpanUsedFallback;
 				endOctreeDisconnected = VolumeQuery.LastOctreeEndDisconnected || endOctreeDisconnected;
 				if (retryPath.Count > 0 && (retryReachedGoal || voxelPath.Count == 0 || Vector3.DistanceSquared(retryPath[^1].p, targetPos) < Vector3.DistanceSquared(voxelPath[^1].p, targetPos)))
@@ -396,7 +411,7 @@ public class NavmeshQuery
 		if (!reachedGoal && voxelPath.Count > 0)
 		{
 			var rawVoxelPts = voxelPath.Select(r => r.p).ToList();
-			if (TryBuildObstructedLandingTail(targetPos, range, rawVoxelPts, maxAnchorIdx: rawVoxelPts.Count - 1, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int airEndIdx, out var hoverPt, out var landPos, out var landVoxel, out var groundTail, out bool snappedToExterior, globalDeadline))
+			if (TryBuildObstructedLandingTail(targetPos, range, rawVoxelPts, maxAnchorIdx: rawVoxelPts.Count - 1, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int airEndIdx, out var hoverPt, out var landPos, out var landVoxel, out var groundTail, out bool snappedToExterior))
 			{
 				var rawAirPts = new List<Vector3>(airEndIdx + 3);
 				for (int i = 0; i <= airEndIdx; ++i)
@@ -406,7 +421,7 @@ public class NavmeshQuery
 				rawAirPts.Add(landPos);
 
 				var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: landPos.Y, deadlineTicks: globalDeadline)
+					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: landPos.Y)
 					: rawAirPts;
 
 				if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, airPts[^2], airPts[^1]))
@@ -472,9 +487,8 @@ public class NavmeshQuery
 
 			if (TryFindOpenAirRecoveryVoxel(targetPos, goalFloorGuardY, isGoal: true, isGoalExcluded, out ulong recEndVoxel, out var recEndPos))
 			{
-				long goalRetryDeadline = Math.Max(globalDeadline, Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 0.35));
 				NavRuntime.LogDebug($"[pathfind] goal voxel {endVoxel:X} unreachable (octreeEndDisc={endOctreeDisconnected}); retrying to open-air recovery voxel {recEndVoxel:X} at {recEndPos}");
-				var goalRetryPath = FindVolumePathWithFallback(startVoxel, recEndVoxel, activeStartPos, recEndPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool goalRetryReached, out bool goalRetryUsedFallback, out _, goalRetryDeadline);
+				var goalRetryPath = FindVolumePathWithFallback(startVoxel, recEndVoxel, activeStartPos, recEndPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool goalRetryReached, out bool goalRetryUsedFallback, out _, RecoveryVolumeBudget);
 				if (goalRetryReached && goalRetryPath.Count > 0)
 				{
 					if (TryResolveGoalOpenRecoveryEndpoint(recEndVoxel, recEndPos, targetPos, out var recFinalEndPos, out bool appendFinal))
@@ -545,14 +559,14 @@ public class NavmeshQuery
 			: null;
 
 		var pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor, deadlineTicks: globalDeadline)
+			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor)
 			: rawPts;
 
 		if (reachedGoal && pts.Count >= 2
 			&& (Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1])
 				|| (goalFloorY.HasValue && HasUnlandableFinalApproach(pts, targetPos, goalFloorY.Value))))
 		{
-			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior, globalDeadline))
+			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior))
 			{
 				var hybridWaypoints = new List<Waypoint>(obsAirEndIdx + obsGroundTail.Count + 3);
 				for (int i = 0; i <= obsAirEndIdx; ++i)
@@ -588,7 +602,7 @@ public class NavmeshQuery
 				return new(hybridWaypoints, resultDispersed);
 			}
 
-			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult, globalDeadline))
+			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult))
 				return obsCoveredResult;
 		}
 
@@ -624,9 +638,10 @@ public class NavmeshQuery
 		out bool reachedGoal,
 		out bool usedFallback,
 		out bool nodeSpanUsedFallback,
-		long globalDeadline = 0)
+		VolumeSearchBudget? budgetOverride = null)
 	{
-		var voxelPath = VolumeQuery!.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile, CapDeadline(globalDeadline, 0.22));
+		var budget = budgetOverride ?? StandardVolumeBudget;
+		var voxelPath = VolumeQuery!.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile, maxSteps: budget.PrimaryMaxSteps);
 		reachedGoal = VolumeQuery.ReachedGoal;
 		usedFallback = false;
 		nodeSpanUsedFallback = false;
@@ -634,41 +649,34 @@ public class NavmeshQuery
 
 		if (!reachedGoal && VolumeQuery.NodeSpan.Length > 256)
 		{
-			if (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline)
+			var coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, maxExpanded: budget.CoarseMaxExpanded, maxStagnation: budget.CoarseMaxStagnation);
+			if ((coarsePath == null || coarsePath.Count == 0) && flightProfile != null)
+				coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null, maxExpanded: budget.CoarseMaxExpanded, maxStagnation: budget.CoarseMaxStagnation);
+			if (coarsePath is { Count: > 0 })
 			{
-				var coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, CapDeadline(globalDeadline, 0.15));
-				if ((coarsePath == null || coarsePath.Count == 0) && flightProfile != null && (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline))
-					coarsePath = VolumeQuery.TryFindCoarsePath(startVoxel, endVoxel, from, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null, deadlineTicks: CapDeadline(globalDeadline, 0.12));
-				if (coarsePath is { Count: > 0 })
-				{
-					NavRuntime.LogDebug($"[pathfind] coarse L0/L1 volume fallback reached goal voxel {endVoxel:X} ({coarsePath.Count} pts)");
-					reachedGoal = true;
-					usedFallback = true;
-					LastVolumeStage = "coarse_l0l1";
-					return coarsePath;
-				}
+				NavRuntime.LogDebug($"[pathfind] coarse L0/L1 volume fallback reached goal voxel {endVoxel:X} ({coarsePath.Count} pts)");
+				reachedGoal = true;
+				usedFallback = true;
+				LastVolumeStage = "coarse_l0l1";
+				return coarsePath;
 			}
 
-			if (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline)
+			var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius, maxPops: budget.OctreeMaxPops);
+			if (octreePath.Count > 0)
 			{
-				var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius, deadlineTicks: CapDeadline(globalDeadline, 0.30));
-				if (octreePath.Count > 0)
-				{
-					NavRuntime.LogDebug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
-					reachedGoal = true;
-					usedFallback = true;
-					LastVolumeStage = "octree_bidir";
-					return octreePath;
-				}
+				NavRuntime.LogDebug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
+				reachedGoal = true;
+				usedFallback = true;
+				LastVolumeStage = "octree_bidir";
+				return octreePath;
 			}
 		}
 
-		if (!reachedGoal && flightProfile != null
-			&& !VolumeQuery.LastOctreeRan
-			&& (globalDeadline <= 0 || Stopwatch.GetTimestamp() < globalDeadline))
+		if (!reachedGoal && budget.AllowUnweightedRetry && flightProfile != null
+			&& !VolumeQuery.LastOctreeRan)
 		{
 			NavRuntime.LogDebug($"[pathfind] weighted flight A* did not reach goal voxel {endVoxel:X}; retrying unweighted");
-			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null, deadlineTicks: CapDeadline(globalDeadline, 0.15));
+			var fallbackPath = VolumeQuery.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile: null, maxSteps: budget.UnweightedMaxSteps);
 			nodeSpanUsedFallback = true;
 			reachedGoal = VolumeQuery.ReachedGoal;
 			if (fallbackPath.Count > 0 && (reachedGoal || voxelPath.Count == 0))
@@ -1157,13 +1165,10 @@ public class NavmeshQuery
 		in Organic.OrganicConfigSnapshot cfg,
 		Organic.FlightProfile? flightProfile,
 		Timer timer,
-		out PathQueryResult result,
-		long globalDeadline = 0)
+		out PathQueryResult result)
 	{
 		result = default;
 		if (VolumeQuery == null)
-			return false;
-		if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
 			return false;
 
 		if (!TryResolveWalkableGroundGoal(targetPos, range, out long walkGoalRef, out var walkGoalPos, out bool snappedToExterior))
@@ -1234,13 +1239,9 @@ public class NavmeshQuery
 		var candidates = new List<CoveredLandingCandidate>(radii.Length * angleCount);
 		for (int rIdx = 0; rIdx < radii.Length; ++rIdx)
 		{
-			if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
-				break;
 			float r = radii[rIdx];
 			for (int k = 0; k < angleCount; ++k)
 			{
-				if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
-					break;
 				float rad = k * (MathF.PI * 2f / angleCount);
 				var probe = new Vector3(walkGoalPos.X + MathF.Cos(rad) * r, walkGoalPos.Y, walkGoalPos.Z + MathF.Sin(rad) * r);
 				MeshQuery.FindNearestPoly(probe.SystemToRecast(), probeHalfExt, _reachableFilter, out long landRef, out var landRc, out bool isOverPoly);
@@ -1298,9 +1299,6 @@ public class NavmeshQuery
 		var failedLandPositions = new List<Vector3>(3);
 		for (int i = 0; i < candidates.Count && failedLandPositions.Count < 3; ++i)
 		{
-			if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
-				break;
-
 			var cand = candidates[i];
 			bool tooCloseToFailed = false;
 			for (int f = 0; f < failedLandPositions.Count; ++f)
@@ -1318,8 +1316,7 @@ public class NavmeshQuery
 			if (landVoxel == VoxelMap.InvalidVoxel)
 				continue;
 
-			long candidateDeadline = CapDeadline(globalDeadline, 0.25);
-			var airVoxelPath = FindVolumePathWithFallback(startVoxel, landVoxel, from, cand.AirPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool airReachedGoal, out bool usedFallback, out _, candidateDeadline);
+			var airVoxelPath = FindVolumePathWithFallback(startVoxel, landVoxel, from, cand.AirPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool airReachedGoal, out bool usedFallback, out _, RecoveryVolumeBudget);
 
 			if (!airReachedGoal || airVoxelPath.Count == 0)
 			{
@@ -1333,7 +1330,7 @@ public class NavmeshQuery
 			rawAirPts.Add(cand.LandPos);
 
 			var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y, deadlineTicks: globalDeadline)
+				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y)
 				: rawAirPts;
 
 			if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, airPts[^2], airPts[^1]))
@@ -1499,8 +1496,7 @@ public class NavmeshQuery
 		out Vector3 landPos,
 		out ulong landVoxel,
 		out List<Vector3> groundTail,
-		out bool snappedToExterior,
-		long globalDeadline = 0)
+		out bool snappedToExterior)
 	{
 		airEndIdx = -1;
 		hoverPt = null;
@@ -1579,9 +1575,6 @@ public class NavmeshQuery
 
 		for (int pIdx = 0; pIdx < probeList.Count; ++pIdx)
 		{
-			if (globalDeadline > 0 && Stopwatch.GetTimestamp() >= globalDeadline)
-				break;
-
 			var probe = probeList[pIdx];
 			MeshQuery.FindNearestPoly(probe.SystemToRecast(), probeHalfExt, _reachableFilter, out long landRef, out var landRc, out bool isOverPoly);
 			if (landRef == 0 || !isOverPoly)
