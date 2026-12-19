@@ -254,6 +254,7 @@ public static class KinematicSimRunner
             // Determine steering target (mirror FollowPath.cs touchdown rules)
             Vector3 desiredTarget;
             bool committingTouchdown = false;
+            float touchHorizPull = 1.0f;
 
             if (inFlight && needsLanding && remaining.Count > 0)
             {
@@ -299,7 +300,14 @@ public static class KinematicSimRunner
                         float diveSlope = horizDist <= 3.5f ? 2.4f : 1.85f;
                         float diveDrop = MathF.Max(4.0f, horizDist * diveSlope);
                         float targetY = MathF.Min(earlyFloorY - 1.5f, pos.Y - diveDrop);
-                        desiredTarget = new Vector3(touchXZ.X, targetY, touchXZ.Z);
+                        float aglEst = MathF.Max(0f, pos.Y - earlyFloorY);
+                        float horizPull = aglEst > MathF.Max(1.0f, horizDist * 0.52f)
+                            ? Math.Clamp(horizDist / MathF.Max(aglEst * 1.65f, 1.0f), 0.30f, 1.0f)
+                            : 1.0f;
+                        float aimX = pos.X + (touchXZ.X - pos.X) * horizPull;
+                        float aimZ = pos.Z + (touchXZ.Z - pos.Z) * horizPull;
+                        desiredTarget = new Vector3(aimX, targetY, aimZ);
+                        touchHorizPull = horizPull;
                         committingTouchdown = true;
                         result.UsedEarlyTouchdown = true;
                     }
@@ -329,6 +337,8 @@ public static class KinematicSimRunner
                 {
                     float hToGoal = FlatDist(pos, desiredTarget);
                     maxHorizSpeed = Math.Clamp(hToGoal * 3.5f, 4.0f, CruiseFlightSpeed);
+                    if (touchHorizPull < 1.0f)
+                        maxHorizSpeed *= touchHorizPull;
                 }
             }
             else

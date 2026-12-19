@@ -153,7 +153,7 @@ public static class ZoneAuditRunner
         if (walkablePolys.Count == 0)
             return rec;
 
-        int zoneSeed = seed ^ StringComparer.OrdinalIgnoreCase.GetHashCode(entry.FileName);
+        int zoneSeed = seed ^ FuzzRunner.StableHash32(entry.FileName);
         var rng = new Random(zoneSeed);
         int targetSamples = Math.Min(DefaultSamplesPerZone, walkablePolys.Count);
 

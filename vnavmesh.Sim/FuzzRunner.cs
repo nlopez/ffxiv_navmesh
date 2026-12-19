@@ -97,6 +97,20 @@ public static class FuzzRunner
 
     private readonly record struct WalkablePoly(DtMeshTile Tile, DtPoly Poly, long PolyRef);
 
+    internal static int StableHash32(string s)
+    {
+        unchecked
+        {
+            uint hash = 2166136261u;
+            for (int i = 0; i < s.Length; ++i)
+            {
+                hash ^= char.ToLowerInvariant(s[i]);
+                hash *= 16777619u;
+            }
+            return (int)hash;
+        }
+    }
+
     public static FuzzSummary Run(SimOptions opts, MeshLoader loader)
     {
         var summary = new FuzzSummary();
@@ -140,7 +154,7 @@ public static class FuzzRunner
                     continue;
                 }
 
-                int zoneSeed = opts.Seed ^ StringComparer.OrdinalIgnoreCase.GetHashCode(entry.FileName);
+                int zoneSeed = opts.Seed ^ StableHash32(entry.FileName);
                 var rng = new Random(zoneSeed);
                 var query = new NavmeshQuery(mesh);
 

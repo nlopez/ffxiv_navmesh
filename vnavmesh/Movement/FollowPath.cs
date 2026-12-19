@@ -792,7 +792,13 @@ public class FollowPath : IDisposable
 				float diveSlope = horizDist <= 3.5f ? 2.4f : 1.85f;
 				float diveDrop = MathF.Max(4.0f, horizDist * diveSlope);
 				float targetY = MathF.Min(earlyFloorY - 1.5f, playerPos.Y - diveDrop);
-				_movement.DesiredPosition = new Vector3(touchXZ.X, targetY, touchXZ.Z);
+				float aglEst = MathF.Max(0f, playerPos.Y - earlyFloorY);
+				float horizPull = aglEst > MathF.Max(1.0f, horizDist * 0.52f)
+					? Math.Clamp(horizDist / MathF.Max(aglEst * 1.65f, 1.0f), 0.30f, 1.0f)
+					: 1.0f;
+				float aimX = playerPos.X + (touchXZ.X - playerPos.X) * horizPull;
+				float aimZ = playerPos.Z + (touchXZ.Z - playerPos.Z) * horizPull;
+				_movement.DesiredPosition = new Vector3(aimX, targetY, aimZ);
 				_movement.UseCustomWalkVector = false;
 				return PathTelemetryRecorder.LandingFlagBits.EarlyTouchdown;
 			}

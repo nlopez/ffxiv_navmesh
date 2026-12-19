@@ -118,15 +118,25 @@ public static class PathInvariants
         for (int i = 0; i <= flightEndIdx; ++i)
             flightPts.Add(waypoints[i].Position);
 
+        var flightEndPos = flightPts[^1];
+
         // Compute ground start/goal flags once for LOS & approach checks
         var groundStart = query.FindNearestPointOnMesh(from, halfExtentXZ: 2.0f, halfExtentY: 2.0f, allowUnreachable: true);
         bool startIsGround = groundStart.HasValue && Vector3.Distance(groundStart.Value, from) <= 2.5f;
-        var groundGoal = query.FindNearestPointOnMesh(to, halfExtentXZ: 2.0f, halfExtentY: 2.0f, allowUnreachable: true);
-        bool endIsGround = groundGoal.HasValue && Vector3.Distance(groundGoal.Value, to) <= 2.5f;
+        bool endIsGround;
+        if (report.HasLandingTransition)
+        {
+            endIsGround = true;
+        }
+        else
+        {
+            var groundGoal = query.FindNearestPointOnMesh(flightEndPos, halfExtentXZ: 2.0f, halfExtentY: 2.0f, allowUnreachable: true);
+            endIsGround = groundGoal.HasValue && Vector3.Distance(groundGoal.Value, flightEndPos) <= 2.5f;
+        }
 
         // Compute LOS and interior ESDF/solid checks on flight polyline
         var (brokenCount, minEsdf, hitSolidInterior) = EvaluatePolylineClearance(
-            mesh, query, volume, flightPts, from, to, startIsGround, endIsGround, recordCollision: true);
+            mesh, query, volume, flightPts, from, flightEndPos, startIsGround, endIsGround, recordCollision: true);
 
         report.LosBrokenSegments = brokenCount;
         report.MinFlightEsdf = minEsdf;
@@ -148,8 +158,32 @@ public static class PathInvariants
         // Compare against rawPoints if provided
         if (rawPoints != null && rawPoints.Count >= 2)
         {
+            IReadOnlyList<Vector3> rawFlightPts = rawPoints;
+            if (report.HasLandingTransition)
+            {
+                int bestIdx = rawPoints.Count - 1;
+                float bestDistSq = float.MaxValue;
+                for (int i = 0; i < rawPoints.Count; ++i)
+                {
+                    float dSq = Vector3.DistanceSquared(rawPoints[i], flightEndPos);
+                    if (dSq < bestDistSq)
+                    {
+                        bestDistSq = dSq;
+                        bestIdx = i;
+                    }
+                }
+
+                if (bestIdx >= 1 && bestIdx < rawPoints.Count - 1)
+                {
+                    var sliced = new List<Vector3>(bestIdx + 1);
+                    for (int i = 0; i <= bestIdx; ++i)
+                        sliced.Add(rawPoints[i]);
+                    rawFlightPts = sliced;
+                }
+            }
+
             var (rawBroken, rawMinEsdf, _) = EvaluatePolylineClearance(
-                mesh, query, volume, rawPoints, from, to, startIsGround, endIsGround, recordCollision: false);
+                mesh, query, volume, rawFlightPts, from, flightEndPos, startIsGround, endIsGround, recordCollision: false);
             report.RawLosBrokenSegments = rawBroken;
 
             bool smoothBrokeLos = rawBroken == 0 && brokenCount > 0;

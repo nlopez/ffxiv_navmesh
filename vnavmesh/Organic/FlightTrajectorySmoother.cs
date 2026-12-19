@@ -452,11 +452,21 @@ public static class FlightTrajectorySmoother
         while (pts.Count >= 3)
         {
             var last = pts[^2];
-            if (FlatDist(last, b) >= 5.5f || last.Y <= b.Y + 1.25f)
+            float lastXZ = FlatDist(last, b);
+            bool closeOverhead = lastXZ < 5.5f && last.Y > b.Y + 1.25f;
+            bool steepHighElbow = lastXZ < 12.0f && last.Y > b.Y + 2.5f && (last.Y - b.Y) / MathF.Max(lastXZ, 0.1f) > 0.55f;
+            if (!closeOverhead && !steepHighElbow)
                 break;
 
             var prev = pts[^3];
             var prevCheck = pts.Count == 3 ? startAnchor : prev;
+
+            if (TryBuildTwoStageLandingDescent(volume, esdf, prev, prevCheck, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var elbowMid, out var elbowLower))
+            {
+                pts[^2] = elbowMid;
+                pts.Insert(pts.Count - 1, elbowLower);
+                return;
+            }
 
             if (FlatDist(prev, b) > 6.0f
                 && TryFindLandingFlarePoint(volume, esdf, prev, prevCheck, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var flareCand))
@@ -486,8 +496,106 @@ public static class FlightTrajectorySmoother
 
         var a = pts[^2];
         var aCheck = pts.Count == 2 ? startAnchor : a;
-        if (TryFindLandingFlarePoint(volume, esdf, a, aCheck, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var cand))
+        if (TryBuildTwoStageLandingDescent(volume, esdf, a, aCheck, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var twoMid, out var twoLower))
+        {
+            pts.Insert(pts.Count - 1, twoMid);
+            pts.Insert(pts.Count - 1, twoLower);
+        }
+        else if (TryFindLandingFlarePoint(volume, esdf, a, aCheck, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var cand))
+        {
             pts.Insert(pts.Count - 1, cand);
+        }
+    }
+
+    private static bool TryBuildTwoStageLandingDescent(
+        VoxelMap volume,
+        Gpu.EsdfField? esdf,
+        Vector3 a,
+        Vector3 aCheck,
+        Vector3 startPos,
+        bool startIsGround,
+        Vector3 b,
+        Vector3 endAnchor,
+        Vector3? avoidCenter,
+        float avoidRadius,
+        float floorY,
+        float endD2,
+        Func<Vector3, float, bool>? isWalkableLandingFloor,
+        out Vector3 midPoint,
+        out Vector3 lowerFlarePoint)
+    {
+        midPoint = default;
+        lowerFlarePoint = default;
+
+        float segXZ = FlatDist(a, b);
+        if (segXZ <= 10.0f)
+            return false;
+
+        float dy = a.Y - b.Y;
+        if (dy <= 5.5f && dy / segXZ <= 0.42f)
+            return false;
+
+        float upperBack = MathF.Min(Math.Clamp(segXZ * 0.55f, 10.5f, 16.0f), segXZ * 0.85f);
+        float frac = upperBack / segXZ;
+        float px = b.X + (a.X - b.X) * frac;
+        float pz = b.Z + (a.Z - b.Z) * frac;
+        float chordY = b.Y + dy * frac;
+
+        ReadOnlySpan<float> candidateHeights =
+        [
+            b.Y + Math.Clamp(upperBack * 0.32f, 3.2f, 6.2f),
+            b.Y + Math.Clamp(upperBack * 0.42f, 4.5f, 8.0f),
+            MathF.Min(chordY - 0.5f, b.Y + 10.0f),
+        ];
+
+        bool hasFallback = false;
+        Vector3 fallbackMid = default;
+        Vector3 fallbackLower = default;
+
+        for (int i = 0; i < candidateHeights.Length; ++i)
+        {
+            float y = candidateHeights[i];
+            if (y >= chordY - 0.25f || y <= b.Y + 2.5f)
+                continue;
+
+            var mid = new Vector3(px, y, pz);
+            if (!IsEmpty(volume, mid)
+                || !HasClearLine(volume, aCheck, mid, avoidCenter, avoidRadius)
+                || !HasSafeApproachClearance(esdf, aCheck, mid, startPos, startIsGround, b, goalIsGround: true))
+            {
+                continue;
+            }
+
+            bool flightClear = HasFlightClearLine(volume, aCheck, mid, avoidCenter, avoidRadius);
+            if (!flightClear && !HasEmptyInteriorSamples(volume, aCheck, mid, startPos, startIsGround, b, goalIsGround: true))
+                continue;
+
+            if (!TryFindLandingFlarePoint(volume, esdf, mid, mid, startPos, startIsGround, b, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, out var lowerFlare))
+                continue;
+
+            if (flightClear)
+            {
+                midPoint = mid;
+                lowerFlarePoint = lowerFlare;
+                return true;
+            }
+
+            if (!hasFallback)
+            {
+                hasFallback = true;
+                fallbackMid = mid;
+                fallbackLower = lowerFlare;
+            }
+        }
+
+        if (hasFallback)
+        {
+            midPoint = fallbackMid;
+            lowerFlarePoint = fallbackLower;
+            return true;
+        }
+
+        return false;
     }
 
     private static bool TryFindLandingFlarePoint(
