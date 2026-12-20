@@ -18,7 +18,8 @@ public static class HomotopySampler
         DtFindPathOption opt,
         in OrganicConfigSnapshot cfg,
         float? cameraForwardYaw,
-        Random rng)
+        Random rng,
+        bool avoidLedgeDrops = false)
     {
         var path1 = new List<long>();
         query.FindPath(startRef, endRef, startPos, endPos, pass1Filter, ref path1, opt);
@@ -39,6 +40,9 @@ public static class HomotopySampler
         query.FindPath(startRef, endRef, startPos, endPos, pass2Filter, ref path2, opt);
 
         if (path2.Count == 0 || path2[^1] != path1[^1])
+            return path1;
+
+        if (avoidLedgeDrops && !ContainsOneWayLedgeDrop(nav, path1) && ContainsOneWayLedgeDrop(nav, path2))
             return path1;
 
         var pts2 = MeasureTrueCorridor(query, nav, path2, startPos, endPos, out float len2, out float heading2);
@@ -70,6 +74,27 @@ public static class HomotopySampler
         float prob2 = w2 / (w1 + w2);
 
         return rng.NextSingle() < prob2 ? path2 : path1;
+    }
+
+    private static bool ContainsOneWayLedgeDrop(DtNavMesh nav, List<long> path)
+    {
+        for (int i = 0; i < path.Count; ++i)
+        {
+            long r = path[i];
+            if (r == 0 || nav.GetTileAndPolyByRef(r, out var tile, out var poly).Failed())
+                continue;
+            if (poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+                continue;
+            if (tile.data?.header == null || tile.data.offMeshCons == null)
+                continue;
+            int ci = poly.index - tile.data.header.offMeshBase;
+            if ((uint)ci >= (uint)tile.data.offMeshCons.Length)
+                continue;
+            var con = tile.data.offMeshCons[ci];
+            if (NavmeshQuery.IsOneWayLedgeDrop(tile, poly, con.pos[0], con.pos[1]))
+                return true;
+        }
+        return false;
     }
 
     private static HashSet<long> CollectOneRingCorridor(DtNavMesh nav, List<long> path, long startRef, long endRef)

@@ -66,6 +66,52 @@ public class NavmeshQuery
 		}
 	}
 
+	public static bool IsOneWayLedgeDrop(DtMeshTile? tile, DtPoly? poly, RcVec3f pa, RcVec3f pb)
+	{
+		if (tile?.data?.header == null || tile.data.offMeshCons == null || poly == null)
+			return false;
+		if (poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+			return false;
+		if ((Navmesh.AreaId)poly.GetArea() != Navmesh.AreaId.Default)
+			return false;
+		int ci = poly.index - tile.data.header.offMeshBase;
+		if ((uint)ci >= (uint)tile.data.offMeshCons.Length)
+			return false;
+		if ((tile.data.offMeshCons[ci].flags & DtNavMesh.DT_OFFMESH_CON_BIDIR) != 0)
+			return false;
+		return pa.Y - pb.Y >= 0.70f;
+	}
+
+	public class FlyableLedgeDropFilter(IDtQueryFilter inner, Vector3? goalPos = null, float basePenalty = 600f, float nearGoalPenalty = 1500f, float nearGoalRadius = 12f) : IDtQueryFilter
+	{
+		private readonly IDtQueryFilter _inner = inner;
+		private readonly Vector3? _goalPos = goalPos;
+		private readonly float _basePenalty = basePenalty;
+		private readonly float _nearGoalPenalty = nearGoalPenalty;
+		private readonly float _nearGoalRadiusSq = nearGoalRadius * nearGoalRadius;
+
+		public bool PassFilter(long refs, DtMeshTile tile, DtPoly poly)
+			=> _inner.PassFilter(refs, tile, poly);
+
+		public float GetCost(RcVec3f pa, RcVec3f pb, long prevRef, DtMeshTile prevTile, DtPoly prevPoly, long curRef, DtMeshTile curTile, DtPoly curPoly, long nextRef, DtMeshTile nextTile, DtPoly nextPoly)
+		{
+			float cost = _inner.GetCost(pa, pb, prevRef, prevTile, prevPoly, curRef, curTile, curPoly, nextRef, nextTile, nextPoly);
+			if (IsOneWayLedgeDrop(curTile, curPoly, pa, pb))
+			{
+				float penalty = _basePenalty;
+				if (_goalPos.HasValue)
+				{
+					float dx = pb.X - _goalPos.Value.X;
+					float dz = pb.Z - _goalPos.Value.Z;
+					if (dx * dx + dz * dz <= _nearGoalRadiusSq)
+						penalty = _nearGoalPenalty;
+				}
+				return cost + penalty;
+			}
+			return cost;
+		}
+	}
+
 	// rejects any polys that intersect a circle XZ. start/end must be outside or FindPath fails
 	public class AvoidRadiusFilter(Vector3 center, float radius) : TeleportAwareFilter
 	{
@@ -135,6 +181,7 @@ public class NavmeshQuery
 	private readonly IDtQueryFilter _filter = new DtQueryDefaultFilter();
 	private readonly IDtQueryFilter _pathFilter = new TeleportAwareFilter();
 	private readonly IDtQueryFilter _reachableFilter = new FloodFillAwareFilter();
+	private readonly IDtQueryFilter _groundTailFilter;
 
 	public List<long> LastPath => _lastPath;
 	private List<long> _lastPath = [];
@@ -150,6 +197,7 @@ public class NavmeshQuery
 		Esdf = navmesh.Esdf;
 		if (navmesh.Volume != null)
 			VolumeQuery = new(navmesh.Volume);
+		_groundTailFilter = VolumeQuery != null ? new FlyableLedgeDropFilter(_reachableFilter) : _reachableFilter;
 	}
 
 	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
@@ -192,12 +240,16 @@ public class NavmeshQuery
 		var opt = new DtFindPathOption(effectiveRange > 0 ? new GoalRadiusHeuristic(effectiveRange) : DtDefaultQueryHeuristic.Default, useRaycast ? DtFindPathOptions.DT_FINDPATH_ANY_ANGLE : 0, useRaycast ? float.MaxValue : 0);
 		var endPos = targetPos.SystemToRecast();
 
+		bool avoidLedgeDrops = VolumeQuery != null;
+		if (avoidLedgeDrops)
+			filter = new FlyableLedgeDropFilter(filter, targetPos);
+
 		if (cfg.EnableOrganicMovement)
 		{
 			var simplex = Organic.RotatedSimplexField.CreateRandom(rng, cfg.SimplexWavelength);
 			var phero = Pheromones.CreateSnapshot(cfg.PheromoneDecaySeconds);
 			var organicFilter = new Organic.OrganicQueryFilter(filter, cfg, simplex, phero);
-			var corridor = Organic.HomotopySampler.FindCorridor(MeshQuery, startRef, endRef, from.SystemToRecast(), endPos, organicFilter, opt, cfg, cameraForwardYaw, rng);
+			var corridor = Organic.HomotopySampler.FindCorridor(MeshQuery, startRef, endRef, from.SystemToRecast(), endPos, organicFilter, opt, cfg, cameraForwardYaw, rng, avoidLedgeDrops);
 			_lastPath.AddRange(corridor);
 		}
 		else
@@ -1382,7 +1434,7 @@ public class NavmeshQuery
 		{
 			var fromOnMesh = fromRc.RecastToSystem();
 			corridor.Clear();
-			MeshQuery.FindPath(fromRef, walkGoalRef, fromRc, walkGoalRc, _reachableFilter, ref corridor, opt);
+			MeshQuery.FindPath(fromRef, walkGoalRef, fromRc, walkGoalRc, _groundTailFilter, ref corridor, opt);
 			if (corridor.Count > 0 && corridor[^1] == walkGoalRef)
 			{
 				straight.Clear();
@@ -1464,7 +1516,7 @@ public class NavmeshQuery
 						continue;
 
 					corridor.Clear();
-					MeshQuery.FindPath(landRef, goalRef, landRc, goalRc, _reachableFilter, ref corridor, opt);
+					MeshQuery.FindPath(landRef, goalRef, landRc, goalRc, _groundTailFilter, ref corridor, opt);
 					if (corridor.Count == 0 || corridor[^1] != goalRef)
 						continue;
 
@@ -1935,7 +1987,7 @@ public class NavmeshQuery
 				continue;
 
 			corridor.Clear();
-			MeshQuery.FindPath(landRef, walkGoalRef, landRc, walkGoalRc, _reachableFilter, ref corridor, opt);
+			MeshQuery.FindPath(landRef, walkGoalRef, landRc, walkGoalRc, _groundTailFilter, ref corridor, opt);
 			if (corridor.Count == 0 || corridor[^1] != walkGoalRef)
 				continue;
 

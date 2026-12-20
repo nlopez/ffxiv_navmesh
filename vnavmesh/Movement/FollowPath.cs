@@ -55,6 +55,12 @@ public class FollowPath : IDisposable
 	private bool _earlyTouchdownCommitted;
 	private float _committedEarlyFloorY;
 
+	private bool _startedGroundPathGrounded;
+	private float _postGroundStopWatchSec;
+	private Vector3 _postGroundStopOrigin;
+	private Vector3 _postGroundStopFloor;
+	private float _accidentalFlightLandSec;
+
 	private float _telemetrySampleAccum;
 	private float _telemetryPostPathSec;
 	private byte _lastTelemetryLandingFlags;
@@ -173,6 +179,9 @@ public class FollowPath : IDisposable
 			});
 			Service.Telemetry.TryAutoDump(_manager, this, "landing_timeout");
 		}
+
+		bool hadWaypoints = Waypoints.Count > 0;
+		bool wasGroundPath = IgnoreDeltaY && _startedGroundPathGrounded;
 
 		while (Waypoints.Count > 0)
 		{
@@ -293,12 +302,20 @@ public class FollowPath : IDisposable
 
 		if (Waypoints.Count == 0)
 		{
+			if (hadWaypoints && wasGroundPath)
+				TryArmPostGroundStopAirborneWatch(player.Position);
+
 			float speed3D = posPreviousFrame.HasValue ? Vector3.Distance(player.Position, posPreviousFrame.Value) / dt : 0f;
 			posPreviousFrame = player.Position;
-			_movement.Enabled = _camera.Enabled = false;
-			_movement.UseCustomWalkVector = false;
+			bool recoveringFlight = UpdateAccidentalFlightRecovery(dt, player.Position, inFlight, isDiving, isJumping);
+			_camera.Enabled = false;
 			_camera.SpeedH = _camera.SpeedV = default;
-			_movement.DesiredPosition = player.Position;
+			_movement.UseCustomWalkVector = false;
+			if (!recoveringFlight)
+			{
+				_movement.Enabled = false;
+				_movement.DesiredPosition = player.Position;
+			}
 			_steering.Reset();
 			_millisecondsWithNoSignificantMovement = 0;
 			_stuckAnchorPos = null;
@@ -313,6 +330,7 @@ public class FollowPath : IDisposable
 			_arrivalRelocationCount = 0;
 			_arrivalRelocationCooldown = 0f;
 			_arrivalCheckAccum = 0f;
+			_startedGroundPathGrounded = false;
 			ResetLandingState();
 			UpdateSharedState(false);
 
@@ -720,6 +738,100 @@ public class FollowPath : IDisposable
 		return true;
 	}
 
+	private void TryArmPostGroundStopAirborneWatch(Vector3 playerPos)
+	{
+		if (_manager.Navmesh?.Volume == null || _manager.Query == null)
+			return;
+		if (!Service.Condition[ConditionFlag.Mounted] || Service.Condition[ConditionFlag.Diving])
+			return;
+		if (Service.Condition.Any(ConditionFlag.Jumping, ConditionFlag.Jumping61))
+			return;
+
+		var floor = _manager.Query.FindNearestPointOnMesh(playerPos, halfExtentXZ: 1.5f, halfExtentY: 8.0f, allowUnreachable: true);
+		if (!floor.HasValue || FlatDist(playerPos, floor.Value) > 1.5f)
+			return;
+
+		float agl = playerPos.Y - floor.Value.Y;
+		if (Service.Condition[ConditionFlag.InFlight] && agl is >= 0.15f and <= 6.0f)
+		{
+			_accidentalFlightLandSec = 1.5f;
+			_postGroundStopFloor = floor.Value;
+			_postGroundStopOrigin = playerPos;
+			_telemetryPostPathSec = MathF.Max(_telemetryPostPathSec, 2.5f);
+			Service.Telemetry.RecordEvent("follow.accidental_flight_touchdown", new()
+			{
+				["pos"] = PathTelemetryRecorder.V3(playerPos),
+				["floorPos"] = PathTelemetryRecorder.V3(floor.Value),
+				["stopOrigin"] = PathTelemetryRecorder.V3(playerPos),
+				["immediate"] = true,
+			});
+		}
+		else if (!Service.Condition[ConditionFlag.InFlight] && agl is >= 0.35f and <= 6.0f)
+		{
+			_postGroundStopWatchSec = 1.0f;
+			_postGroundStopOrigin = playerPos;
+			_postGroundStopFloor = floor.Value;
+			_telemetryPostPathSec = MathF.Max(_telemetryPostPathSec, 2.5f);
+		}
+	}
+
+	private bool UpdateAccidentalFlightRecovery(float dt, Vector3 playerPos, bool inFlight, bool isDiving, bool isJumping)
+	{
+		bool mounted = Service.Condition[ConditionFlag.Mounted];
+		if (_accidentalFlightLandSec > 0f)
+		{
+			_accidentalFlightLandSec = MathF.Max(0f, _accidentalFlightLandSec - dt);
+			if (!inFlight || !mounted || isDiving || _movement.UserInput || _accidentalFlightLandSec <= 0f)
+			{
+				_accidentalFlightLandSec = 0f;
+				return false;
+			}
+
+			var touchPos = _manager.Query?.FindNearestPointOnMesh(playerPos, halfExtentXZ: 1.5f, halfExtentY: 8.0f, allowUnreachable: true) ?? _postGroundStopFloor;
+			_movement.Enabled = MovementAllowed;
+			_movement.UseCustomWalkVector = false;
+			_movement.DesiredPosition = new Vector3(touchPos.X, MathF.Min(touchPos.Y - 1.5f, playerPos.Y - 1.5f), touchPos.Z);
+			return true;
+		}
+
+		if (_postGroundStopWatchSec > 0f)
+		{
+			_postGroundStopWatchSec = MathF.Max(0f, _postGroundStopWatchSec - dt);
+			if (!mounted || isDiving || isJumping || FlatDist(playerPos, _postGroundStopOrigin) > 1.25f || playerPos.Y > _postGroundStopOrigin.Y + 0.30f)
+			{
+				_postGroundStopWatchSec = 0f;
+				return false;
+			}
+
+			if (inFlight)
+			{
+				var touchPos = _manager.Query?.FindNearestPointOnMesh(playerPos, halfExtentXZ: 1.5f, halfExtentY: 8.0f, allowUnreachable: true) ?? _postGroundStopFloor;
+				float agl = playerPos.Y - touchPos.Y;
+				if (agl is >= 0.15f and <= 6.0f)
+				{
+					_postGroundStopWatchSec = 0f;
+					_accidentalFlightLandSec = 1.5f;
+					_postGroundStopFloor = touchPos;
+					_telemetryPostPathSec = MathF.Max(_telemetryPostPathSec, 2.5f);
+					Service.Telemetry.RecordEvent("follow.accidental_flight_touchdown", new()
+					{
+						["pos"] = PathTelemetryRecorder.V3(playerPos),
+						["floorPos"] = PathTelemetryRecorder.V3(touchPos),
+						["stopOrigin"] = PathTelemetryRecorder.V3(_postGroundStopOrigin),
+						["immediate"] = false,
+					});
+					_movement.Enabled = MovementAllowed;
+					_movement.UseCustomWalkVector = false;
+					_movement.DesiredPosition = new Vector3(touchPos.X, MathF.Min(touchPos.Y - 1.5f, playerPos.Y - 1.5f), touchPos.Z);
+					return true;
+				}
+				_postGroundStopWatchSec = 0f;
+			}
+		}
+
+		return false;
+	}
+
 	private void ResetLandingState()
 	{
 		_cachedLandingTargetPos = null;
@@ -1027,6 +1139,17 @@ public class FollowPath : IDisposable
 			}
 		}
 
+		if (IgnoreDeltaY && inFlight && !isDiving && !landingTimedOut)
+		{
+			var underFloor = _manager.Query?.FindNearestPointOnMesh(playerPos, halfExtentXZ: 1.0f, halfExtentY: 6.0f, allowUnreachable: true);
+			if (underFloor.HasValue && FlatDist(playerPos, underFloor.Value) <= 1.0f && playerPos.Y - underFloor.Value.Y is >= 0.05f and <= 6.0f)
+			{
+				_movement.DesiredPosition = new Vector3(_movement.DesiredPosition.X, MathF.Min(_movement.DesiredPosition.Y, underFloor.Value.Y - 1.0f), _movement.DesiredPosition.Z);
+				_movement.UseCustomWalkVector = false;
+				return PathTelemetryRecorder.LandingFlagBits.EarlyTouchdown;
+			}
+		}
+
 		return 0;
 	}
 
@@ -1153,13 +1276,17 @@ public class FollowPath : IDisposable
 
 	public void Stop()
 	{
-		if (Waypoints.Count > 0)
+		bool hadWaypoints = Waypoints.Count > 0;
+		bool wasGroundPath = IgnoreDeltaY && _startedGroundPathGrounded;
+		var playerPos = Service.ObjectTable.LocalPlayer?.Position;
+
+		if (hadWaypoints)
 		{
 			Service.Telemetry.RecordEvent("follow.stop", new()
 			{
 				["remainingWaypoints"] = Waypoints.Count,
 				["ignoreDeltaY"] = IgnoreDeltaY,
-				["pos"] = PathTelemetryRecorder.V3(Service.ObjectTable.LocalPlayer?.Position),
+				["pos"] = PathTelemetryRecorder.V3(playerPos),
 				["inFlight"] = Service.Condition[ConditionFlag.InFlight],
 			});
 			_telemetryPostPathSec = 5.0f;
@@ -1183,8 +1310,14 @@ public class FollowPath : IDisposable
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0f;
+		_startedGroundPathGrounded = false;
+		_postGroundStopWatchSec = 0f;
+		_accidentalFlightLandSec = 0f;
 		ResetLandingState();
 		Waypoints.Clear();
+
+		if (hadWaypoints && wasGroundPath && playerPos.HasValue)
+			TryArmPostGroundStopAirborneWatch(playerPos.Value);
 	}
 
 	private unsafe void ExecuteJump()
@@ -1249,6 +1382,9 @@ public class FollowPath : IDisposable
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0.25f;
+		_startedGroundPathGrounded = ignoreDeltaY && !Service.Condition[ConditionFlag.InFlight] && !Service.Condition[ConditionFlag.Diving];
+		_postGroundStopWatchSec = 0f;
+		_accidentalFlightLandSec = 0f;
 		ResetLandingState();
 		Waypoints = waypoints;
 		IgnoreDeltaY = ignoreDeltaY;
@@ -1282,6 +1418,9 @@ public class FollowPath : IDisposable
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0f;
+		_startedGroundPathGrounded = false;
+		_postGroundStopWatchSec = 0f;
+		_accidentalFlightLandSec = 0f;
 		ResetLandingState();
 		Waypoints.Clear();
 	}
