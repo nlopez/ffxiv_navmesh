@@ -1035,6 +1035,26 @@ public class FollowPath : IDisposable
 		return VoxelSearch.FlightLineOfSight(volume, from, to);
 	}
 
+	private static bool HasClearVerticalDescentRay(VoxelMap? volume, Vector3 from, Vector3 to)
+	{
+		if (volume == null)
+			return true;
+
+		var (va, ea) = volume.FindLeafVoxel(from);
+		var (vb, eb) = volume.FindLeafVoxel(to);
+		if (va == VoxelMap.InvalidVoxel || !ea || vb == VoxelMap.InvalidVoxel || !eb)
+			return true;
+
+		try
+		{
+			return VoxelSearch.LineOfSight(volume, va, vb, from, to);
+		}
+		catch
+		{
+			return true;
+		}
+	}
+
 	private bool HasClearGroundLosToNext(Vector3 from, Vector3 to, bool isJumping = false)
 	{
 		if (_steeringNavQuery == null)
@@ -1274,7 +1294,9 @@ public class FollowPath : IDisposable
 		var touchXZ = landingTransitionIdx >= 0 ? targetPos : (landingFloorPos ?? targetPos);
 		float horizDist = FlatDist(playerPos, targetPos);
 
-		if (horizDist <= 1.8f && AreWaypointsNearTargetUpTo(targetIdx, targetPos))
+		bool closeClear = playerPos.Y - targetPos.Y <= 6.0f
+			|| HasClearVerticalDescentRay(_manager.Navmesh?.Volume, playerPos, new Vector3(touchXZ.X, touchXZ.Y + 2.2f, touchXZ.Z));
+		if (horizDist <= 1.8f && AreWaypointsNearTargetUpTo(targetIdx, targetPos) && closeClear)
 		{
 			if (targetIdx > 0)
 			{

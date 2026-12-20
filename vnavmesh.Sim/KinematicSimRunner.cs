@@ -174,7 +174,7 @@ public static class KinematicSimRunner
                         remaining.Clear();
                         break;
                     }
-                    if (!inFlight && dXZ <= ArrivalTolerance && MathF.Abs(pos.Y - wp.Position.Y) <= 1.5f)
+                    if (!inFlight && dXZ <= ArrivalTolerance && MathF.Abs(pos.Y - wp.Position.Y) <= (goalIsGround ? 2.6f : 1.5f))
                     {
                         remaining.Clear();
                         break;
@@ -191,7 +191,23 @@ public static class KinematicSimRunner
                         continue;
                     }
                 }
-                else if (d3 <= popTol || (inFlight && dXZ <= 1.5f && MathF.Abs(pos.Y - wp.Position.Y) <= 2.2f))
+                else if (inFlight)
+                {
+                    if (d3 <= 1.25f || (dXZ <= 1.0f && MathF.Abs(pos.Y - wp.Position.Y) <= 1.5f))
+                    {
+                        remaining.RemoveAt(0);
+                        continue;
+                    }
+                    if ((d3 <= popTol || (dXZ <= 1.5f && MathF.Abs(pos.Y - wp.Position.Y) <= 2.2f))
+                        && remaining.Count >= 2
+                        && remaining[1].Type == Navmesh.Navmesh.AreaId.Default
+                        && HasClearFlightLos(volume, pos, remaining[1].Position))
+                    {
+                        remaining.RemoveAt(0);
+                        continue;
+                    }
+                }
+                else if (d3 <= popTol)
                 {
                     remaining.RemoveAt(0);
                     continue;
@@ -249,7 +265,7 @@ public static class KinematicSimRunner
                 hasLandingTransition = landingIdx >= 0;
             }
 
-            bool needsLanding = goalIsGround || hasLandingTransition;
+            bool needsLanding = (goalIsGround || hasLandingTransition) && FindPortalTransitionIndex(remaining) < 0;
 
             // Check touchdown condition when flying near walkable floor
             if (inFlight && tookOff && takeoffTimer >= TakeoffLiftSec * 0.5f && needsLanding
@@ -257,7 +273,8 @@ public static class KinematicSimRunner
             {
                 int targetIdx = landingIdx >= 0 && landingIdx < remaining.Count ? landingIdx : remaining.Count - 1;
                 float horizToTarget = FlatDist(pos, remaining[targetIdx].Position);
-                if (horizToTarget <= 7.8f || earlyTouchdownCommitted)
+                if ((horizToTarget <= 7.8f || earlyTouchdownCommitted)
+                    && MathF.Abs(floorBelowY.Value - remaining[targetIdx].Position.Y) <= 4.0f)
                 {
                     inFlight = false;
                     touchedDownForFinal = true;
@@ -278,7 +295,9 @@ public static class KinematicSimRunner
                 var touchXZ = landingIdx >= 0 ? targetPos : (landingFloorPos ?? targetPos);
                 float horizDist = FlatDist(pos, targetPos);
 
-                if (horizDist <= 1.8f && AreWaypointsNearTargetUpTo(remaining, targetIdx, targetPos))
+                bool closeClear = pos.Y - targetPos.Y <= 6.0f
+                    || HasClearVerticalDescentRay(volume, pos, new Vector3(touchXZ.X, touchXZ.Y + 2.2f, touchXZ.Z));
+                if (horizDist <= 1.8f && AreWaypointsNearTargetUpTo(remaining, targetIdx, targetPos) && closeClear)
                 {
                     if (targetIdx > 0)
                     {
@@ -400,11 +419,28 @@ public static class KinematicSimRunner
             // Prevent sinking below walkable floor during flight touchdown
             if (inFlight && floorBelowY.HasValue && candPos.Y < floorBelowY.Value && agl <= 3.0f)
             {
-                candPos.Y = floorBelowY.Value;
-                if (needsLanding)
+                bool divingThroughWaterSurface =
+                    !committingTouchdown
+                    && !float.IsNaN(mesh.DiveCeilingY)
+                    && floorBelowY.Value > mesh.DiveCeilingY + 5.0f
+                    && (remaining[0].Position.Y < floorBelowY.Value - 1.5f
+                        || desiredTarget.Y < floorBelowY.Value - 1.5f
+                        || remaining[^1].Position.Y < mesh.DiveCeilingY);
+                bool solidBelow = volume != null && !volume.FindLeafVoxel(candPos).empty;
+                if (!divingThroughWaterSurface || solidBelow)
                 {
-                    inFlight = false;
-                    touchedDownForFinal = true;
+                    candPos.Y = floorBelowY.Value;
+                    if (needsLanding)
+                    {
+                        int targetIdx = landingIdx >= 0 && landingIdx < remaining.Count ? landingIdx : remaining.Count - 1;
+                        float horizToTarget = FlatDist(candPos, remaining[targetIdx].Position);
+                        if ((horizToTarget <= 7.8f || earlyTouchdownCommitted || committingTouchdown)
+                            && MathF.Abs(floorBelowY.Value - remaining[targetIdx].Position.Y) <= 4.0f)
+                        {
+                            inFlight = false;
+                            touchedDownForFinal = true;
+                        }
+                    }
                 }
             }
 
@@ -631,6 +667,48 @@ public static class KinematicSimRunner
                 return i;
         }
         return -1;
+    }
+
+    private static int FindPortalTransitionIndex(IReadOnlyList<Waypoint> waypoints)
+    {
+        for (int i = 0; i < waypoints.Count; ++i)
+        {
+            if (waypoints[i].Type == Navmesh.Navmesh.AreaId.PortalTransition)
+                return i;
+        }
+        return -1;
+    }
+
+    private static bool HasClearFlightLos(VoxelMap? volume, Vector3 from, Vector3 to)
+    {
+        if (volume == null)
+            return true;
+
+        var leaf = volume.FindLeafVoxel(from);
+        if (leaf.voxel == VoxelMap.InvalidVoxel || !leaf.empty)
+            return true;
+
+        return VoxelSearch.FlightLineOfSight(volume, from, to);
+    }
+
+    private static bool HasClearVerticalDescentRay(VoxelMap? volume, Vector3 from, Vector3 to)
+    {
+        if (volume == null)
+            return true;
+
+        var (va, ea) = volume.FindLeafVoxel(from);
+        var (vb, eb) = volume.FindLeafVoxel(to);
+        if (va == VoxelMap.InvalidVoxel || !ea || vb == VoxelMap.InvalidVoxel || !eb)
+            return true;
+
+        try
+        {
+            return VoxelSearch.LineOfSight(volume, va, vb, from, to);
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     private static bool AreWaypointsNearTargetUpTo(IReadOnlyList<Waypoint> waypoints, int endIndex, Vector3 targetPos)
