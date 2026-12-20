@@ -10,6 +10,7 @@ public enum ArrivalAnchorKind : byte
     InteractableNpc = 1,
     InteractableObject = 2,
     Aetheryte = 3,
+    DestinationSpot = 4,
 }
 
 public readonly record struct ArrivalAnchorInfo(

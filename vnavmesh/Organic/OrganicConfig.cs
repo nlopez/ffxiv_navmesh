@@ -69,7 +69,7 @@ public readonly record struct OrganicConfigSnapshot(
     public bool ShouldAvoidPlayersAt(ArrivalAnchorKind kind) => kind switch
     {
         ArrivalAnchorKind.GatheringPoint => AvoidPlayersAtGatheringNodes,
-        ArrivalAnchorKind.InteractableNpc or ArrivalAnchorKind.InteractableObject or ArrivalAnchorKind.Aetheryte => AvoidPlayersAtInteractables,
+        ArrivalAnchorKind.InteractableNpc or ArrivalAnchorKind.InteractableObject or ArrivalAnchorKind.Aetheryte or ArrivalAnchorKind.DestinationSpot => AvoidPlayersAtInteractables,
         _ => false,
     };
 }

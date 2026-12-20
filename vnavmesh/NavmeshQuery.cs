@@ -203,7 +203,7 @@ public class NavmeshQuery
 	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
 		=> PathfindMeshWithMeta(from, to, useRaycast, useStringPulling, range, cancel, filter, cameraForwardYaw, avoidCenter, avoidRadius).Waypoints;
 
-	public PathQueryResult PathfindMeshWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0)
+	public PathQueryResult PathfindMeshWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0, bool isMounted = false)
 	{
 		filter ??= _pathFilter;
 		var cfg = NavRuntime.GetOrganicConfig();
@@ -215,7 +215,7 @@ public class NavmeshQuery
 		bool hasArrivalCrowd = crowdRetryLevel < 2 && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
 		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
 		{
-			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleGroundTarget(MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel);
+			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleGroundTarget(MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel, isMounted);
 		}
 
 		var startRef = FindNearestMeshPoly(from);
@@ -345,7 +345,7 @@ public class NavmeshQuery
 		UnweightedMaxSteps: 0,
 		AllowUnweightedRetry: false);
 
-	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0)
+	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0, bool isMounted = false)
 	{
 		LastVolumeStage = "";
 		LastStartVoxel = VoxelMap.InvalidVoxel;
@@ -369,7 +369,7 @@ public class NavmeshQuery
 		bool hasArrivalCrowd = crowdRetryLevel < 2 && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
 		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
 		{
-			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel);
+			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel, isMounted);
 		}
 
 		var startVoxel = FindNearestVolumeVoxel(from);

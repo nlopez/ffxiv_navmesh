@@ -216,6 +216,7 @@ public sealed class NavmeshManager : IDisposable
 			bool captureCrowd = crowdRetryLevel < 2
 				&& Service.Config.EnableOrganicMovement
 				&& (Service.Config.AvoidPlayersAtGatheringNodes || Service.Config.AvoidPlayersAtInteractables);
+			bool isMounted = Service.Condition[ConditionFlag.Mounted];
 			var crowdContext = captureCrowd
 				? Gpu.DynamicEntityCostField.CaptureArrivalCrowdContext(to, Service.Config.AvoidPlayersAtGatheringNodes, Service.Config.AvoidPlayersAtInteractables)
 				: null;
@@ -226,10 +227,10 @@ public sealed class NavmeshManager : IDisposable
 					throw new Exception($"Can't pathfind, navmesh did not build successfully");
 				Log($"Executing pathfind from {from} to {to}");
 				if (flying)
-					return Query.PathfindVolumeWithMeta(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range, crowdContext, crowdRetryLevel);
+					return Query.PathfindVolumeWithMeta(from, to, UseRaycasts, UseStringPulling, combined.Token, avoidCenter, avoidRadius, range, crowdContext, crowdRetryLevel, isMounted);
 				IDtQueryFilter? filter = avoidRadius > 0 && avoidCenter is { } center && NavmeshQuery.SegmentEntersAvoid(from, to, center, avoidRadius)
 					? new NavmeshQuery.AvoidRadiusFilter(center, avoidRadius) : null;
-				return Query.PathfindMeshWithMeta(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius, crowdContext, crowdRetryLevel);
+				return Query.PathfindMeshWithMeta(from, to, UseRaycasts, UseStringPulling, range, combined.Token, filter, cameraForwardYaw, avoidCenter, avoidRadius, crowdContext, crowdRetryLevel, isMounted);
 			}, combined.Token);
 			if (res.TargetCrowdRelocated && res.Waypoints.Count > 0)
 				RecordCrowdRelocation(to, res.Waypoints[^1].Position);

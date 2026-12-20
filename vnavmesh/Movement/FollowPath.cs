@@ -71,6 +71,7 @@ public class FollowPath : IDisposable
 	private float _originalDestRange;
 	private int _crowdRetryLevel;
 	private bool _wasCrowdRelocatedOnPath;
+	private bool _proactiveAnchorDispersed;
 	private int _arrivalRelocationCount;
 	private float _arrivalRelocationCooldown;
 	private float _arrivalCheckAccum;
@@ -327,6 +328,7 @@ public class FollowPath : IDisposable
 			_originalDestRange = 0f;
 			_crowdRetryLevel = 0;
 			_wasCrowdRelocatedOnPath = false;
+			_proactiveAnchorDispersed = false;
 			_arrivalRelocationCount = 0;
 			_arrivalRelocationCooldown = 0f;
 			_arrivalCheckAccum = 0f;
@@ -404,7 +406,8 @@ public class FollowPath : IDisposable
 			if (_arrivalRelocationCooldown > 0f)
 				_arrivalRelocationCooldown = MathF.Max(0f, _arrivalRelocationCooldown - dt);
 			_arrivalCheckAccum += dt;
-			if (_arrivalCheckAccum >= 0.25f)
+			float arrivalCheckInterval = Waypoints.Count > 0 && FlatDist(player.Position, Waypoints[^1].Position) <= 12.0f ? 0.10f : 0.25f;
+			if (_arrivalCheckAccum >= arrivalCheckInterval)
 			{
 				_arrivalCheckAccum = 0f;
 				if (TryRelocateArrivalTarget(player.Position, inFlight, isDiving, needsLanding, landingTransitionIdx, cfg))
@@ -551,13 +554,13 @@ public class FollowPath : IDisposable
 			|| _crowdRetryLevel >= 2
 			|| isDiving || !needsLanding || landingTransitionIdx >= 0
 			|| _steeringNavQuery == null || Waypoints.Count == 0
-			|| _arrivalRelocationCount >= 2 || _arrivalRelocationCooldown > 0f || _landingStallSec > 0f)
+			|| _arrivalRelocationCooldown > 0f || _landingStallSec > 0f)
 			return false;
 
 		var oldTarget = Waypoints[^1].Position;
 		bool isFlightApproach = !IgnoreDeltaY || inFlight;
 		float distToFinalXZ = FlatDist(playerPos, oldTarget);
-		float minDistXZ = isFlightApproach ? 2.2f : 1.25f;
+		float minDistXZ = isFlightApproach ? 2.2f : 0.50f;
 		if (distToFinalXZ < minDistXZ || distToFinalXZ > 45.0f)
 			return false;
 
@@ -566,26 +569,71 @@ public class FollowPath : IDisposable
 			return false;
 
 		var volume = _manager.Navmesh?.Volume;
-		if (!Organic.ArrivalDispersion.TryFindUnoccupiedArrivalSpot(
-			_steeringNavQuery,
-			_steeringNavFilter,
-			volume,
-			_manager.Navmesh?.Esdf,
-			playerPos,
-			origDest,
-			oldTarget,
-			_originalDestRange,
-			cfg,
-			anchor,
-			System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_crowdPlayerScratch),
-			Random.Shared,
-			requireFlightLandingClearance: isFlightApproach,
-			alreadyRelocated: _arrivalRelocationCount > 0,
-			out var newTarget,
-			out float clearBefore,
-			out float clearAfter,
-			crowdRetryLevel: _crowdRetryLevel))
-			return false;
+		bool isMounted = Service.Condition[ConditionFlag.Mounted];
+		bool isProactive = false;
+		Vector3 newTarget;
+		float clearBefore = 0f;
+		float clearAfter = 0f;
+
+		if (_crowdPlayerScratch.Count > 0)
+		{
+			if (_arrivalRelocationCount >= 2)
+				return false;
+
+			if (!Organic.ArrivalDispersion.TryFindUnoccupiedArrivalSpot(
+				_steeringNavQuery,
+				_steeringNavFilter,
+				volume,
+				_manager.Navmesh?.Esdf,
+				playerPos,
+				origDest,
+				oldTarget,
+				_originalDestRange,
+				cfg,
+				anchor,
+				System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_crowdPlayerScratch),
+				Random.Shared,
+				requireFlightLandingClearance: isFlightApproach,
+				alreadyRelocated: _arrivalRelocationCount > 0,
+				out newTarget,
+				out clearBefore,
+				out clearAfter,
+				crowdRetryLevel: _crowdRetryLevel,
+				isMounted: isMounted))
+				return false;
+		}
+		else
+		{
+			float minProactiveDist = isFlightApproach ? 8.0f : 6.0f;
+			if (_proactiveAnchorDispersed || _wasCrowdRelocatedOnPath || _arrivalRelocationCount != 0
+				|| anchor.Kind == ArrivalAnchorKind.DestinationSpot
+				|| !cfg.EnableArrivalDispersion || cfg.RandomnessMultiplier <= 0.01f
+				|| !cfg.ShouldAvoidPlayersAt(anchor.Kind)
+				|| _originalDestRange > 0f
+				|| FlatDist(origDest, anchor.Position) > 1.0f
+				|| FlatDist(oldTarget, origDest) >= 0.45f
+				|| distToFinalXZ < minProactiveDist || distToFinalXZ > 38.0f)
+				return false;
+
+			if (!Organic.ArrivalDispersion.TrySampleAnchorArrivalSpot(
+				_steeringNavQuery,
+				_steeringNavFilter,
+				volume,
+				_manager.Navmesh?.Esdf,
+				playerPos,
+				origDest,
+				_originalDestRange,
+				cfg,
+				anchor,
+				ReadOnlySpan<Vector3>.Empty,
+				Random.Shared,
+				requireFlightLandingClearance: isFlightApproach,
+				out newTarget,
+				crowdRetryLevel: _crowdRetryLevel))
+				return false;
+
+			isProactive = true;
+		}
 
 		var finalArea = Waypoints[^1].Type;
 		bool applied = false;
@@ -646,7 +694,7 @@ public class FollowPath : IDisposable
 			int keepIdx = -1;
 			for (int k = Waypoints.Count - 2; k >= 0; --k)
 			{
-				if (Waypoints[k].Type != Navmesh.AreaId.Default || FlatDist(Waypoints[k].Position, oldTarget) > 5.0f)
+				if (Waypoints[k].Type != Navmesh.AreaId.Default || FlatDist(Waypoints[k].Position, oldTarget) > 6.5f)
 				{
 					keepIdx = k;
 					break;
@@ -668,51 +716,38 @@ public class FollowPath : IDisposable
 				Waypoints[^1] = new Waypoint(newTarget, finalArea);
 				applied = true;
 			}
+			else if (!hasSpecialIntermediate && distToFinalXZ <= 14.0f && TryBuildGroundDetourWaypoints(playerPos, newTarget, finalArea))
+			{
+				applied = true;
+			}
+			else if (keepIdx >= 0 && FlatDist(Waypoints[keepIdx].Position, newTarget) <= 14.0f && TryBuildGroundDetourFromWaypoint(keepIdx, newTarget, finalArea))
+			{
+				applied = true;
+			}
 			else if (Waypoints.Count >= 2 && HasClearGroundLosToNext(Waypoints[^2].Position, newTarget))
 			{
 				Waypoints[^1] = new Waypoint(newTarget, finalArea);
 				applied = true;
-			}
-			else if (!hasSpecialIntermediate && distToFinalXZ <= 14.0f)
-			{
-				_steeringNavQuery.FindNearestPoly(playerPos.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long startRef, out var startRc, out _);
-				_steeringNavQuery.FindNearestPoly(newTarget.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long endRef, out var endRc, out _);
-				if (startRef != 0 && endRef != 0)
-				{
-					var polyPath = new List<long>(32);
-					var fpStatus = _steeringNavQuery.FindPath(startRef, endRef, startRc, endRc, _steeringNavFilter, ref polyPath, new DtFindPathOption(DtDefaultQueryHeuristic.Default, 0, 0));
-					if (fpStatus.Succeeded() && polyPath.Count > 0 && polyPath[^1] == endRef)
-					{
-						var straightPath = new List<DtStraightPath>(32);
-						var spStatus = _steeringNavQuery.FindStraightPath(startRc, endRc, polyPath, ref straightPath, 32, 0);
-						if (spStatus.Succeeded() && straightPath.Count > 0)
-						{
-							Waypoints.Clear();
-							for (int i = 0; i < straightPath.Count; ++i)
-							{
-								var pt = straightPath[i].pos.RecastToSystem();
-								if (i == 0 && FlatDist(pt, playerPos) < 0.25f)
-									continue;
-								Waypoints.Add(new Waypoint(pt));
-							}
-							if (Waypoints.Count == 0 || Vector3.DistanceSquared(Waypoints[^1].Position, newTarget) > 0.04f)
-								Waypoints.Add(new Waypoint(newTarget, finalArea));
-							else
-								Waypoints[^1] = new Waypoint(newTarget, finalArea);
-							applied = true;
-						}
-					}
-				}
 			}
 		}
 
 		if (!applied)
 			return false;
 
-		_arrivalRelocationCount++;
-		_arrivalRelocationCooldown = 1.5f;
-		_wasCrowdRelocatedOnPath = true;
-		_manager.RecordCrowdRelocation(origDest, newTarget);
+		if (isProactive)
+		{
+			_proactiveAnchorDispersed = true;
+			_arrivalRelocationCooldown = 0.5f;
+			_wasCrowdRelocatedOnPath = true;
+			_manager.RecordCrowdRelocation(origDest, newTarget);
+		}
+		else
+		{
+			_arrivalRelocationCount++;
+			_arrivalRelocationCooldown = 1.5f;
+			_wasCrowdRelocatedOnPath = true;
+			_manager.RecordCrowdRelocation(origDest, newTarget);
+		}
 		_cachedLandingTargetPos = null;
 		_cachedLandingTargetIsGround = false;
 		_cachedLandingFloorPos = null;
@@ -720,21 +755,113 @@ public class FollowPath : IDisposable
 		_committedEarlyFloorY = 0f;
 		EvaluateFinalLandingTarget(Waypoints[^1].Position, out _);
 
-		Service.Telemetry.RecordEvent("follow.arrival_relocate", new()
+		if (isProactive)
 		{
-			["anchorKind"] = anchor.Kind.ToString(),
-			["pos"] = PathTelemetryRecorder.V3(playerPos),
-			["anchor"] = PathTelemetryRecorder.V3(anchor.Position),
-			["anchorRadius"] = PathTelemetryRecorder.R3(anchor.HitboxRadius),
-			["oldTarget"] = PathTelemetryRecorder.V3(oldTarget),
-			["newTarget"] = PathTelemetryRecorder.V3(newTarget),
-			["otherPlayers"] = _crowdPlayerScratch.Count,
-			["clearanceBefore"] = PathTelemetryRecorder.R3(clearBefore),
-			["clearanceAfter"] = PathTelemetryRecorder.R3(clearAfter),
-			["isFlight"] = isFlightApproach,
-			["relocationCount"] = _arrivalRelocationCount,
-			["crowdRetryLevel"] = _crowdRetryLevel,
-		});
+			Service.Telemetry.RecordEvent("follow.arrival_disperse", new()
+			{
+				["anchorKind"] = anchor.Kind.ToString(),
+				["pos"] = PathTelemetryRecorder.V3(playerPos),
+				["anchor"] = PathTelemetryRecorder.V3(anchor.Position),
+				["anchorRadius"] = PathTelemetryRecorder.R3(anchor.HitboxRadius),
+				["oldTarget"] = PathTelemetryRecorder.V3(oldTarget),
+				["newTarget"] = PathTelemetryRecorder.V3(newTarget),
+				["isFlight"] = isFlightApproach,
+				["crowdRetryLevel"] = _crowdRetryLevel,
+			});
+		}
+		else
+		{
+			Service.Telemetry.RecordEvent("follow.arrival_relocate", new()
+			{
+				["anchorKind"] = anchor.Kind.ToString(),
+				["pos"] = PathTelemetryRecorder.V3(playerPos),
+				["anchor"] = PathTelemetryRecorder.V3(anchor.Position),
+				["anchorRadius"] = PathTelemetryRecorder.R3(anchor.HitboxRadius),
+				["oldTarget"] = PathTelemetryRecorder.V3(oldTarget),
+				["newTarget"] = PathTelemetryRecorder.V3(newTarget),
+				["otherPlayers"] = _crowdPlayerScratch.Count,
+				["clearanceBefore"] = PathTelemetryRecorder.R3(clearBefore),
+				["clearanceAfter"] = PathTelemetryRecorder.R3(clearAfter),
+				["isFlight"] = isFlightApproach,
+				["relocationCount"] = _arrivalRelocationCount,
+				["crowdRetryLevel"] = _crowdRetryLevel,
+			});
+		}
+		return true;
+	}
+
+	private bool TryBuildGroundDetourWaypoints(Vector3 playerPos, Vector3 newTarget, Navmesh.AreaId finalArea)
+	{
+		if (_steeringNavQuery == null)
+			return false;
+
+		_steeringNavQuery.FindNearestPoly(playerPos.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long startRef, out var startRc, out _);
+		_steeringNavQuery.FindNearestPoly(newTarget.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long endRef, out var endRc, out _);
+		if (startRef == 0 || endRef == 0)
+			return false;
+
+		var polyPath = new List<long>(32);
+		var fpStatus = _steeringNavQuery.FindPath(startRef, endRef, startRc, endRc, _steeringNavFilter, ref polyPath, new DtFindPathOption(DtDefaultQueryHeuristic.Default, 0, 0));
+		if (!fpStatus.Succeeded() || polyPath.Count == 0 || polyPath[^1] != endRef)
+			return false;
+
+		var straightPath = new List<DtStraightPath>(32);
+		var spStatus = _steeringNavQuery.FindStraightPath(startRc, endRc, polyPath, ref straightPath, 32, 0);
+		if (!spStatus.Succeeded() || straightPath.Count == 0)
+			return false;
+
+		Waypoints.Clear();
+		for (int i = 0; i < straightPath.Count; ++i)
+		{
+			var pt = straightPath[i].pos.RecastToSystem();
+			if (i == 0 && FlatDist(pt, playerPos) < 0.25f)
+				continue;
+			Waypoints.Add(new Waypoint(pt));
+		}
+		if (Waypoints.Count == 0 || Vector3.DistanceSquared(Waypoints[^1].Position, newTarget) > 0.04f)
+			Waypoints.Add(new Waypoint(newTarget, finalArea));
+		else
+			Waypoints[^1] = new Waypoint(newTarget, finalArea);
+		return true;
+	}
+
+	private bool TryBuildGroundDetourFromWaypoint(int keepIdx, Vector3 newTarget, Navmesh.AreaId finalArea)
+	{
+		if (_steeringNavQuery == null || keepIdx < 0 || keepIdx >= Waypoints.Count)
+			return false;
+
+		var anchorPos = Waypoints[keepIdx].Position;
+		_steeringNavQuery.FindNearestPoly(anchorPos.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long startRef, out var startRc, out _);
+		_steeringNavQuery.FindNearestPoly(newTarget.SystemToRecast(), new(1.0f, 2.5f, 1.0f), _steeringNavFilter, out long endRef, out var endRc, out _);
+		if (startRef == 0 || endRef == 0)
+			return false;
+
+		var polyPath = new List<long>(32);
+		var fpStatus = _steeringNavQuery.FindPath(startRef, endRef, startRc, endRc, _steeringNavFilter, ref polyPath, new DtFindPathOption(DtDefaultQueryHeuristic.Default, 0, 0));
+		if (!fpStatus.Succeeded() || polyPath.Count == 0 || polyPath[^1] != endRef)
+			return false;
+
+		var straightPath = new List<DtStraightPath>(32);
+		var spStatus = _steeringNavQuery.FindStraightPath(startRc, endRc, polyPath, ref straightPath, 32, 0);
+		if (!spStatus.Succeeded() || straightPath.Count == 0)
+			return false;
+
+		int removeStart = keepIdx + 1;
+		int removeCount = Waypoints.Count - removeStart;
+		if (removeCount > 0)
+			Waypoints.RemoveRange(removeStart, removeCount);
+
+		for (int i = 0; i < straightPath.Count; ++i)
+		{
+			var pt = straightPath[i].pos.RecastToSystem();
+			if (i == 0 && FlatDist(pt, anchorPos) < 0.25f)
+				continue;
+			Waypoints.Add(new Waypoint(pt));
+		}
+		if (Waypoints.Count == removeStart || Vector3.DistanceSquared(Waypoints[^1].Position, newTarget) > 0.04f)
+			Waypoints.Add(new Waypoint(newTarget, finalArea));
+		else
+			Waypoints[^1] = new Waypoint(newTarget, finalArea);
 		return true;
 	}
 
@@ -1307,6 +1434,7 @@ public class FollowPath : IDisposable
 		_originalDestRange = 0f;
 		_crowdRetryLevel = 0;
 		_wasCrowdRelocatedOnPath = false;
+		_proactiveAnchorDispersed = false;
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0f;
@@ -1379,6 +1507,7 @@ public class FollowPath : IDisposable
 		_originalDestRange = originalDestRange ?? restoredOrigRange ?? destTolerance;
 		_crowdRetryLevel = crowdRetryLevel != 0 ? crowdRetryLevel : restoredCrowdRetryLevel;
 		_wasCrowdRelocatedOnPath = wasCrowdRelocated || restoredWasCrowdRelocated;
+		_proactiveAnchorDispersed = false;
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0.25f;
@@ -1415,6 +1544,7 @@ public class FollowPath : IDisposable
 		_originalDestRange = 0f;
 		_crowdRetryLevel = 0;
 		_wasCrowdRelocatedOnPath = false;
+		_proactiveAnchorDispersed = false;
 		_arrivalRelocationCount = 0;
 		_arrivalRelocationCooldown = 0f;
 		_arrivalCheckAccum = 0f;

@@ -191,6 +191,7 @@ public sealed partial class DynamicEntityCostField
         float bestSurfaceDist = float.PositiveInfinity;
         float bestCenterDistSq = float.PositiveInfinity;
         List<Vector3>? players = null;
+        bool hasClosePlayer = false;
 
         foreach (var obj in Service.ObjectTable)
         {
@@ -219,22 +220,29 @@ public sealed partial class DynamicEntityCostField
             else if (obj.ObjectKind == ObjectKind.Pc)
             {
                 var pos = obj.Position;
-                if (MathF.Abs(pos.Y - dest.Y) > 5.0f)
+                float dy = MathF.Abs(pos.Y - dest.Y);
+                if (dy > 5.0f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
-                if (dx * dx + dz * dz <= 12.0f * 12.0f)
+                float distSq = dx * dx + dz * dz;
+                if (distSq <= 12.0f * 12.0f)
                 {
                     players ??= new List<Vector3>(8);
                     players.Add(pos);
+                    if (dy <= 2.5f && distSq <= 4.0f * 4.0f)
+                        hasClosePlayer = true;
                 }
             }
         }
 
-        if (players == null || players.Count == 0)
+        if (!bestAnchor.HasValue && includeInteractables && hasClosePlayer)
+            bestAnchor = new ArrivalAnchorInfo(dest, 0f, ArrivalAnchorKind.DestinationSpot);
+
+        if (!bestAnchor.HasValue && (players == null || players.Count == 0))
             return null;
 
-        return new ArrivalCrowdContext(bestAnchor, players.ToArray());
+        return new ArrivalCrowdContext(bestAnchor, players?.ToArray() ?? []);
     }
 
     public static bool TryCaptureArrivalCrowd(Vector3 dest, bool includeGathering, bool includeInteractables, List<Vector3> otherPlayersScratch, out ArrivalAnchorInfo anchor)
@@ -251,6 +259,7 @@ public sealed partial class DynamicEntityCostField
         bool foundAnchor = false;
         float bestSurfaceDist = float.PositiveInfinity;
         float bestCenterDistSq = float.PositiveInfinity;
+        bool hasClosePlayer = false;
 
         foreach (var obj in Service.ObjectTable)
         {
@@ -280,16 +289,28 @@ public sealed partial class DynamicEntityCostField
             else if (obj.ObjectKind == ObjectKind.Pc)
             {
                 var pos = obj.Position;
-                if (MathF.Abs(pos.Y - dest.Y) > 5.0f)
+                float dy = MathF.Abs(pos.Y - dest.Y);
+                if (dy > 5.0f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
-                if (dx * dx + dz * dz <= 12.0f * 12.0f)
+                float distSq = dx * dx + dz * dz;
+                if (distSq <= 12.0f * 12.0f)
+                {
                     otherPlayersScratch.Add(pos);
+                    if (dy <= 2.5f && distSq <= 4.0f * 4.0f)
+                        hasClosePlayer = true;
+                }
             }
         }
 
-        if (!foundAnchor || otherPlayersScratch.Count == 0)
+        if (!foundAnchor && includeInteractables && hasClosePlayer)
+        {
+            anchor = new ArrivalAnchorInfo(dest, 0f, ArrivalAnchorKind.DestinationSpot);
+            foundAnchor = true;
+        }
+
+        if (!foundAnchor)
         {
             otherPlayersScratch.Clear();
             return false;
