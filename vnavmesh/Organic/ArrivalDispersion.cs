@@ -91,17 +91,22 @@ public static class ArrivalDispersion
             }
         }
 
+        // Range arrival next to an anchor object, approached from beyond the band: if dispersion can't place us, pin
+        // to the caller's exact point (Applied => destTolerance 0) instead of stopping anywhere within `range` of it,
+        // which could leave us on the far side of the point, farther from the object than the caller intended.
+        bool anchorBanded = TryGetRangeAnchorBand(crowdContext, to, range, out var bandAnchor, out float bandMin, out float bandMax);
+        bool pinToPoint = anchorBanded && FlatDist(from, bandAnchor) > bandMax;
+
         if (!cfg.EnableArrivalDispersion || cfg.RandomnessMultiplier <= 0.01f)
-            return (to, false, false);
+            return (to, pinToPoint, false);
 
         if (!ComputeAnnulus(range, cfg, out float rMin, out float rMax))
-            return (to, false, false);
+            return (to, pinToPoint, false);
 
         float startDistXZ = FlatDist(from, to);
         if (startDistXZ <= rMax + 0.5f)
-            return (to, false, false);
+            return (to, pinToPoint, false);
 
-        bool anchorBanded = TryGetRangeAnchorBand(crowdContext, to, range, out var bandAnchor, out float bandMin, out float bandMax);
         float baseAngle = anchorBanded && FlatDist(to, bandAnchor) > 1.0f
             ? MathF.Atan2(bandAnchor.Z - to.Z, bandAnchor.X - to.X)
             : MathF.Atan2(from.Z - to.Z, from.X - to.X);
@@ -183,7 +188,7 @@ public static class ArrivalDispersion
         if (bestFallback.HasValue)
             return (bestFallback.Value, true, false);
 
-        return (to, false, false);
+        return (to, pinToPoint, false);
     }
 
     public static (Vector3 Target, bool Applied, bool CrowdRelocated) SampleFlightTarget(
@@ -269,16 +274,21 @@ public static class ArrivalDispersion
             }
         }
 
+        // Range arrival next to an anchor object, approached from beyond the band: if dispersion can't place us, pin
+        // to the caller's exact point (Applied => destTolerance 0) instead of stopping anywhere within `range` of it,
+        // which could leave us on the far side of the point, farther from the object than the caller intended.
+        bool anchorBanded = TryGetRangeAnchorBand(crowdContext, to, range, out var bandAnchor, out float bandMin, out float bandMax);
+        bool pinToPoint = anchorBanded && FlatDist(from, bandAnchor) > bandMax;
+
         if (!cfg.EnableArrivalDispersion || cfg.RandomnessMultiplier <= 0.01f)
-            return (to, false, false);
+            return (to, pinToPoint, false);
 
         if (!ComputeAnnulus(range, cfg, out float rMin, out float rMax))
-            return (to, false, false);
+            return (to, pinToPoint, false);
 
         if (FlatDist(from, to) <= rMax + 0.5f)
-            return (to, false, false);
+            return (to, pinToPoint, false);
 
-        bool anchorBanded = TryGetRangeAnchorBand(crowdContext, to, range, out var bandAnchor, out float bandMin, out float bandMax);
 
         bool goalIsGround = false;
         long targetPolyRef = 0;
@@ -304,7 +314,7 @@ public static class ArrivalDispersion
         }
         else if (ProbeDownwardClearance(volume, to, 6f) <= 2.5f)
         {
-            return (to, false, false);
+            return (to, pinToPoint, false);
         }
 
         float baseAngle = anchorBanded && FlatDist(to, bandAnchor) > 1.0f
@@ -415,7 +425,7 @@ public static class ArrivalDispersion
         if (bestFallback.HasValue)
             return (bestFallback.Value, true, false);
 
-        return (to, false, false);
+        return (to, pinToPoint, false);
     }
 
     public static bool TrySampleAnchorArrivalSpot(

@@ -207,6 +207,11 @@ public class NavmeshQuery
 	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
 		=> PathfindMeshWithMeta(from, to, useRaycast, useStringPulling, range, cancel, filter, cameraForwardYaw, avoidCenter, avoidRadius).Waypoints;
 
+	// Range request next to a real object (node / NPC / event object / aetheryte): the arrival sampler must run even with
+	// dispersion off, so it can pin the arrival instead of stopping short on the far side of the caller's point.
+	private static bool HasRangeArrivalAnchor(ArrivalCrowdContext? crowdContext, float range)
+		=> range > 0f && crowdContext is { Anchor: { Kind: not ArrivalAnchorKind.DestinationSpot } };
+
 	public PathQueryResult PathfindMeshWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0, bool isMounted = false)
 	{
 		filter ??= _pathFilter;
@@ -217,7 +222,7 @@ public class NavmeshQuery
 		bool targetDispersed = false;
 		bool targetCrowdRelocated = false;
 		bool hasArrivalCrowd = crowdRetryLevel < 2 && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
-		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
+		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd || HasRangeArrivalAnchor(crowdContext, range)))
 		{
 			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleGroundTarget(MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel, isMounted);
 		}
@@ -379,7 +384,7 @@ public class NavmeshQuery
 		bool targetDispersed = false;
 		bool targetCrowdRelocated = false;
 		bool hasArrivalCrowd = crowdRetryLevel < 2 && crowdContext is { Anchor: { } anchor, OtherPlayers.Length: > 0 } && cfg.ShouldAvoidPlayersAt(anchor.Kind);
-		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd))
+		if (cfg.EnableOrganicMovement && (cfg.EnableArrivalDispersion || hasArrivalCrowd || HasRangeArrivalAnchor(crowdContext, range)))
 		{
 			(targetPos, targetDispersed, targetCrowdRelocated) = Organic.ArrivalDispersion.SampleFlightTarget(VolumeQuery.Volume, MeshQuery, _reachableFilter, from, to, range, cfg, rng, avoidCenter, avoidRadius, Esdf, crowdContext, crowdRetryLevel, isMounted);
 		}

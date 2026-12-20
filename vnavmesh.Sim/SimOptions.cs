@@ -34,8 +34,8 @@ public sealed class SimOptions
             var cmd = args[0].ToLowerInvariant();
             opts.Command = cmd switch
             {
-                "replay" or "audit" or "fuzz" or "sim" or "all" => cmd,
-                _ => throw new ArgumentException($"Unknown command '{args[0]}'. Expected: replay | audit | fuzz | sim | all"),
+                "replay" or "audit" or "fuzz" or "sim" or "arrival" or "all" => cmd,
+                _ => throw new ArgumentException($"Unknown command '{args[0]}'. Expected: replay | audit | fuzz | sim | arrival | all"),
             };
             i = 1;
         }
@@ -107,7 +107,9 @@ public sealed class SimOptions
             vnavmesh.Sim - Offline simulation, dump replay, and invariant harness
 
             Usage:
-              vnavmesh.Sim [replay|audit|fuzz|sim|all] [options]
+              vnavmesh.Sim [replay|audit|fuzz|sim|arrival|all] [options]
+
+            arrival: range-arrival regression scenarios near gathering nodes / NPCs / objects (exit 1 on failure)
 
             Options:
               --dumps <path>      Dump file or directory (repeatable; auto-discovers if omitted)

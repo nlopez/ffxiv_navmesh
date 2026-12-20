@@ -30,6 +30,7 @@ public static class Program
         var meshDirs = opts.DiscoverMeshDirs();
         var loader = new MeshLoader(meshDirs, opts.KeepCacheCount);
         var reportObj = new Dictionary<string, object?>();
+        int exitCode = 0;
 
         switch (opts.Command)
         {
@@ -47,6 +48,13 @@ public static class Program
 
             case "sim":
                 reportObj["sim"] = KinematicSimRunner.RunCli(opts, loader);
+                break;
+
+            case "arrival":
+                var arrival = ArrivalScenarioRunner.Run(opts, loader);
+                reportObj["arrival"] = arrival;
+                if (arrival.Failed > 0)
+                    exitCode = 1;
                 break;
 
             case "all":
@@ -68,6 +76,6 @@ public static class Program
             Console.WriteLine($"[report] Wrote JSON report to {fullReportPath}");
         }
 
-        return 0;
+        return exitCode;
     }
 }

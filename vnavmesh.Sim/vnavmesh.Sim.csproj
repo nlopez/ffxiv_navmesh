@@ -26,6 +26,7 @@
     <Compile Include="..\vnavmesh\NavRuntime.cs" Link="Core\NavRuntime.cs" />
     <Compile Include="..\vnavmesh\Timer.cs" Link="Core\Timer.cs" />
     <Compile Include="..\vnavmesh\Movement\Waypoint.cs" Link="Core\Movement\Waypoint.cs" />
+    <Compile Include="..\vnavmesh\Movement\MoveRequestEscalator.cs" Link="Core\Movement\MoveRequestEscalator.cs" />
     <Compile Include="..\vnavmesh\Gpu\EsdfField.cs" Link="Core\Gpu\EsdfField.cs" />
     <Compile Include="..\vnavmesh\Gpu\DynamicEntityCostField.cs" Link="Core\Gpu\DynamicEntityCostField.cs" />
     <Compile Include="..\vnavmesh\NavVolume\Voxelizer.cs" Link="Core\NavVolume\Voxelizer.cs" />

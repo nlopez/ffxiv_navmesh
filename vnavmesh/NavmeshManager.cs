@@ -213,13 +213,8 @@ public sealed class NavmeshManager : IDisposable
 			LogInfo($"Kicking off pathfind from {from} to {to}");
 			combined.Token.ThrowIfCancellationRequested();
 			int crowdRetryLevel = ConsumeCrowdRetryLevel(from, to);
-			bool captureCrowd = crowdRetryLevel < 2
-				&& Service.Config.EnableOrganicMovement
-				&& (Service.Config.AvoidPlayersAtGatheringNodes || Service.Config.AvoidPlayersAtInteractables);
 			bool isMounted = Service.Condition[ConditionFlag.Mounted];
-			var crowdContext = captureCrowd
-				? Gpu.DynamicEntityCostField.CaptureArrivalCrowdContext(to, Service.Config.AvoidPlayersAtGatheringNodes, Service.Config.AvoidPlayersAtInteractables)
-				: null;
+			var crowdContext = CaptureArrivalContext(to, crowdRetryLevel);
 			var res = await Task.Run(() =>
 			{
 				combined.Token.ThrowIfCancellationRequested();
@@ -239,6 +234,29 @@ public sealed class NavmeshManager : IDisposable
 			Log($"Pathfinding done: {res.Waypoints.Count} waypoints (dispersed={res.TargetDispersed}, crowdRelocated={res.TargetCrowdRelocated}, retry={res.CrowdRetryLevel})");
 			return res;
 		}, combined.Token);
+	}
+
+	// The anchor (gathering node / NPC / object / aetheryte next to the destination) is always captured: arrival
+	// dispersion uses it to never scatter a range arrival farther from that object than the caller's own point.
+	// Other players are only passed along when crowd avoidance is enabled for that anchor kind and retries remain.
+	private static ArrivalCrowdContext? CaptureArrivalContext(Vector3 to, int crowdRetryLevel)
+	{
+		var config = Service.Config;
+		if (!config.EnableOrganicMovement)
+			return null;
+
+		var ctx = Gpu.DynamicEntityCostField.CaptureArrivalCrowdContext(to, includeGathering: true, includeInteractables: true);
+		if (ctx is not { } c)
+			return null;
+
+		bool avoidForKind = c.Anchor is { } a
+			? (a.Kind == ArrivalAnchorKind.GatheringPoint ? config.AvoidPlayersAtGatheringNodes : config.AvoidPlayersAtInteractables)
+			: config.AvoidPlayersAtGatheringNodes || config.AvoidPlayersAtInteractables;
+		if (crowdRetryLevel < 2 && avoidForKind)
+			return c;
+
+		// Crowd avoidance off for this anchor: keep only a real object anchor, without players.
+		return c.Anchor is { Kind: not ArrivalAnchorKind.DestinationSpot } objAnchor ? new ArrivalCrowdContext(objAnchor, []) : null;
 	}
 
 	private static unsafe float? TryGetActiveCameraForwardYaw()
