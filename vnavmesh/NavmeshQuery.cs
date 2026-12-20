@@ -496,8 +496,8 @@ public class NavmeshQuery
 		if (!reachedGoal && startVoxel != origStartVoxel && !triedCoveredFromCurrentStart)
 		{
 			triedCoveredFromCurrentStart = true;
-			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var recoveredCoveredResult))
-				return recoveredCoveredResult;
+			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var recoveredCoveredResult, excludeLastOctreeClosedB: endOctreeDisconnected, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null))
+				return recoveredCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
 		bool goalRecoveredToAir = false;
@@ -562,6 +562,13 @@ public class NavmeshQuery
 
 				return new(hybridWaypoints, resultDispersed, targetCrowdRelocated, crowdRetryLevel);
 			}
+		}
+
+		if (!reachedGoal && endOctreeDisconnected && !triedCoveredFromCurrentStart)
+		{
+			triedCoveredFromCurrentStart = true;
+			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var discCoveredResult, excludeLastOctreeClosedB: true, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null))
+				return discCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
 		if (!reachedGoal && voxelPath.Count > 0 && TryRecoverSolidGoalFromVisitedNodes(targetPos, endVoxel, out ulong recoveredEndVoxel, out var recoveredPath, out float recoveredDist))
@@ -741,7 +748,7 @@ public class NavmeshQuery
 		if (!reachedGoal && !triedCoveredFromCurrentStart)
 		{
 			triedCoveredFromCurrentStart = true;
-			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var fallbackCoveredResult))
+			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var fallbackCoveredResult, excludeLastOctreeClosedB: VolumeQuery.LastOctreeEndDisconnected, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null))
 				return fallbackCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
@@ -836,7 +843,7 @@ public class NavmeshQuery
 				return new(hybridWaypoints, resultDispersed, targetCrowdRelocated, crowdRetryLevel);
 			}
 
-			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult))
+			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult, allowGroundGuided: false))
 				return obsCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
@@ -1414,7 +1421,10 @@ public class NavmeshQuery
 		in Organic.OrganicConfigSnapshot cfg,
 		Organic.FlightProfile? flightProfile,
 		Timer timer,
-		out PathQueryResult result)
+		out PathQueryResult result,
+		bool excludeLastOctreeClosedB = false,
+		bool allowGroundGuided = true,
+		Vector3? fallbackApproachPos = null)
 	{
 		result = default;
 		if (VolumeQuery == null)
@@ -1509,6 +1519,12 @@ public class NavmeshQuery
 					if (!TryFindClearAirAbove(volume, flr, cellY, out var candAir))
 						continue;
 
+					ulong candAirVoxel = volume.FindLeafVoxel(candAir).voxel;
+					if (candAirVoxel == VoxelMap.InvalidVoxel)
+						continue;
+					if (excludeLastOctreeClosedB && VolumeQuery.IsVoxelInLastOctreeClosedB(candAirVoxel))
+						continue;
+
 					if (Esdf != null && Esdf.Has3D && (!Esdf.Sample3DDistance(candAir, out float esdf3) || esdf3 < 0.9f))
 						continue;
 
@@ -1565,87 +1581,260 @@ public class NavmeshQuery
 			}
 		}
 
-		if (candidates.Count == 0)
-			return false;
-
-		candidates.Sort((a, b) => a.Cost.CompareTo(b.Cost));
-
-		var failedLandPositions = new List<Vector3>(3);
-		for (int i = 0; i < candidates.Count && failedLandPositions.Count < 3; ++i)
+		bool TryFlyToCandidates(List<CoveredLandingCandidate> list, in Organic.OrganicConfigSnapshot cfgLocal, out PathQueryResult builtResult)
 		{
-			var cand = candidates[i];
-			bool tooCloseToFailed = false;
-			for (int f = 0; f < failedLandPositions.Count; ++f)
+			builtResult = default;
+			list.Sort((a, b) => a.Cost.CompareTo(b.Cost));
+
+			var failedLandPositions = new List<Vector3>(3);
+			for (int i = 0; i < list.Count && failedLandPositions.Count < 3; ++i)
 			{
-				if (FlatDistXZ(cand.LandPos, failedLandPositions[f]) < 2.5f)
+				var cand = list[i];
+				bool tooCloseToFailed = false;
+				for (int f = 0; f < failedLandPositions.Count; ++f)
 				{
-					tooCloseToFailed = true;
-					break;
+					if (FlatDistXZ(cand.LandPos, failedLandPositions[f]) < 2.5f)
+					{
+						tooCloseToFailed = true;
+						break;
+					}
+				}
+				if (tooCloseToFailed)
+					continue;
+
+				ulong landVoxel = volume.FindLeafVoxel(cand.AirPos).voxel;
+				if (landVoxel == VoxelMap.InvalidVoxel)
+					continue;
+
+				var airVoxelPath = FindVolumePathWithFallback(startVoxel, landVoxel, from, cand.AirPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool airReachedGoal, out bool usedFallback, out _, RecoveryVolumeBudget);
+
+				if (!airReachedGoal || airVoxelPath.Count == 0)
+				{
+					failedLandPositions.Add(cand.LandPos);
+					continue;
+				}
+
+				var rawAirPts = airVoxelPath.Select(r => r.p).ToList();
+				if (Vector3.DistanceSquared(rawAirPts[^1], cand.AirPos) > 0.25f)
+					rawAirPts.Add(cand.AirPos);
+				rawAirPts.Add(cand.LandPos);
+
+				var landFloorCheck = CreateWalkableLandingFloorCheck(cand.LandPos, cand.LandPos.Y);
+				var airPts = cfgLocal.EnableOrganicMovement && cfgLocal.EnableFlightSmoothing
+					? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfgLocal, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y, isWalkableLandingFloor: landFloorCheck)
+					: rawAirPts;
+
+				if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, airPts[^2], airPts[^1]))
+					airPts = rawAirPts;
+
+				var hybridWaypoints = new List<Waypoint>(airPts.Count + cand.GroundTail.Count);
+				for (int k = 0; k < airPts.Count - 1; ++k)
+					hybridWaypoints.Add(new(airPts[k]));
+				hybridWaypoints.Add(new(cand.LandPos, Navmesh.AreaId.LandingTransition));
+				for (int k = 0; k < cand.GroundTail.Count; ++k)
+					hybridWaypoints.Add(new(cand.GroundTail[k]));
+
+				var rawCombined = new List<Vector3>(rawAirPts.Count + cand.GroundTail.Count);
+				rawCombined.AddRange(rawAirPts);
+				rawCombined.AddRange(cand.GroundTail);
+
+				var finalCombined = hybridWaypoints.Select(w => w.Position).ToList();
+
+				LastVolumeStage = "covered_landing";
+				LastVolumeReachedGoal = true;
+				LastVolumeRawPoints = rawCombined;
+
+				NavRuntime.OnPathQuery?.Invoke(new(
+					"query.volume",
+					from,
+					to,
+					targetPos,
+					resultDispersed,
+					Flying: true,
+					range,
+					avoidCenter,
+					avoidRadius,
+					timer.Elapsed().TotalMilliseconds,
+					ReachedGoal: true,
+					usedFallback,
+					rawCombined,
+					finalCombined));
+
+				builtResult = new(hybridWaypoints, resultDispersed);
+				return true;
+			}
+
+			return false;
+		}
+
+		bool TryBuildGroundGuidedCandidates(
+			long goalRef,
+			Vector3 goalPos,
+			RcVec3f goalRc,
+			bool useOctreeClosedSets,
+			List<CoveredLandingCandidate> list,
+			out List<Vector3>? directGroundedTail,
+			out Vector3 directGroundedStart)
+		{
+			directGroundedTail = null;
+			directGroundedStart = default;
+
+			MeshQuery.FindNearestPoly(from.SystemToRecast(), new(4.0f, 12.0f, 4.0f), _reachableFilter, out long groundStartRef, out var groundStartRc, out _);
+			if (groundStartRef == 0)
+				MeshQuery.FindNearestPoly(from.SystemToRecast(), new(8.0f, 160.0f, 8.0f), _reachableFilter, out groundStartRef, out groundStartRc, out _);
+			if (groundStartRef == 0 && fallbackApproachPos.HasValue)
+				MeshQuery.FindNearestPoly(fallbackApproachPos.Value.SystemToRecast(), new(8.0f, 60.0f, 8.0f), _reachableFilter, out groundStartRef, out groundStartRc, out _);
+			if (groundStartRef == 0)
+				return false;
+
+			corridor.Clear();
+			MeshQuery.FindPath(groundStartRef, goalRef, groundStartRc, goalRc, _groundTailFilter, ref corridor, opt);
+			if (corridor.Count == 0 || corridor[^1] != goalRef)
+				return false;
+
+			straight.Clear();
+			if (MeshQuery.FindStraightPath(groundStartRc, goalRc, corridor, ref straight, 512, 0).Failed() || straight.Count < 2)
+				return false;
+
+			float walkDist = 0f;
+			int openSkyCount = 0;
+			bool doneWalking = false;
+
+			for (int i = straight.Count - 1; i >= 1 && !doneWalking; --i)
+			{
+				var segEnd = straight[i].pos.RecastToSystem();
+				var segStart = straight[i - 1].pos.RecastToSystem();
+				float segLen = Vector3.Distance(segEnd, segStart);
+				int steps = segLen > 4.0f ? (int)MathF.Ceiling(segLen / 4.0f) : 1;
+				float stepLen = steps > 0 ? segLen / steps : 0f;
+
+				for (int s = 0; s < steps; ++s)
+				{
+					if (s > 0)
+						walkDist += stepLen;
+
+					if (walkDist > 260.0f || (list.Count >= 12 && openSkyCount >= 3))
+					{
+						doneWalking = true;
+						break;
+					}
+
+					var pt = steps > 1 ? Vector3.Lerp(segEnd, segStart, (float)s / steps) : segEnd;
+
+					bool tooClose = false;
+					for (int c = 0; c < list.Count; ++c)
+					{
+						if (FlatDistXZ(pt, list[c].LandPos) < 3.0f)
+						{
+							tooClose = true;
+							break;
+						}
+					}
+					if (tooClose)
+						continue;
+
+					MeshQuery.FindNearestPoly(pt.SystemToRecast(), new(0.6f, 2.5f, 0.6f), _reachableFilter, out long snapRef, out var snapRc, out bool snapOver);
+					if (snapRef == 0 || !snapOver)
+						continue;
+
+					var flr = snapRc.RecastToSystem();
+					float esdf2 = 1.0f;
+					if (Esdf != null && Esdf.Has2D && (!Esdf.Sample2D(flr, out esdf2, out _) || esdf2 < 0.45f))
+						continue;
+
+					if (!TryFindClearAirAbove(volume, flr, cellY, out var candAir))
+						continue;
+
+					if (Esdf != null && Esdf.Has3D && (!Esdf.Sample3DDistance(candAir, out float esdf3) || esdf3 < 0.9f))
+						continue;
+
+					ulong candAirVoxel = volume.FindLeafVoxel(candAir).voxel;
+					if (candAirVoxel == VoxelMap.InvalidVoxel)
+						continue;
+					if (useOctreeClosedSets && excludeLastOctreeClosedB && VolumeQuery.IsVoxelInLastOctreeClosedB(candAirVoxel))
+						continue;
+
+					bool inClosedF = useOctreeClosedSets && VolumeQuery.IsVoxelInLastOctreeClosedF(candAirVoxel);
+					float upClear = VoxelSearch.ProbeUpwardClearance(volume, candAir, 12.0f);
+					if (!inClosedF && upClear < 6.0f)
+						continue;
+
+					if (avoidRadius > 0f && avoidCenter.HasValue && FlatDistXZ(flr, avoidCenter.Value) < avoidRadius)
+						continue;
+
+					var tail = BuildGroundTailFromStraightSlice(flr, goalPos, straight, i, out float tailLen);
+					if (avoidRadius > 0f && avoidCenter.HasValue && TailEntersAvoid(flr, tail, avoidCenter.Value, avoidRadius))
+						continue;
+
+					float cost = Vector3.Distance(from, flr) / 20.0f + tailLen / 12.0f - (inClosedF ? 3.0f : 0f) - (upClear >= 10.0f ? 0.5f : 0f) - MathF.Min(esdf2, 2.0f) * 0.05f;
+					list.Add(new(flr, candAir, tail, cost));
+					if (inClosedF || upClear >= 10.0f)
+						openSkyCount++;
+				}
+
+				if (steps > 0)
+					walkDist += stepLen;
+			}
+
+			if (list.Count == 0 && fromRef != 0 && fromOver && MathF.Abs(from.Y - fromRc.Y) <= 1.2f && groundStartRef == fromRef)
+			{
+				var fromOnMesh = fromRc.RecastToSystem();
+				var fullTail = BuildGroundTailFromStraight(fromOnMesh, goalPos, straight, maxLength: 200.0f, out _);
+				if (fullTail != null && (avoidRadius <= 0f || !avoidCenter.HasValue || !TailEntersAvoid(fromOnMesh, fullTail, avoidCenter.Value, avoidRadius)))
+				{
+					directGroundedTail = fullTail;
+					directGroundedStart = fromOnMesh;
 				}
 			}
-			if (tooCloseToFailed)
-				continue;
 
-			ulong landVoxel = volume.FindLeafVoxel(cand.AirPos).voxel;
-			if (landVoxel == VoxelMap.InvalidVoxel)
-				continue;
+			return list.Count > 0 || directGroundedTail != null;
+		}
 
-			var airVoxelPath = FindVolumePathWithFallback(startVoxel, landVoxel, from, cand.AirPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool airReachedGoal, out bool usedFallback, out _, RecoveryVolumeBudget);
-
-			if (!airReachedGoal || airVoxelPath.Count == 0)
-			{
-				failedLandPositions.Add(cand.LandPos);
-				continue;
-			}
-
-			var rawAirPts = airVoxelPath.Select(r => r.p).ToList();
-			if (Vector3.DistanceSquared(rawAirPts[^1], cand.AirPos) > 0.25f)
-				rawAirPts.Add(cand.AirPos);
-			rawAirPts.Add(cand.LandPos);
-
-			var landFloorCheck = CreateWalkableLandingFloorCheck(cand.LandPos, cand.LandPos.Y);
-			var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-				? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y, isWalkableLandingFloor: landFloorCheck)
-				: rawAirPts;
-
-			if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, airPts[^2], airPts[^1]))
-				airPts = rawAirPts;
-
-			var hybridWaypoints = new List<Waypoint>(airPts.Count + cand.GroundTail.Count);
-			for (int k = 0; k < airPts.Count - 1; ++k)
-				hybridWaypoints.Add(new(airPts[k]));
-			hybridWaypoints.Add(new(cand.LandPos, Navmesh.AreaId.LandingTransition));
-			for (int k = 0; k < cand.GroundTail.Count; ++k)
-				hybridWaypoints.Add(new(cand.GroundTail[k]));
-
-			var rawCombined = new List<Vector3>(rawAirPts.Count + cand.GroundTail.Count);
-			rawCombined.AddRange(rawAirPts);
-			rawCombined.AddRange(cand.GroundTail);
-
-			var finalCombined = hybridWaypoints.Select(w => w.Position).ToList();
-
-			LastVolumeStage = "covered_landing";
-			LastVolumeReachedGoal = true;
-			LastVolumeRawPoints = rawCombined;
-
-			NavRuntime.OnPathQuery?.Invoke(new(
-				"query.volume",
-				from,
-				to,
-				targetPos,
-				resultDispersed,
-				Flying: true,
-				range,
-				avoidCenter,
-				avoidRadius,
-				timer.Elapsed().TotalMilliseconds,
-				ReachedGoal: true,
-				usedFallback,
-				rawCombined,
-				finalCombined));
-
-			result = new(hybridWaypoints, resultDispersed);
+		if (candidates.Count > 0 && TryFlyToCandidates(candidates, cfg, out result))
 			return true;
+
+		if (allowGroundGuided)
+		{
+			bool octreeSetsIntact = candidates.Count == 0;
+			var guidedCandidates = new List<CoveredLandingCandidate>(16);
+			if (TryBuildGroundGuidedCandidates(walkGoalRef, walkGoalPos, walkGoalRc, octreeSetsIntact, guidedCandidates, out var directTail, out var directStart))
+			{
+				if (guidedCandidates.Count > 0 && TryFlyToCandidates(guidedCandidates, cfg, out result))
+					return true;
+
+				if (directTail != null)
+				{
+					var waypoints = new List<Waypoint>(directTail.Count + 1)
+					{
+						new(directStart, Navmesh.AreaId.LandingTransition)
+					};
+					for (int i = 0; i < directTail.Count; ++i)
+						waypoints.Add(new(directTail[i]));
+
+					var directPositions = waypoints.Select(w => w.Position).ToList();
+					LastVolumeStage = "covered_landing";
+					LastVolumeReachedGoal = true;
+					LastVolumeRawPoints = directPositions;
+					NavRuntime.OnPathQuery?.Invoke(new(
+						"query.volume",
+						from,
+						to,
+						targetPos,
+						resultDispersed,
+						Flying: true,
+						range,
+						avoidCenter,
+						avoidRadius,
+						timer.Elapsed().TotalMilliseconds,
+						ReachedGoal: true,
+						UsedFallback: false,
+						directPositions,
+						directPositions));
+
+					result = new(waypoints, resultDispersed);
+					return true;
+				}
+			}
 		}
 
 		return false;
@@ -2102,6 +2291,38 @@ public class NavmeshQuery
 		{
 			return false;
 		}
+	}
+
+	private static List<Vector3> BuildGroundTailFromStraightSlice(Vector3 startPos, Vector3 targetPos, List<DtStraightPath> straight, int startIndex, out float groundLen)
+	{
+		var tail = new List<Vector3>(Math.Max(1, straight.Count - startIndex + 1));
+		var prevPt = startPos;
+		groundLen = 0f;
+		for (int s = Math.Max(0, startIndex); s < straight.Count; ++s)
+		{
+			var pt = straight[s].pos.RecastToSystem();
+			float seg = Vector3.Distance(prevPt, pt);
+			if (seg <= 0.30f)
+				continue;
+			groundLen += seg;
+			tail.Add(pt);
+			prevPt = pt;
+		}
+		float finalSeg = Vector3.Distance(prevPt, targetPos);
+		if (finalSeg > 0.25f)
+		{
+			groundLen += finalSeg;
+			tail.Add(targetPos);
+		}
+		else if (tail.Count > 0)
+		{
+			tail[^1] = targetPos;
+		}
+		else
+		{
+			tail.Add(targetPos);
+		}
+		return tail;
 	}
 
 	private static List<Vector3>? BuildGroundTailFromStraight(Vector3 startPos, Vector3 targetPos, List<DtStraightPath> straight, float maxLength, out float groundLen)
