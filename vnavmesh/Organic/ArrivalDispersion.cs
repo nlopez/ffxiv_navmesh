@@ -411,16 +411,16 @@ public static class ArrivalDispersion
             float offRMin = MathF.Max(offNodeR + 0.45f, 1.00f);
             float offBaseRMax = MathF.Min(MathF.Max(2.70f, offNodeR + 2.0f), 3.35f);
             float maxAnchorDist = MathF.Max(offBaseRMax, origAnchorDist + 0.55f);
-            float maxOffset = crowdRetryLevel >= 1 ? 0.85f : 1.50f;
-            float minOffset = crowdRetryLevel >= 1 ? 0.45f : 0.70f;
-            float offDesiredClearance = crowdRetryLevel >= 1 ? 0.80f : Math.Clamp(0.85f + cfg.DynamicEntityPersonalSpace * 0.55f, 1.15f, 1.50f);
-            float offMinGain = alreadyRelocated ? 0.55f : (crowdRetryLevel >= 1 ? 0.25f : 0.35f);
+            float maxOffset = crowdRetryLevel >= 1 ? 0.75f : 1.20f;
+            float minOffset = crowdRetryLevel >= 1 ? 0.40f : 0.55f;
+            float offDesiredClearance = crowdRetryLevel >= 1 ? 0.70f : Math.Clamp(0.70f + cfg.DynamicEntityPersonalSpace * 0.40f, 0.90f, 1.20f);
+            float offMinGain = alreadyRelocated ? 0.45f : (crowdRetryLevel >= 1 ? 0.22f : 0.30f);
 
             clearanceBefore = MinFlatDistSameLevel(currentTarget, otherPlayers, refY, maxPlayerDeltaY);
             if (clearanceBefore >= (alreadyRelocated ? offDesiredClearance * 0.78f : offDesiredClearance))
                 return false;
 
-            Span<float> offRadii = crowdRetryLevel >= 1 ? [0.80f, 0.65f, 0.50f] : [1.40f, 1.12f, 0.85f];
+            Span<float> offRadii = crowdRetryLevel >= 1 ? [0.72f, 0.58f, 0.45f] : [1.15f, 0.92f, 0.68f];
             float offApproachAngle = MathF.Atan2(approachFrom.Z - originalDest.Z, approachFrom.X - originalDest.X);
 
             bool offFound = false;
@@ -516,7 +516,7 @@ public static class ArrivalDispersion
                     }
 
                     float score = (projClearance >= offDesiredClearance ? 10.0f : 0f)
-                        + 3.5f * MathF.Min(projClearance, offDesiredClearance + 0.35f)
+                        + 3.5f * MathF.Min(projClearance, offDesiredClearance + 0.20f)
                         - 1.1f * projOrigDist
                         - 0.6f * (MathF.Abs(NormalizeAngle(ang - offApproachAngle)) / MathF.PI)
                         + (rng.NextSingle() - 0.5f) * 0.25f;
@@ -590,7 +590,7 @@ public static class ArrivalDispersion
                 rMax = MathF.Min(origAnchorDist + 0.45f, 4.4f);
             if (rMax < rMin)
                 rMax = rMin;
-            desiredClearance = Math.Clamp(0.95f + cfg.DynamicEntityPersonalSpace * 0.65f, 1.25f, 1.85f);
+            desiredClearance = Math.Clamp(0.75f + cfg.DynamicEntityPersonalSpace * 0.45f, 0.95f, 1.35f);
             maxDistFromOrigDest = origAnchorDist > 1.0f ? 2.75f : float.PositiveInfinity;
         }
 
@@ -601,9 +601,9 @@ public static class ArrivalDispersion
                 : MathF.Min(rMax, MathF.Max(rMin + 0.25f, 1.65f));
             if (rMax < rMin)
                 rMax = rMin;
-            desiredClearance = MathF.Min(desiredClearance, isGathering || isAetheryte ? 1.50f : 1.10f);
+            desiredClearance = MathF.Min(desiredClearance, isGathering || isAetheryte ? 1.50f : 0.90f);
             if (maxDistFromOrigDest < float.PositiveInfinity)
-                maxDistFromOrigDest = MathF.Min(maxDistFromOrigDest, 0.90f);
+                maxDistFromOrigDest = MathF.Min(maxDistFromOrigDest, 0.80f);
         }
 
         // 3. Same-level vertical filtering & clearanceBefore probe
@@ -801,7 +801,7 @@ public static class ArrivalDispersion
                 }
 
                 // 8. Score candidate
-                float clearCap = isGathering || isAetheryte ? desiredClearance + 1.2f : desiredClearance + 0.50f;
+                float clearCap = isGathering || isAetheryte ? desiredClearance + 1.2f : desiredClearance + 0.25f;
                 float score = (projClearance >= desiredClearance ? 10.0f : 0f)
                     + 3.5f * MathF.Min(projClearance, clearCap)
                     - 1.2f * (MathF.Abs(NormalizeAngle(ang - preferredAngle)) / MathF.PI)
