@@ -59,18 +59,23 @@ public static class ArrivalDispersion
             }
         }
 
-        if (range <= 0f
-            && crowdRetryLevel < 2
+        bool centeredAnchorRange = range > 0f
+            && crowdContext is { Anchor: { Kind: not ArrivalAnchorKind.DestinationSpot } rangeAnchor }
+            && FlatDist(to, rangeAnchor.Position) <= 1.0f
+            && FlatDist(from, to) > range;
+        if (crowdRetryLevel < 2
             && cfg.EnableOrganicMovement
             && cfg.EnableArrivalDispersion
             && cfg.RandomnessMultiplier > 0.01f
             && crowdContext is { Anchor: { } dispAnchor }
             && dispAnchor.Kind != ArrivalAnchorKind.DestinationSpot
-            && cfg.ShouldAvoidPlayersAt(dispAnchor.Kind)
-            && (FlatDist(to, dispAnchor.Position) <= 1.0f
-                || (crowdRetryLevel == 0
-                    && dispAnchor.Kind is ArrivalAnchorKind.InteractableNpc or ArrivalAnchorKind.InteractableObject
-                    && FlatDist(to, dispAnchor.Position) <= 4.0f)))
+            && (centeredAnchorRange
+                || (range <= 0f
+                    && cfg.ShouldAvoidPlayersAt(dispAnchor.Kind)
+                    && (FlatDist(to, dispAnchor.Position) <= 1.0f
+                        || (crowdRetryLevel == 0
+                            && dispAnchor.Kind is ArrivalAnchorKind.InteractableNpc or ArrivalAnchorKind.InteractableObject
+                            && FlatDist(to, dispAnchor.Position) <= 4.0f)))))
         {
             if (TrySampleAnchorArrivalSpot(
                 meshQuery,
@@ -91,7 +96,7 @@ public static class ArrivalDispersion
                 crowdRetryLevel,
                 isMounted: isMounted))
             {
-                return (dispersed, true, true);
+                return (dispersed, true, centeredAnchorRange ? crowdContext.Value.OtherPlayers.Length > 0 : true);
             }
         }
 
@@ -106,6 +111,15 @@ public static class ArrivalDispersion
 
         if (!ComputeAnnulus(range, cfg, out float rMin, out float rMax))
             return (to, pinToPoint, false);
+
+        if (range > 0f && crowdContext is { Anchor: { Kind: not ArrivalAnchorKind.DestinationSpot } centeredAnchor } && FlatDist(to, centeredAnchor.Position) <= 1.0f)
+        {
+            if (FlatDist(from, to) <= range)
+                return (to, false, false);
+
+            float anchorClearance = Math.Clamp(centeredAnchor.HitboxRadius, 0.4f, 2.0f) + 0.25f;
+            rMin = MathF.Min(rMax, MathF.Max(rMin, anchorClearance));
+        }
 
         float startDistXZ = FlatDist(from, to);
         if (startDistXZ <= rMax + 0.5f)
@@ -247,19 +261,24 @@ public static class ArrivalDispersion
             }
         }
 
-        if (range <= 0f
-            && meshQuery != null
+        bool centeredAnchorRange = range > 0f
+            && crowdContext is { Anchor: { Kind: not ArrivalAnchorKind.DestinationSpot } rangeAnchor }
+            && FlatDist(to, rangeAnchor.Position) <= 1.0f
+            && FlatDist(from, to) > range;
+        if (meshQuery != null
             && crowdRetryLevel < 2
             && cfg.EnableOrganicMovement
             && cfg.EnableArrivalDispersion
             && cfg.RandomnessMultiplier > 0.01f
             && crowdContext is { Anchor: { } dispAnchor }
             && dispAnchor.Kind != ArrivalAnchorKind.DestinationSpot
-            && cfg.ShouldAvoidPlayersAt(dispAnchor.Kind)
-            && (FlatDist(to, dispAnchor.Position) <= 1.0f
-                || (crowdRetryLevel == 0
-                    && dispAnchor.Kind is ArrivalAnchorKind.InteractableNpc or ArrivalAnchorKind.InteractableObject
-                    && FlatDist(to, dispAnchor.Position) <= 4.0f)))
+            && (centeredAnchorRange
+                || (range <= 0f
+                    && cfg.ShouldAvoidPlayersAt(dispAnchor.Kind)
+                    && (FlatDist(to, dispAnchor.Position) <= 1.0f
+                        || (crowdRetryLevel == 0
+                            && dispAnchor.Kind is ArrivalAnchorKind.InteractableNpc or ArrivalAnchorKind.InteractableObject
+                            && FlatDist(to, dispAnchor.Position) <= 4.0f)))))
         {
             if (TrySampleAnchorArrivalSpot(
                 meshQuery,
@@ -282,7 +301,7 @@ public static class ArrivalDispersion
             {
                 if (TryGetHoverFloorY(meshQuery, reachableFilter, to, out float origHoverFloorY))
                     dispersed = ResolveHoverTarget(to, dispersed, origHoverFloorY, volume);
-                return (dispersed, true, true);
+                return (dispersed, true, centeredAnchorRange ? crowdContext.Value.OtherPlayers.Length > 0 : true);
             }
         }
 
@@ -297,6 +316,15 @@ public static class ArrivalDispersion
 
         if (!ComputeAnnulus(range, cfg, out float rMin, out float rMax))
             return (to, pinToPoint, false);
+
+        if (range > 0f && crowdContext is { Anchor: { Kind: not ArrivalAnchorKind.DestinationSpot } centeredAnchor } && FlatDist(to, centeredAnchor.Position) <= 1.0f)
+        {
+            if (FlatDist(from, to) <= range)
+                return (to, false, false);
+
+            float anchorClearance = Math.Clamp(centeredAnchor.HitboxRadius, 0.4f, 2.0f) + 0.25f;
+            rMin = MathF.Min(rMax, MathF.Max(rMin, anchorClearance));
+        }
 
         if (FlatDist(from, to) <= rMax + 0.5f)
             return (to, pinToPoint, false);
@@ -470,11 +498,11 @@ public static class ArrivalDispersion
         if (crowdRetryLevel >= 2
             || !cfg.EnableArrivalDispersion
             || cfg.RandomnessMultiplier <= 0.01f
-            || !cfg.ShouldAvoidPlayersAt(anchor.Kind)
+            || (range <= 0f && !cfg.ShouldAvoidPlayersAt(anchor.Kind))
             || anchor.Kind == ArrivalAnchorKind.DestinationSpot
-            || range > 0f
+            || (range > 0f && origAnchorDist > 1.0f)
             || (origAnchorDist > 1.0f && (!isOffsetStanding || crowdRetryLevel >= 1))
-            || FlatDist(approachFrom, isOffsetStanding ? originalDest : anchor.Position) <= 2.2f)
+            || FlatDist(approachFrom, isOffsetStanding ? originalDest : anchor.Position) <= (range > 0f ? MathF.Min(2.2f, range) : 2.2f))
             return false;
 
         IDtQueryFilter activeFilter = reachableFilter ?? DefaultFilter;
@@ -666,6 +694,15 @@ public static class ArrivalDispersion
             rMax = rMin;
 
         bool isCounter = !isGathering && !isAetheryte && anchorNavDist >= 1.3f;
+        if (range > 0f)
+        {
+            float maxToDist = MathF.Max(0.1f, range - 0.25f);
+            if (isInteractableObj && !isCounter && rMax < rMin + 0.65f)
+                rMax = rMin + 0.65f;
+            rMax = MathF.Min(rMax, maxToDist);
+            if (rMin > rMax)
+                rMin = rMax;
+        }
         float baseAngle = isCounter
             ? MathF.Atan2(targetNavAnchor.Z - anchor.Position.Z, targetNavAnchor.X - anchor.Position.X)
             : MathF.Atan2(approachFrom.Z - anchor.Position.Z, approachFrom.X - anchor.Position.X);
@@ -715,6 +752,8 @@ public static class ArrivalDispersion
             var proj = closestRc.RecastToSystem();
             float projNodeDist = FlatDist(proj, anchor.Position);
             if (projNodeDist < rMin - 0.15f || projNodeDist > rMax + 0.10f)
+                continue;
+            if (range > 0f && FlatDist(proj, originalDest) > MathF.Max(0.1f, range - 0.25f))
                 continue;
             if (MathF.Abs(proj.Y - refY) > 1.75f)
                 continue;
@@ -1499,7 +1538,9 @@ public static class ArrivalDispersion
             return false;
 
         float origDist = FlatDist(to, anchor.Position);
-        if (origDist > 4.5f)
+        // Only applies when `to` is an offset floor point next to the object; when `to` IS the object itself
+        // (origDist <= 1.0f), clamping to origDist + 0.15f and pinning to `to` would walk straight into the hitbox.
+        if (origDist <= 1.0f || origDist > 4.5f)
             return false;
 
         anchorPos = anchor.Position;

@@ -152,6 +152,13 @@ public static class ArrivalScenarioRunner
                     }
                 }
             }
+
+            foreach (var r in RunCenteredAnchorRangeSuite(opts, loader, dispersionCfg, noDispersionCfg, c => cfg = c, ref summary))
+            {
+                summary.Results.Add(r);
+                summary.Cases++;
+                if (r.Passed) summary.Passed++; else summary.Failed++;
+            }
         }
         finally
         {
@@ -335,6 +342,118 @@ public static class ArrivalScenarioRunner
             Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} crowd  {r.Anchor,-12} {r.Mode,-6} relocated {relocated}/{r.Trials} (expect 0)");
             if (!r.Passed) Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
             results.Add(r);
+        }
+
+        setCfg(dispersionCfg);
+        return results;
+    }
+
+    // Replays vnav_dump_20261220_181510: PathfindAndMoveCloseTo(bellCenter, range: 3.5) at the Gold Saucer
+    // Summoning Bell (HitboxRadius 2.0). Ensures we never pin to the bell center or walk inside its hitbox.
+    private static List<CaseResult> RunCenteredAnchorRangeSuite(
+        SimOptions opts,
+        MeshLoader loader,
+        Navmesh.Organic.OrganicConfigSnapshot dispersionCfg,
+        Navmesh.Organic.OrganicConfigSnapshot noDispersionCfg,
+        Action<Navmesh.Organic.OrganicConfigSnapshot> setCfg,
+        ref Summary summary)
+    {
+        var results = new List<CaseResult>();
+        const string scenarioName = "gold-saucer-bell-20261220";
+        const string zoneFilter = "w1eb_level_w1eb__17D6A";
+        if (!string.IsNullOrWhiteSpace(opts.ZoneFilter) && !zoneFilter.Contains(opts.ZoneFilter, StringComparison.OrdinalIgnoreCase) && !scenarioName.Contains(opts.ZoneFilter, StringComparison.OrdinalIgnoreCase))
+            return results;
+
+        var zones = loader.ListAllZoneMeshes(zoneFilter, maxZones: 1);
+        if (zones.Count == 0)
+        {
+            Console.WriteLine($"[arrival] SKIP {scenarioName}: no navmesh cache matching '{zoneFilter}'");
+            summary.Skipped += 6;
+            return results;
+        }
+
+        var (mesh, loadMs) = loader.Load(zones[0].FullPath);
+        Console.WriteLine($"[arrival] {scenarioName}: loaded {zones[0].FileName} in {loadMs:F0}ms (volume={mesh.Volume != null})");
+        var query = new NavmeshQuery(mesh);
+        var bell = new Vector3(-0.382f, -0.015f, -14.267f);
+        const float hitbox = 2.0f;
+        const float range = 3.5f;
+        var anchor = new ArrivalAnchorInfo(bell, hitbox, ArrivalAnchorKind.InteractableObject);
+        var ctx = new ArrivalCrowdContext(anchor, []);
+
+        var starts = new (string Label, Vector3 Pos)[]
+        {
+            ("near", new(1.085f, 0.271f, -10.508f)),
+            ("far", new(2.63f, 0f, 11.431f)),
+        };
+
+        var configs = new (string Label, Navmesh.Organic.OrganicConfigSnapshot Cfg, bool Disp, int Trials)[]
+        {
+            ("disp0.45", dispersionCfg with { RandomnessMultiplier = 0.45f }, true, 60),
+            ("disp1.0", dispersionCfg, true, 60),
+            ("nodisp", noDispersionCfg, false, 20),
+        };
+
+        foreach (var (startLabel, from) in starts)
+        {
+            foreach (var (cfgLabel, cfg, disp, trials) in configs)
+            {
+                setCfg(cfg);
+                var r = new CaseResult
+                {
+                    Scenario = scenarioName,
+                    Anchor = $"bell-{startLabel}",
+                    Mode = cfgLabel,
+                    Dispersion = disp,
+                    Trials = trials,
+                    AllowedEndAnchorDist = range + 0.05f,
+                };
+                float minStop = float.PositiveInfinity;
+                float maxStop = 0f;
+                int notDispersed = 0;
+                int pinDispersed = 0;
+                int hitboxHits = 0;
+                int rangeViolations = 0;
+
+                for (int i = 0; i < trials; ++i)
+                {
+                    var res = query.PathfindMeshWithMeta(from, bell, useRaycast: true, useStringPulling: true, range, CancellationToken.None, crowdContext: ctx, crowdRetryLevel: 0, isMounted: false);
+                    if (res.Waypoints.Count == 0)
+                    {
+                        r.Failures.Add($"no_path(trial {i})");
+                        break;
+                    }
+                    var end = res.Waypoints[^1].Position;
+                    var stop = StopPoint(res, range);
+                    float dStop = FlatDist(stop, bell);
+                    float dEnd = FlatDist(end, bell);
+                    minStop = MathF.Min(minStop, dStop);
+                    maxStop = MathF.Max(maxStop, dStop);
+                    if (res.TargetDispersed)
+                        r.Dispersed++;
+                    else
+                        notDispersed++;
+                    if (dStop < hitbox)
+                        hitboxHits++;
+                    if (dStop > r.AllowedEndAnchorDist)
+                        rangeViolations++;
+                    if (disp && dEnd < hitbox)
+                        pinDispersed++;
+                }
+
+                r.MaxEndAnchorDist = maxStop;
+                if (hitboxHits > 0) r.Failures.Add($"inside_hitbox({hitboxHits}/{trials}, min {minStop:F2} < {hitbox:F2})");
+                if (rangeViolations > 0) r.Failures.Add($"beyond_range({rangeViolations}/{trials}, max {maxStop:F2} > {r.AllowedEndAnchorDist:F2})");
+                if (disp && notDispersed > 0) r.Failures.Add($"not_dispersed({notDispersed}/{trials})");
+                if (disp && pinDispersed > 0) r.Failures.Add($"end_inside_hitbox({pinDispersed}/{trials})");
+                if (!disp && r.Dispersed > 0) r.Failures.Add($"nodisp_pinned_or_dispersed({r.Dispersed}/{trials})");
+
+                r.Passed = r.Failures.Count == 0;
+                Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} {cfgLabel,-8} {r.Anchor,-10} stop dist {minStop:F2}..{maxStop:F2} (want {hitbox:F2}..{r.AllowedEndAnchorDist:F2}, dispersed {r.Dispersed}/{trials})");
+                if (!r.Passed)
+                    Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
+                results.Add(r);
+            }
         }
 
         setCfg(dispersionCfg);
