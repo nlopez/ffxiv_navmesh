@@ -2,6 +2,7 @@
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Layer;
 using Lumina.Excel.Sheets;
+using System;
 using System.Collections.Generic;
 using System.Numerics;
 
@@ -22,6 +23,7 @@ public class SceneDefinition
 	public List<(ulong key, Transform transform, uint crc, ulong matId, ulong matMask, bool analytic)> BgParts = new();
 	public List<(ulong key, Transform transform, uint crc, ulong matId, ulong matMask, ColliderType type)> Colliders = new();
 	public List<(ulong key, Transform transform)> ExitRanges = new();
+	public List<VolumePortal> VolumePortals = new();
 
 	public unsafe void FillFromActiveLayout()
 	{
@@ -138,9 +140,44 @@ public class SceneDefinition
 		var exitRanges = LayoutUtils.FindPtr(ref layout->InstancesByType, InstanceType.ExitRange);
 		if (exitRanges != null)
 		{
+			var popPositions = new Dictionary<uint, Vector3>();
+			var popRanges = LayoutUtils.FindPtr(ref layout->InstancesByType, InstanceType.PopRange);
+			if (popRanges != null)
+			{
+				foreach (var (_, pv) in *popRanges)
+				{
+					popPositions[pv.Value->Id.InstanceKey] = pv.Value->GetTransformImpl()->Translation;
+				}
+			}
+
 			foreach (var (k, v) in *exitRanges)
 			{
-				ExitRanges.Add((k, *v.Value->GetTransformImpl()));
+				var cast = (ExitRangeLayoutInstance*)v.Value;
+				var xform = *v.Value->GetTransformImpl();
+				if (cast->ExitType == ExitRangeType.ZoneLine)
+				{
+					ExitRanges.Add((k, xform));
+				}
+				else if (cast->ExitType == ExitRangeType.Invisible
+					&& cast->TerritoryType == 0
+					&& cast->DestInstanceId != 0
+					&& popPositions.TryGetValue(cast->DestInstanceId, out var destPos))
+				{
+					var triggerPos = xform.Translation;
+					if (Vector3.Distance(triggerPos, destPos) >= 8.0f
+						&& MathF.Max(MathF.Abs(xform.Scale.X), MathF.Abs(xform.Scale.Y)) >= 2.0f)
+					{
+						var approachPos = triggerPos;
+						if (cast->ReturnInstanceId != 0
+							&& popPositions.TryGetValue(cast->ReturnInstanceId, out var returnPos))
+						{
+							float returnDist = Vector3.Distance(returnPos, triggerPos);
+							if (returnDist > 0.5f)
+								approachPos = triggerPos + Vector3.Normalize(returnPos - triggerPos) * MathF.Min(4.0f, returnDist * 0.5f);
+						}
+						VolumePortals.Add(new VolumePortal(triggerPos, approachPos, destPos));
+					}
+				}
 			}
 		}
 

@@ -182,6 +182,8 @@ public class NavmeshQuery
 	private readonly IDtQueryFilter _pathFilter = new TeleportAwareFilter();
 	private readonly IDtQueryFilter _reachableFilter = new FloodFillAwareFilter();
 	private readonly IDtQueryFilter _groundTailFilter;
+	private readonly List<VolumePortal> _volumePortals;
+	private readonly float? _diveCeilingY;
 
 	public List<long> LastPath => _lastPath;
 	private List<long> _lastPath = [];
@@ -198,6 +200,8 @@ public class NavmeshQuery
 		if (navmesh.Volume != null)
 			VolumeQuery = new(navmesh.Volume);
 		_groundTailFilter = VolumeQuery != null ? new FlyableLedgeDropFilter(_reachableFilter) : _reachableFilter;
+		_volumePortals = navmesh.VolumePortals ?? [];
+		_diveCeilingY = !float.IsNaN(navmesh.DiveCeilingY) ? navmesh.DiveCeilingY : null;
 	}
 
 	public List<Waypoint> PathfindMesh(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, float range, CancellationToken cancel, IDtQueryFilter? filter = null, float? cameraForwardYaw = null, Vector3? avoidCenter = null, float avoidRadius = 0)
@@ -345,6 +349,14 @@ public class NavmeshQuery
 		UnweightedMaxSteps: 0,
 		AllowUnweightedRetry: false);
 
+	private static readonly VolumeSearchBudget PortalZoneInitialBudget = new(
+		PrimaryMaxSteps: 8_000,
+		CoarseMaxExpanded: 6_000,
+		CoarseMaxStagnation: 2_000,
+		OctreeMaxPops: 0,
+		UnweightedMaxSteps: 0,
+		AllowUnweightedRetry: false);
+
 	public PathQueryResult PathfindVolumeWithMeta(Vector3 from, Vector3 to, bool useRaycast, bool useStringPulling, CancellationToken cancel, Vector3? avoidCenter = null, float avoidRadius = 0, float range = 0, ArrivalCrowdContext? crowdContext = null, int crowdRetryLevel = 0, bool isMounted = false)
 	{
 		LastVolumeStage = "";
@@ -399,7 +411,7 @@ public class NavmeshQuery
 		{
 			var simplex = Organic.RotatedSimplexField.CreateRandom(rng, cfg.SimplexWavelength);
 			var phero = Pheromones.CreateSnapshot(cfg.PheromoneDecaySeconds);
-			flightProfile = new Organic.FlightProfile(VolumeQuery.Volume, activeStartPos, targetPos, cfg, simplex, phero, Esdf);
+			flightProfile = new Organic.FlightProfile(VolumeQuery.Volume, activeStartPos, targetPos, cfg, simplex, phero, Esdf, _diveCeilingY);
 		}
 
 		if (endVoxel == VoxelMap.InvalidVoxel)
@@ -439,10 +451,22 @@ public class NavmeshQuery
 		}
 
 		ulong origStartVoxel = startVoxel;
-		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, activeStartPos, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback, StandardVolumeBudget);
+		var initialBudget = _volumePortals.Count > 0 ? PortalZoneInitialBudget : StandardVolumeBudget;
+		var voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, activeStartPos, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out bool reachedGoal, out bool usedFallback, out bool nodeSpanUsedFallback, initialBudget, allowOctreeFallback: _volumePortals.Count == 0);
 		string primaryStage = LastVolumeStage;
 		bool startOctreeDisconnected = VolumeQuery.LastOctreeStartDisconnected;
 		bool endOctreeDisconnected = VolumeQuery.LastOctreeEndDisconnected;
+
+		if (!reachedGoal && _volumePortals.Count > 0)
+		{
+			if (TryBuildVolumePortalPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, endVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, timer, out var portalResult))
+				return portalResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
+
+			voxelPath = FindVolumePathWithFallback(startVoxel, endVoxel, activeStartPos, targetPos, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile, out reachedGoal, out usedFallback, out nodeSpanUsedFallback, StandardVolumeBudget, allowOctreeFallback: true);
+			primaryStage = LastVolumeStage;
+			startOctreeDisconnected = VolumeQuery.LastOctreeStartDisconnected || startOctreeDisconnected;
+			endOctreeDisconnected = VolumeQuery.LastOctreeEndDisconnected || endOctreeDisconnected;
+		}
 
 		if (!reachedGoal && (VolumeQuery.NodeSpan.Length <= 256 || startOctreeDisconnected))
 		{
@@ -520,7 +544,7 @@ public class NavmeshQuery
 				rawAirPts.Add(landPos);
 
 				var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: landPos.Y)
+					? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: landPos.Y, diveCeilingY: _diveCeilingY)
 					: rawAirPts;
 
 				if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, airPts[^2], airPts[^1]))
@@ -626,7 +650,7 @@ public class NavmeshQuery
 
 							var landFloorCheck = CreateWalkableLandingFloorCheck(obsLandPos, obsLandPos.Y);
 							var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-								? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, obsLandVoxel, goalFloorY: obsLandPos.Y, isWalkableLandingFloor: landFloorCheck)
+								? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, obsLandVoxel, goalFloorY: obsLandPos.Y, isWalkableLandingFloor: landFloorCheck, diveCeilingY: _diveCeilingY)
 								: rawAirPts;
 
 							if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, airPts[^2], airPts[^1]))
@@ -698,7 +722,7 @@ public class NavmeshQuery
 
 					var landFloorCheck = CreateWalkableLandingFloorCheck(obsLandPos, obsLandPos.Y);
 					var airPts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-						? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, obsLandVoxel, goalFloorY: obsLandPos.Y, isWalkableLandingFloor: landFloorCheck)
+						? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawAirPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, obsLandVoxel, goalFloorY: obsLandPos.Y, isWalkableLandingFloor: landFloorCheck, diveCeilingY: _diveCeilingY)
 						: rawAirPts;
 
 					if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, airPts[^2], airPts[^1]))
@@ -800,7 +824,7 @@ public class NavmeshQuery
 			: null;
 
 		var pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
-			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor)
+			? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, rawPts, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor, diveCeilingY: _diveCeilingY)
 			: rawPts;
 
 		if (reachedGoal && pts.Count >= 2
@@ -866,6 +890,205 @@ public class NavmeshQuery
 		return new(pts.Select(p => new Waypoint(p)).ToList(), targetDispersed, targetCrowdRelocated, crowdRetryLevel);
 	}
 
+	private bool TryBuildVolumePortalPath(
+		Vector3 from,
+		Vector3 to,
+		Vector3 targetPos,
+		bool targetDispersed,
+		ulong startVoxel,
+		ulong endVoxel,
+		bool useRaycast,
+		float range,
+		CancellationToken cancel,
+		Vector3? avoidCenter,
+		float avoidRadius,
+		in Organic.OrganicConfigSnapshot cfg,
+		Timer timer,
+		out PathQueryResult result)
+	{
+		result = default;
+		if (VolumeQuery == null || _volumePortals.Count == 0)
+			return false;
+
+		var candidates = new List<(VolumePortal Portal, ulong ApproachVoxel, ulong DestVoxel, float Leg1Est, float Leg2Est, float Score)>(_volumePortals.Count);
+		for (int i = 0; i < _volumePortals.Count; ++i)
+		{
+			var p = _volumePortals[i];
+			if (avoidRadius > 0f && avoidCenter.HasValue
+				&& (FlatDistXZ(p.ApproachPos, avoidCenter.Value) < avoidRadius
+					|| FlatDistXZ(p.TriggerPos, avoidCenter.Value) < avoidRadius))
+			{
+				continue;
+			}
+
+			ulong approachVoxel = FindNearestVolumeVoxel(p.ApproachPos);
+			if (approachVoxel == VoxelMap.InvalidVoxel)
+				continue;
+			ulong destVoxel = FindNearestVolumeVoxel(p.DestPos);
+			if (destVoxel == VoxelMap.InvalidVoxel)
+				continue;
+
+			float leg1Est = Vector3.Distance(from, p.ApproachPos);
+			float leg2Est = Vector3.Distance(p.DestPos, targetPos);
+			candidates.Add((p, approachVoxel, destVoxel, leg1Est, leg2Est, leg1Est + leg2Est));
+		}
+
+		if (candidates.Count == 0)
+			return false;
+
+		candidates.Sort((a, b) => a.Score.CompareTo(b.Score));
+
+		var cfgLocal = cfg;
+		var rng = Random.Shared;
+		int maxAttempts = Math.Min(6, candidates.Count);
+		for (int i = 0; i < maxAttempts; ++i)
+		{
+			cancel.ThrowIfCancellationRequested();
+			var cand = candidates[i];
+			var portal = cand.Portal;
+
+			bool RunLeg(ulong legStartVoxel, ulong legEndVoxel, Vector3 legFrom, Vector3 legTo, float legEst, out List<(ulong voxel, Vector3 p)> legPath)
+			{
+				if (legEst <= 2.0f)
+				{
+					legPath = [(legStartVoxel, legFrom), (legEndVoxel, legTo)];
+					return true;
+				}
+
+				Organic.FlightProfile? legProfile = null;
+				if (cfgLocal.EnableOrganicMovement && (cfgLocal.EnableAnisotropicFlight || cfgLocal.EnableSimplexPheromone))
+				{
+					var simplex = Organic.RotatedSimplexField.CreateRandom(rng, cfgLocal.SimplexWavelength);
+					var phero = Pheromones.CreateSnapshot(cfgLocal.PheromoneDecaySeconds);
+					legProfile = new Organic.FlightProfile(VolumeQuery.Volume, legFrom, legTo, cfgLocal, simplex, phero, Esdf, _diveCeilingY);
+				}
+
+				if (legEst > 60.0f)
+				{
+					var coarse = VolumeQuery.TryFindCoarsePath(legStartVoxel, legEndVoxel, legFrom, legTo, useRaycast, cancel, avoidCenter, avoidRadius, legProfile, maxExpanded: 4_000, maxStagnation: 1_500);
+					if ((coarse == null || coarse.Count == 0) && legProfile != null)
+						coarse = VolumeQuery.TryFindCoarsePath(legStartVoxel, legEndVoxel, legFrom, legTo, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null, maxExpanded: 4_000, maxStagnation: 1_500);
+					if (coarse is { Count: > 0 })
+					{
+						legPath = coarse;
+						return true;
+					}
+
+					legPath = VolumeQuery.FindPath(legStartVoxel, legEndVoxel, legFrom, legTo, useRaycast, false, cancel, avoidCenter, avoidRadius, legProfile, maxSteps: 6_000);
+					return VolumeQuery.ReachedGoal && legPath.Count > 0;
+				}
+
+				legPath = VolumeQuery.FindPath(legStartVoxel, legEndVoxel, legFrom, legTo, useRaycast, false, cancel, avoidCenter, avoidRadius, legProfile, maxSteps: 4_000);
+				if (VolumeQuery.ReachedGoal && legPath.Count > 0)
+					return true;
+
+				if (VolumeQuery.NodeSpan.Length > 256)
+				{
+					var coarse = VolumeQuery.TryFindCoarsePath(legStartVoxel, legEndVoxel, legFrom, legTo, useRaycast, cancel, avoidCenter, avoidRadius, legProfile, maxExpanded: 3_000, maxStagnation: 1_000);
+					if ((coarse == null || coarse.Count == 0) && legProfile != null)
+						coarse = VolumeQuery.TryFindCoarsePath(legStartVoxel, legEndVoxel, legFrom, legTo, useRaycast, cancel, avoidCenter, avoidRadius, flightProfile: null, maxExpanded: 3_000, maxStagnation: 1_000);
+					if (coarse is { Count: > 0 })
+					{
+						legPath = coarse;
+						return true;
+					}
+				}
+
+				return false;
+			}
+
+			List<(ulong voxel, Vector3 p)> leg1Path;
+			List<(ulong voxel, Vector3 p)> leg2Path;
+			if (cand.Leg1Est <= cand.Leg2Est)
+			{
+				if (!RunLeg(startVoxel, cand.ApproachVoxel, from, portal.ApproachPos, cand.Leg1Est, out leg1Path))
+					continue;
+				if (!RunLeg(cand.DestVoxel, endVoxel, portal.DestPos, targetPos, cand.Leg2Est, out leg2Path))
+					continue;
+			}
+			else
+			{
+				if (!RunLeg(cand.DestVoxel, endVoxel, portal.DestPos, targetPos, cand.Leg2Est, out leg2Path))
+					continue;
+				if (!RunLeg(startVoxel, cand.ApproachVoxel, from, portal.ApproachPos, cand.Leg1Est, out leg1Path))
+					continue;
+			}
+
+			var leg1Raw = leg1Path.Select(r => r.p).ToList();
+			if (Vector3.DistanceSquared(leg1Raw[^1], portal.ApproachPos) > 0.25f)
+				leg1Raw.Add(portal.ApproachPos);
+
+			var leg2Raw = leg2Path.Select(r => r.p).ToList();
+			if (Vector3.DistanceSquared(leg2Raw[^1], targetPos) > 0.25f)
+				leg2Raw.Add(targetPos);
+
+			var leg1Pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
+				? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, leg1Raw, cfg, avoidCenter, avoidRadius, Esdf, startVoxel, cand.ApproachVoxel, goalFloorY: null, diveCeilingY: _diveCeilingY)
+				: leg1Raw;
+
+			float? goalFloorY = null;
+			var directFloor = FindNearestPointOnMesh(targetPos, halfExtentXZ: 1.5f, halfExtentY: 3.5f, allowUnreachable: true);
+			if (directFloor.HasValue)
+			{
+				float dy = targetPos.Y - directFloor.Value.Y;
+				if (FlatDistXZ(targetPos, directFloor.Value) <= 1.5f && dy is >= -0.75f and <= 3.5f)
+					goalFloorY = directFloor.Value.Y;
+			}
+			Func<Vector3, float, bool>? isWalkableLandingFloor = goalFloorY.HasValue
+				? CreateWalkableLandingFloorCheck(targetPos, goalFloorY.Value)
+				: null;
+
+			var leg2Pts = cfg.EnableOrganicMovement && cfg.EnableFlightSmoothing
+				? Organic.FlightTrajectorySmoother.Smooth(VolumeQuery.Volume, leg2Raw, cfg, avoidCenter, avoidRadius, Esdf, cand.DestVoxel, endVoxel, goalFloorY: goalFloorY, isWalkableLandingFloor: isWalkableLandingFloor, diveCeilingY: _diveCeilingY)
+				: leg2Raw;
+
+			var waypoints = new List<Waypoint>(leg1Pts.Count + leg2Pts.Count + 2);
+			for (int k = 0; k < leg1Pts.Count; ++k)
+				waypoints.Add(new(leg1Pts[k]));
+			waypoints.Add(new(portal.TriggerPos, Navmesh.AreaId.PortalTransition));
+			waypoints.Add(new(portal.DestPos, Navmesh.AreaId.PortalDestination));
+			for (int k = 0; k < leg2Pts.Count; ++k)
+			{
+				if (k == 0 && Vector3.DistanceSquared(leg2Pts[k], portal.DestPos) <= 0.25f * 0.25f)
+					continue;
+				waypoints.Add(new(leg2Pts[k]));
+			}
+
+			var rawCombined = new List<Vector3>(leg1Raw.Count + leg2Raw.Count + 2);
+			rawCombined.AddRange(leg1Raw);
+			rawCombined.Add(portal.TriggerPos);
+			rawCombined.Add(portal.DestPos);
+			rawCombined.AddRange(leg2Raw);
+
+			var finalCombined = waypoints.Select(w => w.Position).ToList();
+			LastVolumeStage = "volume_portal";
+			LastVolumeReachedGoal = true;
+			LastVolumeRawPoints = rawCombined;
+
+			NavRuntime.LogDebug($"[pathfind] volume portal route via {portal.TriggerPos} -> {portal.DestPos} ({waypoints.Count} pts, {timer.Elapsed().TotalMilliseconds:f1}ms)");
+			NavRuntime.OnPathQuery?.Invoke(new(
+				"query.volume",
+				from,
+				to,
+				targetPos,
+				targetDispersed,
+				Flying: true,
+				range,
+				avoidCenter,
+				avoidRadius,
+				timer.Elapsed().TotalMilliseconds,
+				ReachedGoal: true,
+				UsedFallback: true,
+				rawCombined,
+				finalCombined));
+
+			result = new(waypoints, targetDispersed);
+			return true;
+		}
+
+		return false;
+	}
+
 	private List<(ulong voxel, Vector3 p)> FindVolumePathWithFallback(
 		ulong startVoxel,
 		ulong endVoxel,
@@ -879,7 +1102,8 @@ public class NavmeshQuery
 		out bool reachedGoal,
 		out bool usedFallback,
 		out bool nodeSpanUsedFallback,
-		VolumeSearchBudget? budgetOverride = null)
+		VolumeSearchBudget? budgetOverride = null,
+		bool allowOctreeFallback = true)
 	{
 		var budget = budgetOverride ?? StandardVolumeBudget;
 		var voxelPath = VolumeQuery!.FindPath(startVoxel, endVoxel, from, targetPos, useRaycast, false, cancel, avoidCenter, avoidRadius, flightProfile, maxSteps: budget.PrimaryMaxSteps);
@@ -902,14 +1126,17 @@ public class NavmeshQuery
 				return coarsePath;
 			}
 
-			var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius, maxPops: budget.OctreeMaxPops);
-			if (octreePath.Count > 0)
+			if (allowOctreeFallback && budget.OctreeMaxPops > 0)
 			{
-				NavRuntime.LogDebug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
-				reachedGoal = true;
-				usedFallback = true;
-				LastVolumeStage = "octree_bidir";
-				return octreePath;
+				var octreePath = VolumeQuery.FindPathOctreeFallback(startVoxel, endVoxel, from, targetPos, cancel, avoidCenter, avoidRadius, maxPops: budget.OctreeMaxPops);
+				if (octreePath.Count > 0)
+				{
+					NavRuntime.LogDebug($"[pathfind] octree volume fallback reached goal voxel {endVoxel:X} ({octreePath.Count} pts)");
+					reachedGoal = true;
+					usedFallback = true;
+					LastVolumeStage = "octree_bidir";
+					return octreePath;
+				}
 			}
 		}
 
@@ -1621,7 +1848,7 @@ public class NavmeshQuery
 
 				var landFloorCheck = CreateWalkableLandingFloorCheck(cand.LandPos, cand.LandPos.Y);
 				var airPts = cfgLocal.EnableOrganicMovement && cfgLocal.EnableFlightSmoothing
-					? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfgLocal, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y, isWalkableLandingFloor: landFloorCheck)
+					? Organic.FlightTrajectorySmoother.Smooth(volume, rawAirPts, cfgLocal, avoidCenter, avoidRadius, Esdf, startVoxel, landVoxel, goalFloorY: cand.LandPos.Y, isWalkableLandingFloor: landFloorCheck, diveCeilingY: _diveCeilingY)
 					: rawAirPts;
 
 				if (airPts.Count >= 2 && Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(volume, Esdf, airPts[^2], airPts[^1]))

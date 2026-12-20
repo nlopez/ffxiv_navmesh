@@ -21,7 +21,8 @@ public static class FlightTrajectorySmoother
         ulong startVoxel = VoxelMap.InvalidVoxel,
         ulong endVoxel = VoxelMap.InvalidVoxel,
         float? goalFloorY = null,
-        Func<Vector3, float, bool>? isWalkableLandingFloor = null)
+        Func<Vector3, float, bool>? isWalkableLandingFloor = null,
+        float? diveCeilingY = null)
     {
         if (rawPoints.Count <= 1 || !cfg.EnableFlightSmoothing)
             return rawPoints;
@@ -61,13 +62,16 @@ public static class FlightTrajectorySmoother
         bool goalIsGround = goalFloorY.HasValue || endDownClear <= 2.5f;
         float floorY = goalFloorY ?? (pts[^1].Y - endDownClear);
         float endD2 = (esdf != null && esdf.Has2D && esdf.Sample2D(pts[^1], out float sampledEndD2, out _)) ? sampledEndD2 : 1.0f;
+        float? maxUnderwaterY = diveCeilingY.HasValue && pts[0].Y < diveCeilingY.Value - 1.0f && pts[^1].Y < diveCeilingY.Value - 1.0f
+            ? diveCeilingY.Value - 2.5f
+            : null;
 
         // If A* collapsed to 2 endpoints over a long distance, seed a gentle liftoff-cruise-flare arc when unobstructed
         if (pts.Count == 2 && cfg.EnableAnisotropicFlight)
         {
             float distXZ = FlatDist(pts[0], pts[1]);
             if (distXZ > 28f)
-                TryInsertCruiseArc(volume, pts, cfg.FlightCruiseClearance, startAnchor, endAnchor, avoidCenter, avoidRadius);
+                TryInsertCruiseArc(volume, pts, cfg.FlightCruiseClearance, startAnchor, endAnchor, avoidCenter, avoidRadius, maxUnderwaterY);
         }
 
         if (pts.Count == 2 && cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
@@ -97,11 +101,11 @@ public static class FlightTrajectorySmoother
 
         for (int pass = 0; pass < 5; ++pass)
         {
-            ApplyBankedTurnPass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
-            ApplyPitchFlarePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
-            ApplyHeadroomClearancePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            ApplyBankedTurnPass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
+            ApplyPitchFlarePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
+            ApplyHeadroomClearancePass(volume, esdf, work, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
             if (cfg.EnableEsdfWallRepulsion && esdf != null && esdf.Has3D)
-                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                ApplyEsdfRepulsionPass(volume, esdf, work, cfg, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
         }
 
         if (goalIsGround && esdf != null && esdf.Has3D && work.Count >= 2)
@@ -178,11 +182,18 @@ public static class FlightTrajectorySmoother
         Vector3 startAnchor,
         Vector3 endAnchor,
         Vector3? avoidCenter,
-        float avoidRadius)
+        float avoidRadius,
+        float? maxUnderwaterY)
     {
         var a = pts[0];
         var b = pts[1];
         float cruiseY = MathF.Max(a.Y, b.Y) + MathF.Min(cruiseClearance * 0.5f, 10f);
+        if (maxUnderwaterY.HasValue)
+        {
+            cruiseY = MathF.Min(cruiseY, maxUnderwaterY.Value);
+            if (cruiseY <= MathF.Max(a.Y, b.Y) + 1.0f)
+                return;
+        }
         float t2 = MathF.Min(0.75f, MathF.Max(0.50f, 1f - 20f / MathF.Max(1f, FlatDist(a, b))));
         var p1 = new Vector3(a.X + (b.X - a.X) * 0.20f, cruiseY, a.Z + (b.Z - a.Z) * 0.20f);
         var p2 = new Vector3(a.X + (b.X - a.X) * t2, cruiseY, a.Z + (b.Z - a.Z) * t2);
@@ -259,7 +270,7 @@ public static class FlightTrajectorySmoother
         return outPts;
     }
 
-    private static void ApplyBankedTurnPass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
+    private static void ApplyBankedTurnPass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor, float? maxUnderwaterY)
     {
         var startPos = pts[0];
         for (int i = 1; i < pts.Count - 1; ++i)
@@ -278,7 +289,7 @@ public static class FlightTrajectorySmoother
                 {
                     var verticalTarget = 0.25f * prev + 0.50f * cur + 0.25f * next;
                     var verticalDesired = Vector3.Lerp(cur, verticalTarget, 0.65f);
-                    TryMovePoint(volume, esdf, pts, i, verticalDesired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                    TryMovePoint(volume, esdf, pts, i, verticalDesired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
                 }
                 continue;
             }
@@ -296,11 +307,11 @@ public static class FlightTrajectorySmoother
             float blend = Math.Clamp(turnAngle / MathF.PI, 0.25f, 0.75f);
             var desired = Vector3.Lerp(cur, bezierTarget, blend);
 
-            TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
         }
     }
 
-    private static void ApplyPitchFlarePass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
+    private static void ApplyPitchFlarePass(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor, float? maxUnderwaterY)
     {
         var startPos = pts[0];
         var endPos = pts[^1];
@@ -332,7 +343,7 @@ public static class FlightTrajectorySmoother
             if (MathF.Abs(deltaPitch) > MaxPitchAccelPerNode || (goalIsGround && distToEndXZ < 22f && cur.Y > glideY))
             {
                 var desired = new Vector3(cur.X, MathHelperLerp(cur.Y, targetY, 0.45f), cur.Z);
-                TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+                TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
             }
         }
     }
@@ -349,7 +360,8 @@ public static class FlightTrajectorySmoother
         float avoidRadius,
         float floorY,
         float endD2,
-        Func<Vector3, float, bool>? isWalkableLandingFloor)
+        Func<Vector3, float, bool>? isWalkableLandingFloor,
+        float? maxUnderwaterY)
     {
         var startPos = pts[0];
         for (int i = 1; i < pts.Count - 1; ++i)
@@ -367,7 +379,7 @@ public static class FlightTrajectorySmoother
 
             float actualDrop = MathF.Min(drop, maxDrop);
             var desired = new Vector3(cur.X, cur.Y - actualDrop, cur.Z);
-            TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            TryMovePoint(volume, esdf, pts, i, desired, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
         }
     }
 
@@ -384,7 +396,8 @@ public static class FlightTrajectorySmoother
         float avoidRadius,
         float floorY,
         float endD2,
-        Func<Vector3, float, bool>? isWalkableLandingFloor)
+        Func<Vector3, float, bool>? isWalkableLandingFloor,
+        float? maxUnderwaterY)
     {
         var startPos = pts[0];
         var endPos = pts[^1];
@@ -428,7 +441,7 @@ public static class FlightTrajectorySmoother
 
             float u = 1f - dist / effectiveRadius;
             float pushMag = MathF.Min(1.5f, weight * u * u) * endFade;
-            TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor);
+            TryMovePoint(volume, esdf, pts, i, cur + grad * pushMag, startPos, startIsGround, goalIsGround, startAnchor, endAnchor, avoidCenter, avoidRadius, floorY, endD2, isWalkableLandingFloor, maxUnderwaterY);
         }
     }
 
@@ -1264,9 +1277,11 @@ public static class FlightTrajectorySmoother
         return true;
     }
 
-    private static void TryMovePoint(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, int index, Vector3 desired, Vector3 startPos, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor)
+    private static void TryMovePoint(VoxelMap volume, Gpu.EsdfField? esdf, List<Vector3> pts, int index, Vector3 desired, Vector3 startPos, bool startIsGround, bool goalIsGround, Vector3 startAnchor, Vector3 endAnchor, Vector3? avoidCenter, float avoidRadius, float floorY, float endD2, Func<Vector3, float, bool>? isWalkableLandingFloor, float? maxUnderwaterY)
     {
         var orig = pts[index];
+        if (maxUnderwaterY.HasValue && orig.Y <= maxUnderwaterY.Value && desired.Y > maxUnderwaterY.Value)
+            desired.Y = maxUnderwaterY.Value;
         var prev = index - 1 == 0 ? startAnchor : pts[index - 1];
         var next = index + 1 == pts.Count - 1 ? endAnchor : pts[index + 1];
         var prevPos = pts[index - 1];

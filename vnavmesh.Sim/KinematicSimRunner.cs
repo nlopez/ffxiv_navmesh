@@ -147,6 +147,21 @@ public static class KinematicSimRunner
             while (remaining.Count > 0)
             {
                 var wp = remaining[0];
+                if (wp.Type == Navmesh.Navmesh.AreaId.PortalTransition
+                    && remaining.Count >= 2
+                    && remaining[1].Type == Navmesh.Navmesh.AreaId.PortalDestination)
+                {
+                    if (Vector3.Distance(pos, wp.Position) <= 4.2f)
+                    {
+                        pos = remaining[1].Position;
+                        remaining.RemoveRange(0, 2);
+                        steering.Reset();
+                        stallSec = 0f;
+                        continue;
+                    }
+                    break;
+                }
+
                 bool isLandingWp = wp.Type == Navmesh.Navmesh.AreaId.LandingTransition;
                 bool isLast = remaining.Count == 1;
                 float d3 = Vector3.Distance(pos, wp.Position);
@@ -414,6 +429,14 @@ public static class KinematicSimRunner
                 float candAgl = floorBelowY.HasValue ? candPos.Y - floorBelowY.Value : agl;
                 bool isBlockedAt(Vector3 p, float pAgl)
                 {
+                    if (remaining.Count >= 2
+                        && remaining[0].Type == Navmesh.Navmesh.AreaId.PortalTransition
+                        && remaining[1].Type == Navmesh.Navmesh.AreaId.PortalDestination
+                        && Vector3.Distance(p, remaining[0].Position) <= 4.5f)
+                    {
+                        return false;
+                    }
+
                     // Ground L2 voxels are 2m x 2m x 2m; skimming / takeoff / touchdown within 2.15m AGL is valid
                     if (!float.IsNaN(pAgl) && pAgl <= 2.15f)
                         return false;

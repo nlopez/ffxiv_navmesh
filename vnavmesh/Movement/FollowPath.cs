@@ -66,6 +66,7 @@ public class FollowPath : IDisposable
 	private byte _lastTelemetryLandingFlags;
 	private bool _wasLandingTimedOut;
 	private float _recentJumpSec;
+	private float _portalTransitionWaitSec;
 
 	private Vector3? _originalFinalDestination;
 	private float _originalDestRange;
@@ -120,6 +121,32 @@ public class FollowPath : IDisposable
 		else if (_recentJumpSec > 0f)
 			_recentJumpSec = MathF.Max(0f, _recentJumpSec - dt);
 
+		int portalTransitionIdx = FindPortalTransitionIndex();
+		if (portalTransitionIdx >= 0 && portalTransitionIdx + 1 < Waypoints.Count && Waypoints[portalTransitionIdx + 1].Type == Navmesh.AreaId.PortalDestination)
+		{
+			var triggerPos = Waypoints[portalTransitionIdx].Position;
+			var destPos = Waypoints[portalTransitionIdx + 1].Position;
+			float distToDest = Vector3.Distance(player.Position, destPos);
+			float distToTrigger = Vector3.Distance(player.Position, triggerPos);
+			bool teleported = posPreviousFrame.HasValue && Vector3.Distance(player.Position, posPreviousFrame.Value) >= 8.0f;
+			if (distToDest <= 12.0f && (teleported || distToDest < distToTrigger))
+			{
+				Waypoints.RemoveRange(0, portalTransitionIdx + 2);
+				_stuckAnchorPos = null;
+				_millisecondsNearStuckAnchor = 0;
+				_millisecondsWithNoSignificantMovement = 0;
+				_portalTransitionWaitSec = 0f;
+				_steering.Reset();
+				ResetLandingState();
+				portalTransitionIdx = FindPortalTransitionIndex();
+			}
+		}
+		if (Waypoints.Count > 0 && Waypoints[0].Type == Navmesh.AreaId.PortalDestination && Vector3.Distance(player.Position, Waypoints[0].Position) <= 12.0f)
+		{
+			Waypoints.RemoveAt(0);
+			portalTransitionIdx = FindPortalTransitionIndex();
+		}
+
 		int landingTransitionIdx = !IgnoreDeltaY ? FindLandingTransitionIndex() : -1;
 		if (landingTransitionIdx >= 0 && !inFlight && !isDiving
 			&& ((_wasInFlightOnPath && FlatDist(player.Position, Waypoints[landingTransitionIdx].Position) <= 8.0f)
@@ -139,7 +166,11 @@ public class FollowPath : IDisposable
 		Vector3? landingFloorPos = null;
 		bool hasLandingTransition = landingTransitionIdx >= 0;
 		bool needsLanding = false;
-		if (hasLandingTransition)
+		if (portalTransitionIdx >= 0)
+		{
+			needsLanding = false;
+		}
+		else if (hasLandingTransition)
 		{
 			needsLanding = true;
 			landingFloorPos = Waypoints[landingTransitionIdx].Position;
@@ -198,6 +229,9 @@ public class FollowPath : IDisposable
 					break;
 				}
 			}
+
+			if (iid == Navmesh.AreaId.PortalTransition && Waypoints.Count >= 2 && Waypoints[1].Type == Navmesh.AreaId.PortalDestination)
+				break;
 
 			if (CheckCondition(iid, out var proceed))
 			{
@@ -344,45 +378,62 @@ public class FollowPath : IDisposable
 		}
 		else
 		{
-			if (Service.Config.StopOnStuck && posPreviousFrame.HasValue)
+			bool inZoneTransition = Service.Condition.Any(ConditionFlag.BetweenAreas, ConditionFlag.BetweenAreas51, ConditionFlag.OccupiedInCutSceneEvent);
+			bool waitingAtPortal = Waypoints.Count >= 2
+				&& Waypoints[0].Type == Navmesh.AreaId.PortalTransition
+				&& Waypoints[1].Type == Navmesh.AreaId.PortalDestination
+				&& Vector3.Distance(player.Position, Waypoints[0].Position) <= 4.5f;
+			if (inZoneTransition || (waitingAtPortal && _portalTransitionWaitSec < 5.0f))
 			{
-				float delta = fwk.UpdateDelta.Milliseconds / 1000f;
-				float distance = Vector3.Distance(player.Position, posPreviousFrame.Value) / delta;
-				if (distance <= Service.Config.StuckTolerance)
+				if (waitingAtPortal)
+					_portalTransitionWaitSec += dt;
+				_millisecondsWithNoSignificantMovement = 0;
+				_millisecondsNearStuckAnchor = 0;
+				_stuckAnchorPos = player.Position;
+			}
+			else
+			{
+				_portalTransitionWaitSec = 0f;
+				if (Service.Config.StopOnStuck && posPreviousFrame.HasValue)
 				{
-					_millisecondsWithNoSignificantMovement += fwk.UpdateDelta.Milliseconds;
-				}
-				else
-				{
-					_millisecondsWithNoSignificantMovement = 0;
-				}
-
-				if (!_stuckAnchorPos.HasValue || Vector3.Distance(player.Position, _stuckAnchorPos.Value) > 0.35f)
-				{
-					_stuckAnchorPos = player.Position;
-					_millisecondsNearStuckAnchor = 0;
-				}
-				else
-				{
-					_millisecondsNearStuckAnchor += fwk.UpdateDelta.Milliseconds;
-				}
-
-				if (_millisecondsWithNoSignificantMovement >= Service.Config.StuckTimeoutMs
-					|| (!inFlight && _millisecondsNearStuckAnchor >= Math.Max(Service.Config.StuckTimeoutMs, 1200)))
-				{
-					var destination = Waypoints[^1];
-					Service.Telemetry.RecordEvent("follow.stuck", new()
+					float delta = fwk.UpdateDelta.Milliseconds / 1000f;
+					float distance = Vector3.Distance(player.Position, posPreviousFrame.Value) / delta;
+					if (distance <= Service.Config.StuckTolerance)
 					{
-						["pos"] = PathTelemetryRecorder.V3(player.Position),
-						["dest"] = PathTelemetryRecorder.V3(destination.Position),
-						["ignoreDeltaY"] = IgnoreDeltaY,
-						["inFlight"] = inFlight,
-						["remainingWaypoints"] = Waypoints.Count,
-					});
-					Service.Telemetry.TryAutoDump(_manager, this, "stuck");
-					Stop();
-					OnStuck?.Invoke(destination.Position, !IgnoreDeltaY, DestinationTolerance);
-					return;
+						_millisecondsWithNoSignificantMovement += fwk.UpdateDelta.Milliseconds;
+					}
+					else
+					{
+						_millisecondsWithNoSignificantMovement = 0;
+					}
+
+					if (!_stuckAnchorPos.HasValue || Vector3.Distance(player.Position, _stuckAnchorPos.Value) > 0.35f)
+					{
+						_stuckAnchorPos = player.Position;
+						_millisecondsNearStuckAnchor = 0;
+					}
+					else
+					{
+						_millisecondsNearStuckAnchor += fwk.UpdateDelta.Milliseconds;
+					}
+
+					if (_millisecondsWithNoSignificantMovement >= Service.Config.StuckTimeoutMs
+						|| (!inFlight && _millisecondsNearStuckAnchor >= Math.Max(Service.Config.StuckTimeoutMs, 1200)))
+					{
+						var destination = Waypoints[^1];
+						Service.Telemetry.RecordEvent("follow.stuck", new()
+						{
+							["pos"] = PathTelemetryRecorder.V3(player.Position),
+							["dest"] = PathTelemetryRecorder.V3(destination.Position),
+							["ignoreDeltaY"] = IgnoreDeltaY,
+							["inFlight"] = inFlight,
+							["remainingWaypoints"] = Waypoints.Count,
+						});
+						Service.Telemetry.TryAutoDump(_manager, this, "stuck");
+						Stop();
+						OnStuck?.Invoke(destination.Position, !IgnoreDeltaY, DestinationTolerance);
+						return;
+					}
 				}
 			}
 
@@ -1061,6 +1112,16 @@ public class FollowPath : IDisposable
 		return -1;
 	}
 
+	private int FindPortalTransitionIndex()
+	{
+		for (int i = 0; i < Waypoints.Count; ++i)
+		{
+			if (Waypoints[i].Type == Navmesh.AreaId.PortalTransition)
+				return i;
+		}
+		return -1;
+	}
+
 	private bool AreWaypointsNearTargetUpTo(int endIndex, Vector3 targetPos)
 	{
 		if (Waypoints.Count == 0 || endIndex < 0 || endIndex >= Waypoints.Count)
@@ -1430,6 +1491,7 @@ public class FollowPath : IDisposable
 		_stuckAnchorPos = null;
 		_millisecondsNearStuckAnchor = 0;
 		_recentJumpSec = 0f;
+		_portalTransitionWaitSec = 0f;
 		_originalFinalDestination = null;
 		_originalDestRange = 0f;
 		_crowdRetryLevel = 0;
@@ -1503,6 +1565,7 @@ public class FollowPath : IDisposable
 		_millisecondsNearStuckAnchor = 0;
 		_steering.Reset();
 		_recentJumpSec = 0f;
+		_portalTransitionWaitSec = 0f;
 		_originalFinalDestination = originalDestination ?? restoredOrigDest ?? (waypoints.Count > 0 ? waypoints[^1].Position : null);
 		_originalDestRange = originalDestRange ?? restoredOrigRange ?? destTolerance;
 		_crowdRetryLevel = crowdRetryLevel != 0 ? crowdRetryLevel : restoredCrowdRetryLevel;
@@ -1540,6 +1603,7 @@ public class FollowPath : IDisposable
 		_stuckAnchorPos = null;
 		_millisecondsNearStuckAnchor = 0;
 		_recentJumpSec = 0f;
+		_portalTransitionWaitSec = 0f;
 		_originalFinalDestination = null;
 		_originalDestRange = 0f;
 		_crowdRetryLevel = 0;

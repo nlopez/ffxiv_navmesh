@@ -62,6 +62,8 @@ public class SceneExtractor
 	}
 
 	public Dictionary<string, Mesh> Meshes { get; private set; } = [];
+	public List<VolumePortal> VolumePortals { get; private set; } = [];
+	public float DiveCeilingY = float.NaN;
 
 	private const string _keyAnalyticBox = "<box>";
 	private const string _keyAnalyticSphere = "<sphere>";
@@ -130,6 +132,7 @@ public class SceneExtractor
 			}
 		}
 
+		VolumePortals = [.. scene.VolumePortals];
 		if (pendingParses.Count > 0)
 		{
 			Parallel.For(0, pendingParses.Count, i =>
@@ -138,6 +141,30 @@ public class SceneExtractor
 				ParseMeshBytes(mesh, rawBytes);
 			});
 		}
+
+		float minDiveY = float.PositiveInfinity;
+		int diveTriCount = 0;
+		foreach (var mesh in Meshes.Values)
+		{
+			if (mesh.MeshType != MeshType.Terrain)
+				continue;
+			foreach (var part in mesh.Parts)
+			{
+				var verts = part.Vertices;
+				foreach (var p in part.Primitives)
+				{
+					if ((p.Material & 0x1000000UL) != 0)
+					{
+						float cy = (verts[p.V1].Y + verts[p.V2].Y + verts[p.V3].Y) * (1f / 3f);
+						if (cy < minDiveY)
+							minDiveY = cy;
+						diveTriCount++;
+					}
+				}
+			}
+		}
+		if (diveTriCount > 0)
+			DiveCeilingY = minDiveY;
 
 		foreach (var part in scene.BgParts)
 		{

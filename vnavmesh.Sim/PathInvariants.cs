@@ -112,11 +112,24 @@ public static class PathInvariants
 
         // Build flight polyline points (include `from` only if sufficiently separated and in empty voxel)
         var flightPts = new List<Vector3>(flightEndIdx + 2);
+        var portalJumpSegIndices = new HashSet<int>();
+        var portalTriggerIndices = new HashSet<int>();
+        var portalDestIndices = new HashSet<int>();
         var (fromVox, fromEmpty) = volume.FindLeafVoxel(from);
         if (Vector3.Distance(from, waypoints[0].Position) > 0.3f && fromVox != VoxelMap.InvalidVoxel && fromEmpty)
             flightPts.Add(from);
         for (int i = 0; i <= flightEndIdx; ++i)
+        {
+            if (i + 1 <= flightEndIdx
+                && waypoints[i].Type == Navmesh.Navmesh.AreaId.PortalTransition
+                && waypoints[i + 1].Type == Navmesh.Navmesh.AreaId.PortalDestination)
+            {
+                portalJumpSegIndices.Add(flightPts.Count);
+                portalTriggerIndices.Add(flightPts.Count);
+                portalDestIndices.Add(flightPts.Count + 1);
+            }
             flightPts.Add(waypoints[i].Position);
+        }
 
         var flightEndPos = flightPts[^1];
 
@@ -134,9 +147,28 @@ public static class PathInvariants
             endIsGround = groundGoal.HasValue && Vector3.Distance(groundGoal.Value, flightEndPos) <= 2.5f;
         }
 
+        bool endIsSeafloorTarget = false;
+        if (!endIsGround)
+        {
+            var (_, endVoxEmpty) = volume.FindLeafVoxel(flightEndPos);
+            if (!endVoxEmpty)
+            {
+                for (float dy = 0.5f; dy <= 4.0f; dy += 0.5f)
+                {
+                    var (av, ae) = volume.FindLeafVoxel(new Vector3(flightEndPos.X, flightEndPos.Y + dy, flightEndPos.Z));
+                    if (av != VoxelMap.InvalidVoxel && ae)
+                    {
+                        endIsSeafloorTarget = true;
+                        break;
+                    }
+                }
+            }
+        }
+        bool allowEndTrim = endIsGround || endIsSeafloorTarget;
+
         // Compute LOS and interior ESDF/solid checks on flight polyline
         var (brokenCount, minEsdf, hitSolidInterior) = EvaluatePolylineClearance(
-            mesh, query, volume, flightPts, from, flightEndPos, startIsGround, endIsGround, recordCollision: true);
+            mesh, query, volume, flightPts, from, flightEndPos, startIsGround, allowEndTrim, recordCollision: true, portalJumpSegIndices, portalTriggerIndices, portalDestIndices);
 
         report.LosBrokenSegments = brokenCount;
         report.MinFlightEsdf = minEsdf;
@@ -182,8 +214,37 @@ public static class PathInvariants
                 }
             }
 
+            HashSet<int>? rawPortalJumps = null;
+            HashSet<int>? rawPortalTriggers = null;
+            HashSet<int>? rawPortalDests = null;
+            if (portalJumpSegIndices.Count > 0)
+            {
+                rawPortalJumps = new HashSet<int>();
+                rawPortalTriggers = new HashSet<int>();
+                rawPortalDests = new HashSet<int>();
+                foreach (int pIdx in portalJumpSegIndices)
+                {
+                    if (pIdx + 1 < flightPts.Count)
+                    {
+                        var trig = flightPts[pIdx];
+                        var dst = flightPts[pIdx + 1];
+                        for (int r = 0; r + 1 < rawFlightPts.Count; ++r)
+                        {
+                            if (Vector3.DistanceSquared(rawFlightPts[r], trig) < 0.01f
+                                && Vector3.DistanceSquared(rawFlightPts[r + 1], dst) < 0.01f)
+                            {
+                                rawPortalJumps.Add(r);
+                                rawPortalTriggers.Add(r);
+                                rawPortalDests.Add(r + 1);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             var (rawBroken, rawMinEsdf, _) = EvaluatePolylineClearance(
-                mesh, query, volume, rawFlightPts, from, flightEndPos, startIsGround, endIsGround, recordCollision: false);
+                mesh, query, volume, rawFlightPts, from, flightEndPos, startIsGround, allowEndTrim, recordCollision: false, rawPortalJumps, rawPortalTriggers, rawPortalDests);
             report.RawLosBrokenSegments = rawBroken;
 
             bool smoothBrokeLos = rawBroken == 0 && brokenCount > 0;
@@ -256,7 +317,10 @@ public static class PathInvariants
         Vector3 globalEnd,
         bool startIsGround,
         bool endIsGround,
-        bool recordCollision)
+        bool recordCollision,
+        HashSet<int>? portalJumpSegIndices = null,
+        HashSet<int>? portalTriggerIndices = null,
+        HashSet<int>? portalDestIndices = null)
     {
         int broken = 0;
         float minEsdf = float.NaN;
@@ -265,14 +329,20 @@ public static class PathInvariants
 
         for (int i = 0; i + 1 < pts.Count; ++i)
         {
+            if (portalJumpSegIndices != null && portalJumpSegIndices.Contains(i))
+                continue;
+
             var a = pts[i];
             var b = pts[i + 1];
             float segLen = Vector3.Distance(a, b);
             if (segLen < 1e-3f)
                 continue;
 
+            bool aIsPortalDest = portalDestIndices != null && portalDestIndices.Contains(i);
+            bool bIsPortalTrigger = portalTriggerIndices != null && portalTriggerIndices.Contains(i + 1);
+
             // LOS check (skip first/last 0.6m when endpoint is within 2.2m of a walkable ground start/end)
-            if (!CheckSegmentLos(query, volume, a, b, globalStart, globalEnd, startIsGround, endIsGround))
+            if (!CheckSegmentLos(query, volume, a, b, globalStart, globalEnd, startIsGround, endIsGround, aIsPortalDest, bIsPortalTrigger))
                 broken++;
 
             // Dense 0.5m sampling for ESDF & interior solid voxels
@@ -285,6 +355,10 @@ public static class PathInvariants
                 float dStart = Vector3.Distance(p, globalStart);
                 float dEnd = Vector3.Distance(p, globalEnd);
                 if (dStart <= 2.5f || dEnd <= 2.5f)
+                    continue;
+                if (bIsPortalTrigger && Vector3.Distance(p, b) <= 4.0f)
+                    continue;
+                if (aIsPortalDest && Vector3.Distance(p, a) <= 2.5f)
                     continue;
 
                 bool hasLocalFloor = false;
@@ -337,7 +411,9 @@ public static class PathInvariants
         Vector3 globalStart,
         Vector3 globalEnd,
         bool startIsGround,
-        bool endIsGround)
+        bool endIsGround,
+        bool aIsPortalDest = false,
+        bool bIsPortalTrigger = false)
     {
         var dir = b - a;
         float len = dir.Length();
@@ -348,9 +424,11 @@ public static class PathInvariants
         Vector3 pa = a;
         Vector3 pb = b;
 
-        bool aNearGroundEnd = (startIsGround && Vector3.Distance(a, globalStart) <= 2.2f)
+        bool aNearGroundEnd = aIsPortalDest
+            || (startIsGround && Vector3.Distance(a, globalStart) <= 2.2f)
             || (endIsGround && Vector3.Distance(a, globalEnd) <= 2.2f);
-        bool bNearGroundEnd = (startIsGround && Vector3.Distance(b, globalStart) <= 2.2f)
+        bool bNearGroundEnd = bIsPortalTrigger
+            || (startIsGround && Vector3.Distance(b, globalStart) <= 2.2f)
             || (endIsGround && Vector3.Distance(b, globalEnd) <= 2.2f);
 
         var (va, ea) = volume.FindLeafVoxel(pa);
@@ -365,7 +443,7 @@ public static class PathInvariants
         var (vb, eb) = volume.FindLeafVoxel(pb);
         if (bNearGroundEnd && (vb == VoxelMap.InvalidVoxel || !eb))
         {
-            if (!TryTrimGroundEndpoint(query, volume, b, -unit, len, ref pb, ref vb, ref eb, allowExtendedWalkableTrim: true))
+            if (!TryTrimGroundEndpoint(query, volume, b, -unit, len, ref pb, ref vb, ref eb, allowExtendedWalkableTrim: true, baseMaxTrim: bIsPortalTrigger ? 4.0f : 3.5f))
                 return false;
             if (vb == VoxelMap.InvalidVoxel || !eb)
                 return true;
@@ -390,9 +468,10 @@ public static class PathInvariants
         ref Vector3 p,
         ref ulong vox,
         ref bool empty,
-        bool allowExtendedWalkableTrim)
+        bool allowExtendedWalkableTrim,
+        float baseMaxTrim = 3.5f)
     {
-        float maxTrim = MathF.Min(len - 0.25f, 3.5f);
+        float maxTrim = MathF.Min(len - 0.25f, baseMaxTrim);
         for (float d = 0.5f; d <= maxTrim; d += 0.5f)
         {
             p = endpoint + inwardUnit * d;
@@ -401,7 +480,7 @@ public static class PathInvariants
                 return true;
         }
 
-        if (len <= 3.5f)
+        if (len <= baseMaxTrim)
             return true;
 
         if (!allowExtendedWalkableTrim)
@@ -410,7 +489,7 @@ public static class PathInvariants
         bool stayedOverWalkableGround = true;
         bool checkedExt = false;
         float extMaxTrim = MathF.Min(len - 0.25f, 7.5f);
-        for (float d = 4.0f; d <= extMaxTrim; d += 0.5f)
+        for (float d = baseMaxTrim + 0.5f; d <= extMaxTrim; d += 0.5f)
         {
             checkedExt = true;
             p = endpoint + inwardUnit * d;

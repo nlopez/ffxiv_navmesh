@@ -86,7 +86,13 @@ public class NavmeshBuilder : IDisposable
         var navmesh = new DtNavMesh(navmeshParams, Settings.PolyMaxVerts);
         var volume = flyable ? new VoxelMap(BoundsMin, BoundsMax, Settings.NumTiles) : null;
         var esdf = Service.Config.EnableEsdfWallRepulsion ? new Gpu.EsdfField(BoundsMin, BoundsMax, NumTilesX, NumTilesZ, flyable) : null;
-        Navmesh = new(customization.Version, navmesh, volume, esdf);
+        Navmesh = new(
+            customization.Version,
+            navmesh,
+            volume,
+            esdf,
+            flyable && prebuiltScene.VolumePortals.Count > 0 ? [.. prebuiltScene.VolumePortals] : null,
+            flyable ? prebuiltScene.DiveCeilingY : float.NaN);
 
         bool useGpuVoxel = Service.Config.EnableGpuVoxelization;
         _cellSize = useGpuVoxel && MathF.Abs(Settings.CellSize - 0.25f) < 1e-4f

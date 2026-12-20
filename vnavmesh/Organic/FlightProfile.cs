@@ -27,6 +27,8 @@ public sealed class FlightProfile
     private readonly bool _goalIsGround;
     private readonly bool _pheromoneEnabled;
     private readonly bool _esdfEnabled;
+    private readonly bool _stayUnderwater;
+    private readonly float _underwaterSafeCeilingY;
     private readonly float _invScaleH;
     private readonly float _maxGroundPenaltyClearance;
     private readonly float _refCeiling;
@@ -45,7 +47,8 @@ public sealed class FlightProfile
         in OrganicConfigSnapshot cfg,
         in RotatedSimplexField simplex,
         in PheromoneSnapshot pheromone,
-        Gpu.EsdfField? esdf = null)
+        Gpu.EsdfField? esdf = null,
+        float? diveCeilingY = null)
     {
         _volume = volume;
         _startPos = startPos;
@@ -58,11 +61,15 @@ public sealed class FlightProfile
         _goalIsGround = ProbeDownwardClearance(goalPos) <= 2.5f;
         _pheromoneEnabled = _cfg.EnableSimplexPheromone && _cfg.PheromoneWeight > 0f && !_pheromone.IsEmpty;
         _esdfEnabled = _cfg.EnableEsdfWallRepulsion && _esdf != null && _esdf.Has3D && _cfg.EsdfFlightRepulsionRadius > 0.1f && _cfg.EsdfFlightRepulsionWeight > 0f;
+        _stayUnderwater = diveCeilingY.HasValue && startPos.Y < diveCeilingY.Value - 1.0f && goalPos.Y < diveCeilingY.Value - 1.0f;
+        _underwaterSafeCeilingY = _stayUnderwater ? diveCeilingY!.Value - 2.5f : float.PositiveInfinity;
 
         float scaleH = MathF.Max(2f, _cfg.FlightCruiseClearance * 0.45f);
         _invScaleH = 1f / scaleH;
         _maxGroundPenaltyClearance = scaleH * 6.0f;
         _refCeiling = MathF.Max(_startPos.Y, _goalPos.Y) + _cfg.FlightCruiseClearance + 18f;
+        if (_stayUnderwater)
+            _refCeiling = MathF.Min(_refCeiling, _underwaterSafeCeilingY);
         _doubleCruiseClearance = _cfg.FlightCruiseClearance * 2.0f;
         _invEsdfRadius = _cfg.EsdfFlightRepulsionRadius > 0.1f ? 1f / _cfg.EsdfFlightRepulsionRadius : 0f;
 
@@ -108,6 +115,12 @@ public sealed class FlightProfile
         }
         mult += headroomPenalty;
 
+        if (_stayUnderwater && (toPos.Y > _underwaterSafeCeilingY || mid.Y > _underwaterSafeCeilingY))
+        {
+            float aboveDive = MathF.Max(toPos.Y, mid.Y) - _underwaterSafeCeilingY;
+            mult += 6.0f + aboveDive * 0.5f;
+        }
+
         if (_cfg.EnableSimplexPheromone)
         {
             float simplex01 = 0.5f * (_simplex.Sample(mid) + 1f);
@@ -145,6 +158,8 @@ public sealed class FlightProfile
             float groundPenalty = endFade > 0f && hClear < _maxGroundPenaltyClearance
                 ? endFade * ceilingGroundScale * _cfg.FlightGroundPenaltyWeight * MathF.Exp(-hClear * _invScaleH)
                 : 0f;
+            if (_stayUnderwater)
+                groundPenalty *= Math.Clamp((_underwaterSafeCeilingY - toPos.Y) / 6.0f, 0f, 1f);
 
             // Mild ceiling penalty to settle into a bounded cruise band
             float excessClear = MathF.Max(0f, hClear - _doubleCruiseClearance);

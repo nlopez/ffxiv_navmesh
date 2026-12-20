@@ -11,11 +11,20 @@ using System.Threading.Tasks;
 
 namespace Navmesh;
 
+public readonly record struct VolumePortal(Vector3 TriggerPos, Vector3 ApproachPos, Vector3 DestPos);
+
 // full set of data needed for navigation in the zone
-public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? Volume, Gpu.EsdfField? Esdf = null)
+public record class Navmesh(
+	int CustomizationVersion,
+	DtNavMesh Mesh,
+	VoxelMap? Volume,
+	Gpu.EsdfField? Esdf = null,
+	List<VolumePortal>? VolumePortals = null,
+	float DiveCeilingY = float.NaN)
 {
 	public static readonly uint Magic = 0x444D564E; // 'NVMD'
-	public static readonly uint Version = 30;
+	public static readonly uint Version = 31;
+	public const uint LegacyVersion30 = 30;
 	public const uint LegacyVersion29 = 29;
 	public const uint LegacyVersion = 28;
 	public const int FLAG_UNREACHABLE = 0x10;
@@ -73,7 +82,10 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		Endpoint = 0x10, // these need to be marked for FollowPath logic and heuristic purposes
 		ClientPathEnd = ClientPath | Endpoint,
 
-		Default = 0x3F
+		Default = 0x3F,
+
+		PortalTransition = 0x40, // in-memory flight/dive portal trigger (e.g. underwater bubble ExitRange)
+		PortalDestination = PortalTransition | Endpoint, // 0x50: post-teleport destination of PortalTransition
 	}
 
 	// throws an exception on failure
@@ -88,7 +100,7 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 
 		var magic = reader.ReadUInt32();
 		var version = reader.ReadUInt32();
-		if (magic != Magic || (version != Version && version != LegacyVersion29 && version != LegacyVersion))
+		if (magic != Magic || (version != Version && version != LegacyVersion30 && version != LegacyVersion29 && version != LegacyVersion))
 			throw new Exception("Incorrect header");
 		var customizationVersion = reader.ReadInt32();
 		if (expectedCustomizationVersion.HasValue && customizationVersion != expectedCustomizationVersion.Value)
@@ -121,7 +133,24 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		var fastMesh = DeserializeMesh(v30Reader);
 		var fastVolume = DeserializeVolume(v30Reader);
 		var fastEsdf = v30Reader.ReadBoolean() ? Gpu.EsdfField.Deserialize(v30Reader) : null;
-		return new(customizationVersion, fastMesh, fastVolume, fastEsdf);
+		if (version == LegacyVersion30)
+			return new(customizationVersion, fastMesh, fastVolume, fastEsdf);
+
+		int portalCount = v30Reader.ReadInt32();
+		List<VolumePortal>? volumePortals = null;
+		if (portalCount > 0)
+		{
+			volumePortals = new List<VolumePortal>(portalCount);
+			for (int i = 0; i < portalCount; ++i)
+			{
+				var triggerPos = DeserializeVector3(v30Reader);
+				var approachPos = DeserializeVector3(v30Reader);
+				var destPos = DeserializeVector3(v30Reader);
+				volumePortals.Add(new VolumePortal(triggerPos, approachPos, destPos));
+			}
+		}
+		float diveCeilingY = v30Reader.ReadSingle();
+		return new(customizationVersion, fastMesh, fastVolume, fastEsdf, volumePortals, diveCeilingY);
 	}
 
 	public void Serialize(BinaryWriter writer)
@@ -139,6 +168,19 @@ public record class Navmesh(int CustomizationVersion, DtNavMesh Mesh, VoxelMap? 
 		SerializeVolume(compressedWriter, Volume);
 		compressedWriter.Write(Esdf != null);
 		Esdf?.Serialize(compressedWriter);
+		int portalCount = VolumePortals?.Count ?? 0;
+		compressedWriter.Write(portalCount);
+		if (VolumePortals != null)
+		{
+			for (int i = 0; i < portalCount; ++i)
+			{
+				var portal = VolumePortals[i];
+				SerializeVector3(compressedWriter, portal.TriggerPos);
+				SerializeVector3(compressedWriter, portal.ApproachPos);
+				SerializeVector3(compressedWriter, portal.DestPos);
+			}
+		}
+		compressedWriter.Write(DiveCeilingY);
 		compressedWriter.Flush();
 		pds.FlushFinal();
 	}

@@ -6,6 +6,8 @@ namespace vnavmesh.Customizations;
 [CustomizationTerritory(613)]
 internal class Z0613RubySea : NavmeshCustomization
 {
+	public override int Version => 1;
+
 	public override void CustomizeMesh(Navmesh.Navmesh mesh, List<uint> festivalLayers)
 	{
 		// the tunnel into the island containing tamamizu has some floor that is unlandable

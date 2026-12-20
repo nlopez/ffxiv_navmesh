@@ -88,6 +88,7 @@ public sealed class MeshLoader
             version = BinaryPrimitives.ReadUInt32LittleEndian(header[4..8]);
             return magic == Navmesh.Navmesh.Magic
                 && (version == Navmesh.Navmesh.Version
+                    || version == Navmesh.Navmesh.LegacyVersion30
                     || version == Navmesh.Navmesh.LegacyVersion29
                     || version == Navmesh.Navmesh.LegacyVersion);
         }
