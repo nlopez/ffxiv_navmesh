@@ -460,6 +460,7 @@ public static class ArrivalDispersion
 
         bool isGathering = anchor.Kind == ArrivalAnchorKind.GatheringPoint;
         bool isAetheryte = anchor.Kind == ArrivalAnchorKind.Aetheryte;
+        bool isInteractableObj = anchor.Kind == ArrivalAnchorKind.InteractableObject;
 
         IDtQueryFilter activeFilter = reachableFilter ?? DefaultFilter;
         var anchorHalfExt = new RcVec3f(2.0f, 3.0f, 2.0f);
@@ -508,8 +509,10 @@ public static class ArrivalDispersion
         else
         {
             nodeR = Math.Clamp(anchor.HitboxRadius, 0.4f, 2.0f);
-            rMin = MathF.Max(nodeR + 0.55f, 1.15f);
-            float baseRMax = MathF.Min(MathF.Max(2.55f, nodeR + 1.85f), 2.85f);
+            rMin = isInteractableObj ? MathF.Max(nodeR + 0.25f, 0.75f) : MathF.Max(nodeR + 0.55f, 1.15f);
+            float baseRMax = isInteractableObj
+                ? MathF.Min(MathF.Max(1.35f, nodeR + 0.85f), 1.65f)
+                : MathF.Min(MathF.Max(2.55f, nodeR + 1.85f), 2.85f);
             meshQuery.FindNearestPoly(anchor.Position.SystemToRecast(), wideHalfExt, activeFilter, out long anchorMeshRef, out var anchorMeshRc, out _);
             anchorNavDist = anchorMeshRef != 0 ? FlatDist(anchorMeshRc.RecastToSystem(), anchor.Position) : 0f;
             if (anchorNavDist >= 1.3f)
@@ -536,7 +539,7 @@ public static class ArrivalDispersion
             : MathF.Atan2(approachFrom.Z - anchor.Position.Z, approachFrom.X - anchor.Position.X);
         float maxAngle = (isCounter ? 55f : 75f) * (MathF.PI / 180f);
         float angleSigma = maxAngle * 0.65f;
-        float rMid = rMin + 0.72f * (rMax - rMin);
+        float rMid = rMin + (isInteractableObj && !isCounter ? 0.35f : 0.72f) * (rMax - rMin);
         float rSigma = MathF.Max(0.03f, 0.22f * (rMax - rMin));
         float surfOff = MathF.Max(0f, nodeR - 0.25f);
         var candHalfExt = new RcVec3f(0.6f, 2.5f, 0.6f);
