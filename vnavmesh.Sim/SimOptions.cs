@@ -22,6 +22,7 @@ public sealed class SimOptions
     public int KeepCacheCount { get; set; } = 4;
     public Vector3? FromPos { get; set; }
     public Vector3? ToPos { get; set; }
+    public bool Ground { get; set; }
     public bool ShowHelp { get; set; }
 
     public static SimOptions Parse(string[] args)
@@ -86,6 +87,9 @@ public sealed class SimOptions
                 case "--to":
                     opts.ToPos = KinematicSimRunner.ParseVec3(RequireValue(args, ref i, arg));
                     break;
+                case "--ground":
+                    opts.Ground = true;
+                    break;
                 default:
                     throw new ArgumentException($"Unknown argument: {arg}");
             }
@@ -123,6 +127,7 @@ public sealed class SimOptions
               --cache-size <N>    Max navmeshes kept in bounded LRU cache (default: 4)
               --from <x,y,z>      Start position for single-query `sim` debugging
               --to <x,y,z>        Goal position for single-query `sim` debugging
+              --ground            Single-query `sim`: run the ground (mesh) pathfind instead of flight
               --verbose, -v       Print per-query diagnostic details
               -h, --help          Show this help
             """);

@@ -837,6 +837,59 @@ public static class KinematicSimRunner
         return DumpReplayRunner.Run(opts, loader);
     }
 
+    private static object RunSingleGroundQuery(string zoneFile, Navmesh.Navmesh mesh, NavmeshQuery query, Vector3 from, Vector3 to)
+    {
+        var startRef = query.FindNearestMeshPoly(from);
+        var endRef = query.FindNearestMeshPoly(to);
+        var startPt = startRef != 0 ? query.FindNearestPointOnMeshPoly(from, startRef) : null;
+        var endPt = endRef != 0 ? query.FindNearestPointOnMeshPoly(to, endRef) : null;
+        Console.WriteLine($"[sim] Ground query: ({from.X:F2},{from.Y:F2},{from.Z:F2}) -> ({to.X:F2},{to.Y:F2},{to.Z:F2})");
+        Console.WriteLine($"  startPoly={startRef:X} at {startPt}  endPoly={endRef:X} at {endPt}");
+        if (endRef == 0)
+        {
+            var wideRef = query.FindNearestMeshPoly(to, halfExtentXZ: 40, halfExtentY: 40);
+            var widePt = wideRef != 0 ? query.FindNearestPointOnMeshPoly(to, wideRef) : null;
+            var floor = query.FindPointOnFloor(to, halfExtentXZ: 2);
+            var voxel = query.FindNearestVolumeVoxel(to);
+            Console.WriteLine($"  goal off-mesh: nearest poly within 40y={wideRef:X} at {widePt}; floor below={floor}; volume voxel={(voxel == VoxelMap.InvalidVoxel ? "none" : voxel.ToString("X"))}; diveCeilingY={mesh.DiveCeilingY}");
+        }
+
+        // Plain Detour corridor, to tell "disconnected islands" (partial path) apart from "no start/end poly"
+        bool plainReached = false;
+        int plainCount = 0;
+        Vector3? plainEnd = null;
+        if (startRef != 0 && endRef != 0)
+        {
+            var corridor = new List<long>();
+            query.MeshQuery.FindPath(startRef, endRef, from.SystemToRecast(), to.SystemToRecast(), new NavmeshQuery.TeleportAwareFilter(), ref corridor, DtFindPathOption.NoOption);
+            plainCount = corridor.Count;
+            plainReached = corridor.Count > 0 && corridor[^1] == endRef;
+            if (corridor.Count > 0)
+                plainEnd = query.FindNearestPointOnMeshPoly(to, corridor[^1]);
+            Console.WriteLine($"  plain corridor: polys={plainCount} reachesEndPoly={plainReached} lastPolyPoint={plainEnd}");
+        }
+
+        var sw = Stopwatch.StartNew();
+        var res = query.PathfindMeshWithMeta(from, to, useRaycast: true, useStringPulling: true, range: 0f, CancellationToken.None);
+        sw.Stop();
+        var last = res.Waypoints.Count > 0 ? res.Waypoints[^1].Position : (Vector3?)null;
+        Console.WriteLine($"  PathfindMesh: waypoints={res.Waypoints.Count} elapsed={sw.Elapsed.TotalMilliseconds:F1}ms last={last} dispersed={res.TargetDispersed} volumeFallback={res.UsedVolumeFallback}");
+
+        return new
+        {
+            Zone = zoneFile,
+            From = new[] { from.X, from.Y, from.Z },
+            To = new[] { to.X, to.Y, to.Z },
+            StartPoly = startRef,
+            EndPoly = endRef,
+            PlainCorridorPolys = plainCount,
+            PlainReachesEndPoly = plainReached,
+            WaypointCount = res.Waypoints.Count,
+            UsedVolumeFallback = res.UsedVolumeFallback,
+            ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+        };
+    }
+
     private static object RunSingleQuery(SimOptions opts, MeshLoader loader, Vector3 from, Vector3 to)
     {
         if (string.IsNullOrWhiteSpace(opts.ZoneFilter))
@@ -852,6 +905,9 @@ public static class KinematicSimRunner
 
         var query = new NavmeshQuery(mesh);
         var cfg = NavRuntime.GetOrganicConfig();
+        if (opts.Ground)
+            return RunSingleGroundQuery(zone.FileName, mesh, query, from, to);
+
         var sw = Stopwatch.StartNew();
         var res = query.PathfindVolumeWithMeta(from, to, useRaycast: true, useStringPulling: true, CancellationToken.None, avoidCenter: null, avoidRadius: 0f, range: 0f);
         sw.Stop();

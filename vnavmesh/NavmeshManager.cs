@@ -40,7 +40,7 @@ public sealed class NavmeshManager : IDisposable
 	public bool PathfindInProgress => _numActivePathfinds > 0;
 	public int NumQueuedPathfindRequests => _numActivePathfinds > 0 ? _numActivePathfinds - 1 : 0;
 
-	private readonly List<(List<Waypoint> Path, Vector3 OriginalDest, float OriginalRange, bool TargetCrowdRelocated, int CrowdRetryLevel, DateTime TimestampUtc)> _recentBasicPaths = new(4);
+	private readonly List<(List<Waypoint> Path, Vector3 OriginalDest, float OriginalRange, bool TargetCrowdRelocated, int CrowdRetryLevel, bool UsedVolumeFallback, DateTime TimestampUtc)> _recentBasicPaths = new(4);
 	private readonly object _recentBasicPathsLock = new();
 
 	private readonly object _crowdRetryLock = new();
@@ -231,7 +231,7 @@ public sealed class NavmeshManager : IDisposable
 				RecordCrowdRelocation(to, res.Waypoints[^1].Position);
 			if (crowdRetryLevel == 1 && !res.TargetCrowdRelocated && FlatDistXZ(from, to) <= 2.5f)
 				res = res with { CrowdRetryLevel = 2 };
-			Log($"Pathfinding done: {res.Waypoints.Count} waypoints (dispersed={res.TargetDispersed}, crowdRelocated={res.TargetCrowdRelocated}, retry={res.CrowdRetryLevel})");
+			Log($"Pathfinding done: {res.Waypoints.Count} waypoints (dispersed={res.TargetDispersed}, crowdRelocated={res.TargetCrowdRelocated}, retry={res.CrowdRetryLevel}, volumeFallback={res.UsedVolumeFallback})");
 			return res;
 		}, combined.Token);
 	}
@@ -278,21 +278,22 @@ public sealed class NavmeshManager : IDisposable
 		{
 			if (_recentBasicPaths.Count >= 4)
 				_recentBasicPaths.RemoveAt(0);
-			_recentBasicPaths.Add((result, to, range, meta.TargetCrowdRelocated, meta.CrowdRetryLevel, DateTime.UtcNow));
+			_recentBasicPaths.Add((result, to, range, meta.TargetCrowdRelocated, meta.CrowdRetryLevel, meta.UsedVolumeFallback, DateTime.UtcNow));
 		}
 		return [.. result.Select(w => w.Position)];
 	}
 
 	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored)
-		=> TryRestoreRecentQueryPath(rawWaypoints, out restored, out _, out _, out _, out _);
+		=> TryRestoreRecentQueryPath(rawWaypoints, out restored, out _, out _, out _, out _, out _);
 
-	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored, out Vector3 originalDest, out float originalRange, out bool wasCrowdRelocated, out int crowdRetryLevel)
+	public bool TryRestoreRecentQueryPath(List<Waypoint> rawWaypoints, out List<Waypoint> restored, out Vector3 originalDest, out float originalRange, out bool wasCrowdRelocated, out int crowdRetryLevel, out bool usedVolumeFallback)
 	{
 		restored = rawWaypoints;
 		originalDest = default;
 		originalRange = 0f;
 		wasCrowdRelocated = false;
 		crowdRetryLevel = 0;
+		usedVolumeFallback = false;
 		if (rawWaypoints.Count == 0)
 			return false;
 
@@ -304,7 +305,7 @@ public sealed class NavmeshManager : IDisposable
 		{
 			for (int i = _recentBasicPaths.Count - 1; i >= 0; --i)
 			{
-				var (cached, cachedOrigDest, cachedOrigRange, cachedCrowdRelocated, cachedRetryLevel, ts) = _recentBasicPaths[i];
+				var (cached, cachedOrigDest, cachedOrigRange, cachedCrowdRelocated, cachedRetryLevel, cachedVolumeFallback, ts) = _recentBasicPaths[i];
 				if ((now - ts).TotalSeconds > 15.0)
 				{
 					_recentBasicPaths.RemoveAt(i);
@@ -343,6 +344,7 @@ public sealed class NavmeshManager : IDisposable
 				originalRange = cachedOrigRange;
 				wasCrowdRelocated = cachedCrowdRelocated;
 				crowdRetryLevel = cachedRetryLevel;
+				usedVolumeFallback = cachedVolumeFallback;
 				return true;
 			}
 		}

@@ -1805,9 +1805,12 @@ public class FollowPath : IDisposable
 		bool restoredWasCrowdRelocated = false;
 		int restoredCrowdRetryLevel = 0;
 
-		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored, out var cachedOrigDest, out var cachedOrigRange, out var cachedWasCrowdRelocated, out var cachedCrowdRetryLevel))
+		if (!alreadyOrganic && waypoints.Count > 0 && _manager.TryRestoreRecentQueryPath(waypoints, out var restored, out var cachedOrigDest, out var cachedOrigRange, out var cachedWasCrowdRelocated, out var cachedCrowdRetryLevel, out var cachedUsedVolumeFallback))
 		{
 			waypoints = restored;
+			// The ground query this came from was answered with a swim/dive path (goal suspended in water): follow it in 3D
+			if (cachedUsedVolumeFallback)
+				ignoreDeltaY = false;
 			alreadyOrganic = true;
 			restoredFromCache = true;
 			restoredOrigDest = cachedOrigDest;

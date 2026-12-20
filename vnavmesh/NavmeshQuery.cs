@@ -10,7 +10,9 @@ using System.Threading;
 
 namespace Navmesh;
 
-public readonly record struct PathQueryResult(List<Waypoint> Waypoints, bool TargetDispersed, bool TargetCrowdRelocated = false, int CrowdRetryLevel = 0);
+// UsedVolumeFallback: a ground request whose goal is suspended in water (no mesh to stand on) was answered with a
+// volume path, so it must be followed in 3D even though the caller asked for ground movement.
+public readonly record struct PathQueryResult(List<Waypoint> Waypoints, bool TargetDispersed, bool TargetCrowdRelocated = false, int CrowdRetryLevel = 0, bool UsedVolumeFallback = false);
 
 public class NavmeshQuery
 {
@@ -237,9 +239,18 @@ public class NavmeshQuery
 			endRef = FindNearestMeshPoly(targetPos);
 		}
 		NavRuntime.LogDebug($"[pathfind] poly {startRef:X} -> {endRef:X}");
+		if (endRef == 0 && IsSuspendedUnderwaterGoal(to))
+		{
+			// e.g. a swarm or school mid-water: walking can never get there, only swimming/diving through the volume can
+			NavRuntime.LogDebug($"[pathfind] ground goal {to} is suspended underwater with no mesh nearby; falling back to volume pathfind");
+			var volumeRes = PathfindVolumeWithMeta(from, to, useRaycast, useStringPulling, cancel, avoidCenter, avoidRadius, range, crowdContext, crowdRetryLevel, isMounted);
+			if (volumeRes.Waypoints.Count > 0)
+				return volumeRes with { UsedVolumeFallback = true };
+		}
 		if (startRef == 0 || endRef == 0)
 		{
 			NavRuntime.LogError($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find polygon on a mesh");
+			RecordFailedMeshQuery(from, to, targetPos, targetDispersed, range, avoidCenter, avoidRadius, 0);
 			return new([], false, false, crowdRetryLevel);
 		}
 
@@ -269,6 +280,7 @@ public class NavmeshQuery
 		if (_lastPath.Count == 0)
 		{
 			NavRuntime.LogError($"Failed to find a path from {from} ({startRef:X}) to {targetPos} ({endRef:X}): failed to find path on mesh");
+			RecordFailedMeshQuery(from, to, targetPos, targetDispersed, range, avoidCenter, avoidRadius, timer.Elapsed().TotalMilliseconds);
 			return new([], false, false, crowdRetryLevel);
 		}
 		NavRuntime.LogDebug($"Pathfind took {timer.Elapsed().TotalSeconds:f3}s: {string.Join(", ", _lastPath.Select(r => r.ToString("X")))}");
@@ -319,6 +331,22 @@ public class NavmeshQuery
 			FinalPoints: res.Select(w => w.Position).ToList()));
 
 		return new(res, targetDispersed, targetCrowdRelocated, crowdRetryLevel);
+	}
+
+	// Failed ground queries used to leave no trace in telemetry dumps, only "got 0 points" on the caller's side.
+	private static void RecordFailedMeshQuery(Vector3 from, Vector3 to, Vector3 targetPos, bool targetDispersed, float range, Vector3? avoidCenter, float avoidRadius, double elapsedMs)
+		=> NavRuntime.OnPathQuery?.Invoke(new("query.mesh", from, to, targetPos, targetDispersed, Flying: false, range, avoidCenter, avoidRadius, elapsedMs, ReachedGoal: false, UsedFallback: false, RawPoints: null, FinalPoints: []));
+
+	// True when a goal hangs in open water below the zone's dive ceiling with no walkable mesh around it, but with open
+	// volume next to it (the same voxel search the volume pathfinder uses): a ground path cannot end there, a
+	// swim/dive path through the volume can.
+	public bool IsSuspendedUnderwaterGoal(Vector3 p)
+	{
+		if (VolumeQuery == null || _diveCeilingY is not { } ceilingY || p.Y >= ceilingY)
+			return false;
+		if (FindNearestMeshPoly(p) != 0)
+			return false;
+		return FindNearestVolumeVoxel(p) != VoxelMap.InvalidVoxel;
 	}
 
 	private Navmesh.AreaId GetAreaId(long refs)
