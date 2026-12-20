@@ -101,7 +101,10 @@ public static class ArrivalDispersion
         if (startDistXZ <= rMax + 0.5f)
             return (to, false, false);
 
-        float baseAngle = MathF.Atan2(from.Z - to.Z, from.X - to.X);
+        bool anchorBanded = TryGetRangeAnchorBand(crowdContext, to, range, out var bandAnchor, out float bandMin, out float bandMax);
+        float baseAngle = anchorBanded && FlatDist(to, bandAnchor) > 1.0f
+            ? MathF.Atan2(bandAnchor.Z - to.Z, bandAnchor.X - to.X)
+            : MathF.Atan2(from.Z - to.Z, from.X - to.X);
         float rMid = 0.5f * (rMin + rMax);
         float rSigma = MathF.Max(0.02f, 0.28f * (rMax - rMin));
         const float maxAngleOffset = 75f * (MathF.PI / 180f);
@@ -146,6 +149,8 @@ public static class ArrivalDispersion
             if (MathF.Abs(proj.Y - to.Y) > 2.2f)
                 continue;
             if (avoidRadius > 0f && avoidCenter.HasValue && FlatDist(proj, avoidCenter.Value) < avoidRadius + 0.05f)
+                continue;
+            if (anchorBanded && !WithinBand(FlatDist(proj, bandAnchor), bandMin, bandMax))
                 continue;
 
             // 1. Navmesh boundary check: ensure no unlinked wall/cliff edge separates proj from targetNavAnchor
@@ -273,6 +278,8 @@ public static class ArrivalDispersion
         if (FlatDist(from, to) <= rMax + 0.5f)
             return (to, false, false);
 
+        bool anchorBanded = TryGetRangeAnchorBand(crowdContext, to, range, out var bandAnchor, out float bandMin, out float bandMax);
+
         bool goalIsGround = false;
         long targetPolyRef = 0;
         Vector3 targetNavAnchor = to;
@@ -300,7 +307,9 @@ public static class ArrivalDispersion
             return (to, false, false);
         }
 
-        float baseAngle = MathF.Atan2(from.Z - to.Z, from.X - to.X);
+        float baseAngle = anchorBanded && FlatDist(to, bandAnchor) > 1.0f
+            ? MathF.Atan2(bandAnchor.Z - to.Z, bandAnchor.X - to.X)
+            : MathF.Atan2(from.Z - to.Z, from.X - to.X);
         float rMid = 0.5f * (rMin + rMax);
         float rSigma = MathF.Max(0.02f, 0.28f * (rMax - rMin));
         const float maxAngleOffset = 75f * (MathF.PI / 180f);
@@ -340,6 +349,8 @@ public static class ArrivalDispersion
                     continue;
                 if (avoidRadius > 0f && avoidCenter.HasValue && FlatDist(proj, avoidCenter.Value) < avoidRadius + 0.05f)
                     continue;
+                if (anchorBanded && !WithinBand(FlatDist(proj, bandAnchor), bandMin, bandMax))
+                    continue;
 
                 if (FlatDist(targetNavAnchor, to) < 1.2f && !HasNavmeshLineOfSight(nav, polyRef, proj, targetNavAnchor))
                     continue;
@@ -374,6 +385,9 @@ public static class ArrivalDispersion
             }
             else
             {
+                if (anchorBanded && !WithinBand(FlatDist(candidate, bandAnchor), bandMin, bandMax))
+                    continue;
+
                 var leaf = volume.FindLeafVoxel(candidate);
                 if (leaf.voxel == VoxelMap.InvalidVoxel || !leaf.empty)
                     continue;
@@ -1323,6 +1337,31 @@ public static class ArrivalDispersion
     }
 
     private static float Cross2D(Vector2 a, Vector2 b) => a.X * b.Y - a.Y * b.X;
+
+    // A caller asking for "within range of P" where P is a floor point next to a gathering node / interactable
+    // usually measures success against the object itself, not P. Annular dispersion around P must therefore never
+    // carry the arrival spot farther from that object than P already is (otherwise we stop "within range" of P while
+    // the caller still considers us too far, and it re-issues the same request forever).
+    private static bool TryGetRangeAnchorBand(ArrivalCrowdContext? crowdContext, Vector3 to, float range, out Vector3 anchorPos, out float minAnchorDist, out float maxAnchorDist)
+    {
+        anchorPos = default;
+        minAnchorDist = 0f;
+        maxAnchorDist = float.PositiveInfinity;
+        if (range <= 0f || crowdContext is not { Anchor: { } anchor } || anchor.Kind == ArrivalAnchorKind.DestinationSpot)
+            return false;
+
+        float origDist = FlatDist(to, anchor.Position);
+        if (origDist > 4.5f)
+            return false;
+
+        anchorPos = anchor.Position;
+        float hitbox = Math.Clamp(anchor.HitboxRadius, 0f, 2.2f);
+        minAnchorDist = MathF.Min(origDist, MathF.Max(1.0f, hitbox + 0.5f));
+        maxAnchorDist = MathF.Max(origDist + 0.15f, minAnchorDist + 0.35f);
+        return true;
+    }
+
+    private static bool WithinBand(float d, float min, float max) => d >= min - 0.05f && d <= max;
 
     private static bool ComputeAnnulus(float range, in OrganicConfigSnapshot cfg, out float rMin, out float rMax)
     {
