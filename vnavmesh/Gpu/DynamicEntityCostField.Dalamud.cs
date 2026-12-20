@@ -201,7 +201,7 @@ public sealed partial class DynamicEntityCostField
             if (TryClassifyArrivalAnchor(obj, includeGathering, includeInteractables, out var anchorKind, out float maxDist))
             {
                 var pos = obj.Position;
-                if (MathF.Abs(pos.Y - dest.Y) > 3.5f)
+                if (MathF.Abs(pos.Y - dest.Y) > 4.0f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
@@ -221,7 +221,7 @@ public sealed partial class DynamicEntityCostField
             {
                 var pos = obj.Position;
                 float dy = MathF.Abs(pos.Y - dest.Y);
-                if (dy > 5.0f)
+                if (dy > 9.0f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
@@ -230,7 +230,7 @@ public sealed partial class DynamicEntityCostField
                 {
                     players ??= new List<Vector3>(8);
                     players.Add(pos);
-                    if (dy <= 2.5f && distSq <= 4.0f * 4.0f)
+                    if (dy <= 4.0f && distSq <= 4.0f * 4.0f)
                         hasClosePlayer = true;
                 }
             }
@@ -269,7 +269,7 @@ public sealed partial class DynamicEntityCostField
             if (TryClassifyArrivalAnchor(obj, includeGathering, includeInteractables, out var anchorKind, out float maxDist))
             {
                 var pos = obj.Position;
-                if (MathF.Abs(pos.Y - dest.Y) > 3.5f)
+                if (MathF.Abs(pos.Y - dest.Y) > 4.0f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
@@ -290,7 +290,7 @@ public sealed partial class DynamicEntityCostField
             {
                 var pos = obj.Position;
                 float dy = MathF.Abs(pos.Y - dest.Y);
-                if (dy > 5.0f)
+                if (dy > 9.0f)
                     continue;
                 float dx = pos.X - dest.X;
                 float dz = pos.Z - dest.Z;
@@ -298,7 +298,7 @@ public sealed partial class DynamicEntityCostField
                 if (distSq <= 12.0f * 12.0f)
                 {
                     otherPlayersScratch.Add(pos);
-                    if (dy <= 2.5f && distSq <= 4.0f * 4.0f)
+                    if (dy <= 4.0f && distSq <= 4.0f * 4.0f)
                         hasClosePlayer = true;
                 }
             }

@@ -140,6 +140,17 @@ public static class ArrivalScenarioRunner
                         }
                     }
                 }
+
+                if (mesh.Volume != null)
+                {
+                    cfg = dispersionCfg;
+                    foreach (var r in RunCrowdAndHoverSuite(query, sc, dispersionCfg, noDispersionCfg, c => cfg = c, opts.Verbose))
+                    {
+                        summary.Results.Add(r);
+                        summary.Cases++;
+                        if (r.Passed) summary.Passed++; else summary.Failed++;
+                    }
+                }
             }
         }
         finally
@@ -149,6 +160,185 @@ public static class ArrivalScenarioRunner
 
         Console.WriteLine($"[arrival] {summary.Passed}/{summary.Cases} cases passed, {summary.Failed} failed, {summary.Skipped} skipped");
         return summary;
+    }
+
+    private static List<CaseResult> RunCrowdAndHoverSuite(
+        NavmeshQuery query,
+        Scenario sc,
+        Navmesh.Organic.OrganicConfigSnapshot dispersionCfg,
+        Navmesh.Organic.OrganicConfigSnapshot noDispersionCfg,
+        Action<Navmesh.Organic.OrganicConfigSnapshot> setCfg,
+        bool verbose)
+    {
+        var results = new List<CaseResult>();
+        var npcAnchor = new ArrivalAnchorInfo(sc.Node, 0.5f, ArrivalAnchorKind.InteractableNpc);
+        float origAnchorDist = FlatDist(sc.FloorPoint, sc.Node);
+
+        PathQueryResult QueryWith(Vector3 from, Vector3 to, bool flying, float range, ArrivalCrowdContext? ctx, int retryLevel, bool isMounted)
+            => flying
+                ? query.PathfindVolumeWithMeta(from, to, useRaycast: true, useStringPulling: true, CancellationToken.None, avoidCenter: null, avoidRadius: 0f, range: range, crowdContext: ctx, crowdRetryLevel: retryLevel, isMounted: isMounted)
+                : query.PathfindMeshWithMeta(from, to, useRaycast: true, useStringPulling: true, range, CancellationToken.None, crowdContext: ctx, crowdRetryLevel: retryLevel, isMounted: isMounted);
+
+        // 1. Elevated hover +2.6f flight relocation (Questionable Fly: true, Land: true pattern)
+        {
+            setCfg(dispersionCfg);
+            var r = new CaseResult { Scenario = sc.Name, Anchor = "hover+2.6", Mode = "flight", Dispersion = true, Trials = 40 };
+            var hoverDest = sc.FloorPoint + new Vector3(0f, 2.6f, 0f);
+            var ctx = new ArrivalCrowdContext(npcAnchor, [sc.FloorPoint]);
+            int relocated = 0, clearOk = 0, hoverOk = 0;
+            float minClear = float.PositiveInfinity, minHover = float.PositiveInfinity, maxHover = float.NegativeInfinity;
+            for (int i = 0; i < r.Trials; ++i)
+            {
+                var res = QueryWith(sc.FlightStart, hoverDest, flying: true, range: 0f, ctx, retryLevel: 0, isMounted: true);
+                if (res.Waypoints.Count == 0) { r.Failures.Add($"no_path(trial {i})"); break; }
+                var end = res.Waypoints[^1].Position;
+                if (res.TargetCrowdRelocated) relocated++;
+                float clear = FlatDist(end, sc.FloorPoint);
+                minClear = MathF.Min(minClear, clear);
+                if (clear >= 1.25f) clearOk++;
+                float floorY = query.FindNearestPointOnMesh(end, 1.5f, 4.0f, true)?.Y ?? sc.FloorPoint.Y;
+                float hoverH = end.Y - floorY;
+                minHover = MathF.Min(minHover, hoverH);
+                maxHover = MathF.Max(maxHover, hoverH);
+                if (hoverH is >= 1.8f and <= 3.4f) hoverOk++;
+            }
+            if (relocated < r.Trials) r.Failures.Add($"not_all_relocated({relocated}/{r.Trials})");
+            if (clearOk < r.Trials) r.Failures.Add($"low_clearance({clearOk}/{r.Trials}, min {minClear:F2})");
+            if (hoverOk < r.Trials) r.Failures.Add($"hover_height({hoverOk}/{r.Trials}, range {minHover:F2}..{maxHover:F2})");
+            r.Passed = r.Failures.Count == 0;
+            Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} crowd  {r.Anchor,-12} {r.Mode,-6} relocated {relocated}/{r.Trials}, minClear {minClear:F2}, hoverAGL {minHover:F2}..{maxHover:F2}");
+            if (!r.Passed) Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
+            results.Add(r);
+        }
+
+        // 2a. Offset standing spot: proactive dispersion (0 players)
+        {
+            setCfg(dispersionCfg);
+            var r = new CaseResult { Scenario = sc.Name, Anchor = "offset-pro", Mode = "flight", Dispersion = true, Trials = 40 };
+            var ctx = new ArrivalCrowdContext(npcAnchor, []);
+            int dispersed = 0, anchorOk = 0;
+            float maxAnchorD = 0f, minDisp = float.PositiveInfinity;
+            for (int i = 0; i < r.Trials; ++i)
+            {
+                var res = QueryWith(sc.FlightStart, sc.FloorPoint, flying: true, range: 0f, ctx, retryLevel: 0, isMounted: true);
+                if (res.Waypoints.Count == 0) { r.Failures.Add($"no_path(trial {i})"); break; }
+                var end = res.Waypoints[^1].Position;
+                float disp = FlatDist(end, sc.FloorPoint);
+                minDisp = MathF.Min(minDisp, disp);
+                if (disp >= 0.50f) dispersed++;
+                float ad = FlatDist(end, sc.Node);
+                maxAnchorD = MathF.Max(maxAnchorD, ad);
+                if (ad <= origAnchorDist + 0.90f) anchorOk++;
+            }
+            if (dispersed < (int)(r.Trials * 0.8f)) r.Failures.Add($"low_dispersion({dispersed}/{r.Trials}, min {minDisp:F2})");
+            if (anchorOk < r.Trials) r.Failures.Add($"anchor_drift({anchorOk}/{r.Trials}, max {maxAnchorD:F2} > {origAnchorDist + 0.90f:F2})");
+            r.Passed = r.Failures.Count == 0;
+            Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} crowd  {r.Anchor,-12} {r.Mode,-6} dispersed {dispersed}/{r.Trials}, minDisp {minDisp:F2}, maxAnchorDist {maxAnchorD:F2} (limit {origAnchorDist + 0.90f:F2})");
+            if (!r.Passed) Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
+            results.Add(r);
+        }
+
+        // 2b. Offset standing spot: mounted crowd avoidance (retry 0)
+        {
+            setCfg(dispersionCfg);
+            var r = new CaseResult { Scenario = sc.Name, Anchor = "offset-mnt", Mode = "flight", Dispersion = true, Trials = 40 };
+            var ctx = new ArrivalCrowdContext(npcAnchor, [sc.FloorPoint]);
+            int relocated = 0, clearOk = 0;
+            float minClear = float.PositiveInfinity;
+            for (int i = 0; i < r.Trials; ++i)
+            {
+                var res = QueryWith(sc.FlightStart, sc.FloorPoint, flying: true, range: 0f, ctx, retryLevel: 0, isMounted: true);
+                if (res.Waypoints.Count == 0) { r.Failures.Add($"no_path(trial {i})"); break; }
+                var end = res.Waypoints[^1].Position;
+                if (res.TargetCrowdRelocated) relocated++;
+                float clear = FlatDist(end, sc.FloorPoint);
+                minClear = MathF.Min(minClear, clear);
+                if (clear >= 1.25f) clearOk++;
+            }
+            if (relocated < r.Trials) r.Failures.Add($"not_all_relocated({relocated}/{r.Trials})");
+            if (clearOk < r.Trials) r.Failures.Add($"low_clearance({clearOk}/{r.Trials}, min {minClear:F2})");
+            r.Passed = r.Failures.Count == 0;
+            Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} crowd  {r.Anchor,-12} {r.Mode,-6} relocated {relocated}/{r.Trials}, minClear {minClear:F2}");
+            if (!r.Passed) Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
+            results.Add(r);
+        }
+
+        // 2c. Offset standing spot: retry backoff on an open-sky floor spot (level 1 genuinely relocates within <= 0.80y, level 2 bypassed)
+        {
+            setCfg(dispersionCfg);
+            var r = new CaseResult { Scenario = sc.Name, Anchor = "offset-rtry", Mode = "flight", Dispersion = true, Trials = 20 };
+            var openFloor = query.FindNearestPointOnMesh(new Vector3(294.5f, 63.3f, -250.5f), 2.5f, 4.0f, false) ?? sc.FloorPoint;
+            var openNpcAnchor = new ArrivalAnchorInfo(openFloor + new Vector3(0f, 0f, -2.0f), 0.5f, ArrivalAnchorKind.InteractableNpc);
+            var ctx = new ArrivalCrowdContext(openNpcAnchor, [openFloor]);
+            float maxL1Offset = 0f;
+            int l2Relocated = 0;
+            for (int i = 0; i < r.Trials; ++i)
+            {
+                var res1 = QueryWith(sc.FlightStart, openFloor, flying: true, range: 0f, ctx, retryLevel: 1, isMounted: true);
+                if (res1.Waypoints.Count == 0) { r.Failures.Add($"l1_no_path(trial {i})"); break; }
+                maxL1Offset = MathF.Max(maxL1Offset, FlatDist(res1.Waypoints[^1].Position, openFloor));
+
+                var res2 = QueryWith(sc.FlightStart, openFloor, flying: true, range: 0f, ctx, retryLevel: 2, isMounted: true);
+                if (res2.Waypoints.Count == 0) { r.Failures.Add($"l2_no_path(trial {i})"); break; }
+                if (res2.TargetCrowdRelocated) l2Relocated++;
+            }
+            if (maxL1Offset < 0.35f) r.Failures.Add($"l1_did_not_relocate({maxL1Offset:F2} < 0.35)");
+            if (maxL1Offset > 0.80f) r.Failures.Add($"l1_offset_too_large({maxL1Offset:F2} > 0.80)");
+            if (l2Relocated > 0) r.Failures.Add($"l2_crowd_relocated({l2Relocated}/{r.Trials})");
+            r.Passed = r.Failures.Count == 0;
+            Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} crowd  {r.Anchor,-12} {r.Mode,-6} maxL1Offset {maxL1Offset:F2} (0.35..0.80), l2Relocated {l2Relocated}/{r.Trials}");
+            if (!r.Passed) Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
+            results.Add(r);
+        }
+
+        // 3a. Descending airborne player detection (+4.5y)
+        {
+            setCfg(dispersionCfg);
+            var r = new CaseResult { Scenario = sc.Name, Anchor = "descend+4.5", Mode = "flight", Dispersion = true, Trials = 20 };
+            var descPlayer = sc.FloorPoint + new Vector3(0f, 4.5f, 0f);
+            var ctx = new ArrivalCrowdContext(npcAnchor, [descPlayer]);
+            int relocated = 0, clearOk = 0;
+            float minClear = float.PositiveInfinity;
+            for (int i = 0; i < r.Trials; ++i)
+            {
+                var res = QueryWith(sc.FlightStart, sc.FloorPoint, flying: true, range: 0f, ctx, retryLevel: 0, isMounted: true);
+                if (res.Waypoints.Count == 0) { r.Failures.Add($"no_path(trial {i})"); break; }
+                var end = res.Waypoints[^1].Position;
+                if (res.TargetCrowdRelocated) relocated++;
+                float clear = FlatDist(end, sc.FloorPoint);
+                minClear = MathF.Min(minClear, clear);
+                if (clear >= 1.25f) clearOk++;
+            }
+            if (relocated < r.Trials) r.Failures.Add($"not_all_relocated({relocated}/{r.Trials})");
+            if (clearOk < r.Trials) r.Failures.Add($"low_clearance({clearOk}/{r.Trials}, min {minClear:F2})");
+            r.Passed = r.Failures.Count == 0;
+            Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} crowd  {r.Anchor,-12} {r.Mode,-6} relocated {relocated}/{r.Trials}, minClear {minClear:F2}");
+            if (!r.Passed) Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
+            results.Add(r);
+        }
+
+        // 3b. High flyover player control (+10.0y, dispersion off)
+        {
+            setCfg(noDispersionCfg);
+            var r = new CaseResult { Scenario = sc.Name, Anchor = "flyover+10", Mode = "flight", Dispersion = false, Trials = 20 };
+            var highPlayer = sc.FloorPoint + new Vector3(0f, 10.0f, 0f);
+            var ctx = new ArrivalCrowdContext(npcAnchor, [highPlayer]);
+            int relocated = 0;
+            for (int i = 0; i < r.Trials; ++i)
+            {
+                var res = QueryWith(sc.FlightStart, sc.FloorPoint, flying: true, range: 0f, ctx, retryLevel: 0, isMounted: true);
+                if (res.Waypoints.Count == 0) { r.Failures.Add($"no_path(trial {i})"); break; }
+                if (res.TargetCrowdRelocated) relocated++;
+            }
+            if (relocated > 0) r.Failures.Add($"false_positive_relocated({relocated}/{r.Trials})");
+            r.Passed = r.Failures.Count == 0;
+            Console.WriteLine($"  {(r.Passed ? "PASS" : "FAIL")} crowd  {r.Anchor,-12} {r.Mode,-6} relocated {relocated}/{r.Trials} (expect 0)");
+            if (!r.Passed) Console.WriteLine($"       failures: {string.Join(", ", r.Failures)}");
+            results.Add(r);
+        }
+
+        setCfg(dispersionCfg);
+        return results;
     }
 
     private static CaseResult RunCase(NavmeshQuery query, Scenario sc, AnchorCase anchorCase, bool flying, int trials)

@@ -424,7 +424,7 @@ public class NavmeshQuery
 			if (startVoxel != VoxelMap.InvalidVoxel)
 			{
 				triedCoveredFromCurrentStart = true;
-				if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var invalidEndCoveredResult))
+				if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var invalidEndCoveredResult, crowdContext: crowdContext))
 					return invalidEndCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 			}
 
@@ -451,7 +451,7 @@ public class NavmeshQuery
 		if (!triedCoveredFromCurrentStart && !IsGroundGoalVoxelDirectlyAccessible(targetPos, endVoxel))
 		{
 			triedCoveredFromCurrentStart = true;
-			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult))
+			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var coveredResult, crowdContext: crowdContext))
 				return coveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
@@ -552,7 +552,7 @@ public class NavmeshQuery
 		if (!reachedGoal && startVoxel != origStartVoxel && !triedCoveredFromCurrentStart)
 		{
 			triedCoveredFromCurrentStart = true;
-			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var recoveredCoveredResult, excludeLastOctreeClosedB: endOctreeDisconnected, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null))
+			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var recoveredCoveredResult, excludeLastOctreeClosedB: endOctreeDisconnected, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null, crowdContext: crowdContext))
 				return recoveredCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
@@ -566,7 +566,7 @@ public class NavmeshQuery
 		if (!reachedGoal && voxelPath.Count > 0)
 		{
 			var rawVoxelPts = voxelPath.Select(r => r.p).ToList();
-			if (TryBuildObstructedLandingTail(targetPos, range, rawVoxelPts, maxAnchorIdx: rawVoxelPts.Count - 1, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int airEndIdx, out var hoverPt, out var landPos, out var landVoxel, out var groundTail, out bool snappedToExterior))
+			if (TryBuildObstructedLandingTail(targetPos, range, rawVoxelPts, maxAnchorIdx: rawVoxelPts.Count - 1, maxWalkLen: 35.0f, avoidCenter, avoidRadius, cfg, out int airEndIdx, out var hoverPt, out var landPos, out var landVoxel, out var groundTail, out bool snappedToExterior, crowdContext: crowdContext))
 			{
 				var rawAirPts = new List<Vector3>(airEndIdx + 3);
 				for (int i = 0; i <= airEndIdx; ++i)
@@ -623,7 +623,7 @@ public class NavmeshQuery
 		if (!reachedGoal && endOctreeDisconnected && !triedCoveredFromCurrentStart)
 		{
 			triedCoveredFromCurrentStart = true;
-			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var discCoveredResult, excludeLastOctreeClosedB: true, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null))
+			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var discCoveredResult, excludeLastOctreeClosedB: true, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null, crowdContext: crowdContext))
 				return discCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
@@ -671,7 +671,7 @@ public class NavmeshQuery
 						if (Vector3.DistanceSquared(recAirPts[^1], recEndPos) > 0.25f)
 							recAirPts.Add(recEndPos);
 
-						if (TryBuildObstructedLandingTail(targetPos, range, recAirPts, maxAnchorIdx: recAirPts.Count - 1, maxWalkLen: 40.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out var obsLandVoxel, out var obsGroundTail, out bool obsSnappedToExterior))
+						if (TryBuildObstructedLandingTail(targetPos, range, recAirPts, maxAnchorIdx: recAirPts.Count - 1, maxWalkLen: 40.0f, avoidCenter, avoidRadius, cfg, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out var obsLandVoxel, out var obsGroundTail, out bool obsSnappedToExterior, crowdContext: crowdContext))
 						{
 							var rawAirPts = new List<Vector3>(obsAirEndIdx + 3);
 							for (int i = 0; i <= obsAirEndIdx; ++i)
@@ -743,7 +743,7 @@ public class NavmeshQuery
 			else
 			{
 				var recAirPts = voxelPath.Select(r => r.p).ToList();
-				if (TryBuildObstructedLandingTail(targetPos, range, recAirPts, maxAnchorIdx: recAirPts.Count - 1, maxWalkLen: 40.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out var obsLandVoxel, out var obsGroundTail, out bool obsSnappedToExterior))
+				if (TryBuildObstructedLandingTail(targetPos, range, recAirPts, maxAnchorIdx: recAirPts.Count - 1, maxWalkLen: 40.0f, avoidCenter, avoidRadius, cfg, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out var obsLandVoxel, out var obsGroundTail, out bool obsSnappedToExterior, crowdContext: crowdContext))
 				{
 					var rawAirPts = new List<Vector3>(obsAirEndIdx + 3);
 					for (int i = 0; i <= obsAirEndIdx; ++i)
@@ -804,7 +804,7 @@ public class NavmeshQuery
 		if (!reachedGoal && !triedCoveredFromCurrentStart)
 		{
 			triedCoveredFromCurrentStart = true;
-			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var fallbackCoveredResult, excludeLastOctreeClosedB: VolumeQuery.LastOctreeEndDisconnected, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null))
+			if (TryBuildCoveredGroundLandingPath(activeStartPos, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var fallbackCoveredResult, excludeLastOctreeClosedB: VolumeQuery.LastOctreeEndDisconnected, allowGroundGuided: true, fallbackApproachPos: voxelPath.Count > 0 ? voxelPath[^1].p : null, crowdContext: crowdContext))
 				return fallbackCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
@@ -867,7 +867,7 @@ public class NavmeshQuery
 			&& (Organic.FlightTrajectorySmoother.HasFinalDescentObstacle(VolumeQuery.Volume, Esdf, pts[^2], pts[^1])
 				|| (goalFloorY.HasValue && HasUnlandableFinalApproach(pts, targetPos, goalFloorY.Value))))
 		{
-			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior))
+			if (TryBuildObstructedLandingTail(targetPos, range, pts, maxAnchorIdx: pts.Count - 2, maxWalkLen: 35.0f, avoidCenter, avoidRadius, cfg, out int obsAirEndIdx, out var obsHoverPt, out var obsLandPos, out _, out var obsGroundTail, out bool obsSnappedToExterior, crowdContext: crowdContext))
 			{
 				var hybridWaypoints = new List<Waypoint>(obsAirEndIdx + obsGroundTail.Count + 3);
 				for (int i = 0; i <= obsAirEndIdx; ++i)
@@ -903,7 +903,7 @@ public class NavmeshQuery
 				return new(hybridWaypoints, resultDispersed, targetCrowdRelocated, crowdRetryLevel);
 			}
 
-			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult, allowGroundGuided: false))
+			if (TryBuildCoveredGroundLandingPath(from, to, targetPos, targetDispersed, startVoxel, useRaycast, range, cancel, avoidCenter, avoidRadius, cfg, flightProfile, timer, out var obsCoveredResult, allowGroundGuided: false, crowdContext: crowdContext))
 				return obsCoveredResult with { TargetCrowdRelocated = targetCrowdRelocated, CrowdRetryLevel = crowdRetryLevel };
 		}
 
@@ -1854,6 +1854,30 @@ public class NavmeshQuery
 		return true;
 	}
 
+	private static float ComputeLandingPadCrowdPenalty(Vector3 flr, ArrivalCrowdContext? crowdContext)
+	{
+		if (crowdContext is not { OtherPlayers.Length: > 0 } ctx)
+			return 0f;
+
+		float minDistSq = float.PositiveInfinity;
+		for (int i = 0; i < ctx.OtherPlayers.Length; ++i)
+		{
+			var p = ctx.OtherPlayers[i];
+			if (MathF.Abs(p.Y - flr.Y) > 5.0f)
+				continue;
+			float dx = p.X - flr.X;
+			float dz = p.Z - flr.Z;
+			float dSq = dx * dx + dz * dz;
+			if (dSq < minDistSq)
+				minDistSq = dSq;
+		}
+		if (minDistSq < 2.0f * 2.0f)
+			return 4.0f;
+		if (minDistSq < 3.0f * 3.0f)
+			return 1.5f;
+		return 0f;
+	}
+
 	private bool TryBuildCoveredGroundLandingPath(
 		Vector3 from,
 		Vector3 to,
@@ -1871,7 +1895,8 @@ public class NavmeshQuery
 		out PathQueryResult result,
 		bool excludeLastOctreeClosedB = false,
 		bool allowGroundGuided = true,
-		Vector3? fallbackApproachPos = null)
+		Vector3? fallbackApproachPos = null,
+		ArrivalCrowdContext? crowdContext = null)
 	{
 		result = default;
 		if (VolumeQuery == null)
@@ -1941,6 +1966,9 @@ public class NavmeshQuery
 		ReadOnlySpan<float> radii = [3.5f, 5.0f, 6.5f, 8.5f, 11.0f, 14.5f];
 		const int angleCount = 16;
 		float minSafeRangeDist = range > 0f ? MathF.Max(range + 1.1f, 3.8f) : 0f;
+		bool dispersePad = cfg.EnableOrganicMovement && cfg.EnableArrivalDispersion && cfg.RandomnessMultiplier > 0.01f;
+		float randomnessMultiplier = cfg.RandomnessMultiplier;
+		float anglePhase = dispersePad ? Random.Shared.NextSingle() * (MathF.PI * 2f / angleCount) : 0f;
 
 		void CollectCandidates(ReadOnlySpan<float> probeRadii, long goalRef, Vector3 goalPos, RcVec3f goalRc, List<CoveredLandingCandidate> list)
 		{
@@ -1949,7 +1977,7 @@ public class NavmeshQuery
 				float r = probeRadii[rIdx];
 				for (int k = 0; k < angleCount; ++k)
 				{
-					float rad = k * (MathF.PI * 2f / angleCount);
+					float rad = anglePhase + k * (MathF.PI * 2f / angleCount);
 					var probe = new Vector3(goalPos.X + MathF.Cos(rad) * r, goalPos.Y, goalPos.Z + MathF.Sin(rad) * r);
 					MeshQuery.FindNearestPoly(probe.SystemToRecast(), probeHalfExt, _reachableFilter, out long landRef, out var landRc, out bool isOverPoly);
 					if (landRef == 0 || !isOverPoly)
@@ -1998,7 +2026,9 @@ public class NavmeshQuery
 					bool sky2 = sky1 && volume.FindLeafVoxel(candAir + new Vector3(0f, 4f, 0f)).empty;
 					float closePenalty = minSafeRangeDist > 0f && FlatDistXZ(flr, targetPos) < minSafeRangeDist ? 4.0f : 0f;
 					float openBonus = MathF.Min(esdf2, 2.0f) * 0.05f + (sky1 ? 0.15f : 0f) + (sky2 ? 0.15f : 0f);
-					float cost = Vector3.Distance(from, flr) / 20.0f + walkLen / 12.0f + closePenalty - openBonus;
+					float crowdPenalty = ComputeLandingPadCrowdPenalty(flr, crowdContext);
+					float padJitter = dispersePad ? Random.Shared.NextSingle() * 0.22f * randomnessMultiplier : 0f;
+					float cost = Vector3.Distance(from, flr) / 20.0f + walkLen / 12.0f + closePenalty + crowdPenalty + padJitter - openBonus;
 
 					list.Add(new(flr, candAir, tail, cost));
 				}
@@ -2402,12 +2432,14 @@ public class NavmeshQuery
 		float maxWalkLen,
 		Vector3? avoidCenter,
 		float avoidRadius,
+		in Organic.OrganicConfigSnapshot cfg,
 		out int airEndIdx,
 		out Vector3? hoverPt,
 		out Vector3 landPos,
 		out ulong landVoxel,
 		out List<Vector3> groundTail,
-		out bool snappedToExterior)
+		out bool snappedToExterior,
+		ArrivalCrowdContext? crowdContext = null)
 	{
 		airEndIdx = -1;
 		hoverPt = null;
@@ -2452,12 +2484,14 @@ public class NavmeshQuery
 		var probeList = new List<Vector3>(112);
 		ReadOnlySpan<float> radii = [3.5f, 5.0f, 6.5f, 8.5f, 11.0f, 14.5f];
 		const int angleCount = 16;
+		bool dispersePad = cfg.EnableOrganicMovement && cfg.EnableArrivalDispersion && cfg.RandomnessMultiplier > 0.01f;
+		float anglePhase = dispersePad ? Random.Shared.NextSingle() * (MathF.PI * 2f / angleCount) : 0f;
 		for (int rIdx = 0; rIdx < radii.Length; ++rIdx)
 		{
 			float r = radii[rIdx];
 			for (int k = 0; k < angleCount; ++k)
 			{
-				float rad = k * (MathF.PI * 2f / angleCount);
+				float rad = anglePhase + k * (MathF.PI * 2f / angleCount);
 				probeList.Add(new Vector3(walkGoalPos.X + MathF.Cos(rad) * r, walkGoalPos.Y, walkGoalPos.Z + MathF.Sin(rad) * r));
 			}
 		}
@@ -2640,11 +2674,13 @@ public class NavmeshQuery
 
 			float closePenalty = minSafeRangeDist > 0f && FlatDistXZ(flr, targetPos) < minSafeRangeDist ? 4.0f : 0f;
 			float openBonus = MathF.Min(esdf2, 2.0f) * 0.05f;
+			float crowdPenalty = ComputeLandingPadCrowdPenalty(flr, crowdContext);
+			float padJitter = dispersePad ? Random.Shared.NextSingle() * 0.22f * cfg.RandomnessMultiplier : 0f;
 			ulong airVoxel = volume.FindLeafVoxel(candAir).voxel;
 
 			if (probeDirectIdx >= 0)
 			{
-				float cost = probeDirectFly / 20.0f + walkLen / 12.0f + closePenalty - openBonus;
+				float cost = probeDirectFly / 20.0f + walkLen / 12.0f + closePenalty + crowdPenalty + padJitter - openBonus;
 				if (cost < bestDirectCost)
 				{
 					hasDirect = true;
@@ -2657,7 +2693,7 @@ public class NavmeshQuery
 			}
 			else if (!hasDirect && probeHoverIdx >= 0)
 			{
-				float cost = probeHoverFly / 20.0f + walkLen / 12.0f + closePenalty - openBonus;
+				float cost = probeHoverFly / 20.0f + walkLen / 12.0f + closePenalty + crowdPenalty + padJitter - openBonus;
 				if (cost < bestHoverCost)
 				{
 					hasHover = true;
