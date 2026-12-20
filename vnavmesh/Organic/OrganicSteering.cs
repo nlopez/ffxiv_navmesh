@@ -507,53 +507,71 @@ public sealed class OrganicSteering
         IDtQueryFilter? navFilter,
         long playerPolyRef)
     {
-        float lead = Math.Clamp(_speedEma * 0.25f, 0.8f, 1.8f);
-        float maxCheckDist = lead + 0.6f;
-        bool hasStepCandidate = false;
+        if (navQuery == null || navFilter == null || playerPolyRef == 0)
+            return false;
 
-        var prev = playerPos;
-        float accum = 0f;
-        for (int i = 0; i < waypoints.Count && accum <= maxCheckDist; ++i)
+        if (!navQuery.GetPolyHeight(playerPolyRef, playerPos.SystemToRecast(), out float curFloorY).Succeeded())
+            return false;
+
+        const float stepDist = 0.40f;
+        const int sampleCount = 6;
+        Span<float> sampleY = stackalloc float[sampleCount];
+        Span<long> samplePoly = stackalloc long[sampleCount];
+        Span<bool> sampleValid = stackalloc bool[sampleCount];
+
+        sampleY[0] = curFloorY;
+        samplePoly[0] = playerPolyRef;
+        sampleValid[0] = true;
+
+        var halfExt = new DotRecast.Core.Numerics.RcVec3f(0.35f, 1.5f, 0.35f);
+        for (int s = 1; s < sampleCount; ++s)
         {
-            var cur = waypoints[i].Position;
-            float flatRun = FlatDist(prev, cur);
-            float dy = cur.Y - prev.Y;
-
-            if (dy is >= 0.42f and <= 1.05f && flatRun <= 1.2f && dy / MathF.Max(0.1f, flatRun) >= 0.65f)
+            var probePos = new Vector3(playerPos.X + fwdXZ.X * (s * stepDist), curFloorY, playerPos.Z + fwdXZ.Y * (s * stepDist));
+            var probeRc = probePos.SystemToRecast();
+            if (navQuery.FindNearestPoly(probeRc, halfExt, navFilter, out long pRef, out var pPt, out bool isOver).Succeeded()
+                && pRef != 0
+                && isOver)
             {
-                float distToStep = FlatDist(playerPos, i == 0 ? cur : prev);
-                if (distToStep is >= 0.35f and <= 1.9f)
-                {
-                    hasStepCandidate = true;
-                    break;
-                }
+                if (!navQuery.GetPolyHeight(pRef, probeRc, out float h).Succeeded())
+                    h = pPt.Y;
+                sampleY[s] = h;
+                samplePoly[s] = pRef;
+                sampleValid[s] = true;
             }
-
-            accum += flatRun;
-            prev = cur;
         }
 
-        if (!hasStepCandidate && navQuery != null && navFilter != null && playerPolyRef != 0)
-        {
-            float curFloorY = playerPos.Y;
-            if (navQuery.GetPolyHeight(playerPolyRef, playerPos.SystemToRecast(), out float polyY).Succeeded())
-                curFloorY = polyY;
+        float lead = Math.Clamp(_speedEma * 0.25f, 0.8f, 1.8f);
+        int maxStepIdx = Math.Clamp((int)MathF.Ceiling(lead / stepDist), 2, sampleCount - 2);
+        var navMesh = navQuery.GetAttachedNavMesh();
+        bool hasStepCandidate = false;
 
-            var probePos = new Vector3(playerPos.X + fwdXZ.X * lead, playerPos.Y, playerPos.Z + fwdXZ.Y * lead);
-            if (navQuery.FindNearestPoly(probePos.SystemToRecast(), new(0.6f, 2.0f, 0.6f), navFilter, out var aheadRef, out var aheadPt, out var isOverAhead).Succeeded()
-                && aheadRef != 0
-                && aheadRef != playerPolyRef
-                && isOverAhead)
+        for (int s = 1; s <= maxStepIdx; ++s)
+        {
+            if (!sampleValid[s - 1] || !sampleValid[s] || !sampleValid[s + 1])
+                continue;
+
+            float stepRise = sampleY[s] - sampleY[s - 1];
+            float totalRise = sampleY[s] - curFloorY;
+            if (stepRise is < 0.42f or > 1.05f || totalRise is < 0.42f or > 1.05f)
+                continue;
+
+            if (samplePoly[s] == playerPolyRef
+                || !navMesh.GetPolyFlags(samplePoly[s], out var aheadFlags).Succeeded()
+                || !Navmesh.TryGetCurbHeight(aheadFlags, out float curbH)
+                || curbH < 0.45f)
             {
-                if (navQuery.GetAttachedNavMesh().GetPolyFlags(aheadRef, out var aheadFlags).Succeeded()
-                    && Navmesh.TryGetCurbHeight(aheadFlags, out float curbH)
-                    && curbH >= 0.45f
-                    && aheadPt.Y - playerPos.Y is >= 0.42f and <= 1.05f
-                    && aheadPt.Y - curFloorY is >= 0.38f and <= 1.05f)
-                {
-                    hasStepCandidate = true;
-                }
+                continue;
             }
+
+            if (s >= 2 && MathF.Abs(sampleY[s - 1] - curFloorY) / ((s - 1) * stepDist) > 0.25f)
+                continue;
+
+            float landingDelta = sampleY[s + 1] - sampleY[s];
+            if (landingDelta is < -0.25f or > 0.20f)
+                continue;
+
+            hasStepCandidate = true;
+            break;
         }
 
         return hasStepCandidate && IsJumpArcSafe(playerPos, fwdXZ, waypoints, _speedEma);

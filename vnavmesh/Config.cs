@@ -10,7 +10,7 @@ namespace Navmesh;
 
 public class Config
 {
-    private const int _version = 4;
+    private const int _version = 5;
 
     public bool AutoLoadNavmesh = true;
     public bool EnableDTR = true;
@@ -62,7 +62,7 @@ public class Config
     public bool EnableGpuVoxelization = true;
     public float GpuCellSize = 0.25f;
     public float GpuCellHeight = 0.125f;
-    public bool EnableAnticipatoryCurbJump = true;
+    public bool EnableAnticipatoryCurbJump = false;
 
     public bool EnableEsdfWallRepulsion = true;
     public float EsdfGroundRepulsionRadius = 3.5f;
@@ -526,6 +526,11 @@ public class Config
         {
             if ((int?)payload["BuildMaxCores"] is int cores && cores == 0)
                 payload["BuildMaxCores"] = 1;
+        }
+        if (version < 5)
+        {
+            if ((bool?)payload["EnableAnticipatoryCurbJump"] == true)
+                payload["EnableAnticipatoryCurbJump"] = false;
         }
         return payload;
     }

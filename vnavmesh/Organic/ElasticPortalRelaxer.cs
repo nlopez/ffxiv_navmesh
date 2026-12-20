@@ -139,6 +139,8 @@ public static class ElasticPortalRelaxer
 
         var portalLefts = new List<Vector3>(corridor.Count);
         var portalRights = new List<Vector3>(corridor.Count);
+        var portalFromPolys = new List<long>(corridor.Count);
+        var portalToPolys = new List<long>(corridor.Count);
         var segStart = clampedStart;
         float pendingOffMeshLateralShift = 0f;
         Vector2 pendingOffMeshTangentXZ = Vector2.Zero;
@@ -195,9 +197,11 @@ public static class ElasticPortalRelaxer
 
                 if (portalLefts.Count > 0)
                 {
-                    RelaxAndAppendSegment(meshQuery, segStart, anchor, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
+                    RelaxAndAppendSegment(meshQuery, segStart, anchor, portalLefts, portalRights, portalFromPolys, portalToPolys, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
                     portalLefts.Clear();
                     portalRights.Clear();
+                    portalFromPolys.Clear();
+                    portalToPolys.Clear();
                 }
 
                 AppendWaypointDedup(result, new Waypoint(anchor, toArea));
@@ -209,12 +213,14 @@ public static class ElasticPortalRelaxer
                 pendingOffMeshTangentXZ = Vector2.Zero;
                 portalLefts.Add(left);
                 portalRights.Add(right);
+                portalFromPolys.Add(fromRef);
+                portalToPolys.Add(toRef);
             }
         }
 
         if (portalLefts.Count > 0)
         {
-            RelaxAndAppendSegment(meshQuery, segStart, clampedEnd, portalLefts, portalRights, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
+            RelaxAndAppendSegment(meshQuery, segStart, clampedEnd, portalLefts, portalRights, portalFromPolys, portalToPolys, tripLaneMean, cfg, rng, avoidCenter, avoidRadius, esdf, result);
         }
 
         if (Vector3.DistanceSquared(result[^1].Position, endPos) > 1e-4f)
@@ -278,6 +284,8 @@ public static class ElasticPortalRelaxer
         Vector3 segEnd,
         List<Vector3> portalLefts,
         List<Vector3> portalRights,
+        List<long> portalFromPolys,
+        List<long> portalToPolys,
         float tripLaneMean,
         in OrganicConfigSnapshot cfg,
         Random rng,
@@ -367,6 +375,9 @@ public static class ElasticPortalRelaxer
                 for (int k = m; k >= 1; --k)
                     RelaxPortalIndex(k, m, wLen, wCurv, cfg, esdf, lArr, dArr, pArr, tArr, tMinArr, tMaxArr, muArr, driftWArr);
             }
+
+            for (int k = 1; k <= m; ++k)
+                pArr[k] = SnapPointToPolyHeight(meshQuery, portalToPolys[k - 1], portalFromPolys[k - 1], pArr[k]);
 
             var segmentPts = new List<Vector3>(m);
             for (int k = 1; k <= m; ++k)
@@ -518,6 +529,18 @@ public static class ElasticPortalRelaxer
 
         tArr[k] = tNew;
         pArr[k] = l + tNew * d;
+    }
+
+    private static Vector3 SnapPointToPolyHeight(DtNavMeshQuery meshQuery, long toRef, long fromRef, Vector3 pt)
+    {
+        var ptRc = pt.SystemToRecast();
+        if (meshQuery.GetPolyHeight(toRef, ptRc, out float y).Succeeded() && float.IsFinite(y))
+            return new Vector3(pt.X, y, pt.Z);
+        if (meshQuery.GetPolyHeight(fromRef, ptRc, out y).Succeeded() && float.IsFinite(y))
+            return new Vector3(pt.X, y, pt.Z);
+        if (meshQuery.ClosestPointOnPoly(toRef, ptRc, out var cp, out _).Succeeded() && float.IsFinite(cp.Y))
+            return new Vector3(pt.X, cp.Y, pt.Z);
+        return pt;
     }
 
     private static bool HasClearNavmeshSegment(DtNavMeshQuery query, Vector3 from, Vector3 to, List<long> pathScratch)

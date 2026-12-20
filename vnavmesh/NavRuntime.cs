@@ -84,7 +84,7 @@ public static class NavRuntime
         EnableGpuVoxelization: true,
         GpuCellSize: 0.25f,
         GpuCellHeight: 0.125f,
-        EnableAnticipatoryCurbJump: true,
+        EnableAnticipatoryCurbJump: false,
         EnableEsdfWallRepulsion: true,
         EsdfGroundRepulsionRadius: 3.5f,
         EsdfGroundRepulsionWeight: 1.8f,
